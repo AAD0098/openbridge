@@ -1,0 +1,46 @@
+{
+  "name": "openbridge",
+  "version": "0.1.0",
+  "description": "Zero-config bridge: run Claude Code on your local OpenCode models (including free OpenCode Zen models).",
+  "type": "module",
+  "bin": {
+    "openbridge": "./bin/cli.js"
+  },
+  "main": "src/proxy.js",
+  "exports": {
+    ".": "./src/proxy.js",
+    "./opencode": "./src/opencode.js",
+    "./runner": "./src/runner.js",
+    "./proxy": "./src/proxy.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test",
+    "start": "node bin/cli.js claude",
+    "list": "node bin/cli.js --list"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "claude-code",
+    "opencode",
+    "opencode-zen",
+    "anthropic",
+    "openai",
+    "proxy",
+    "bridge",
+    "cli",
+    "llm",
+    "coding-agent"
+  ],
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  }
+}

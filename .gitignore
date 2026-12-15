@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Caches and temp files
+.cache/
+tmp/
+*.tmp
+*.temp
+coverage/
+
+# Local openbridge debug captures (machine-specific paths/output)
+.ob-err.txt
+.tmp-paths.txt
+docs/verification.md
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini

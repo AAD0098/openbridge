@@ -1,0 +1,2266 @@
+// src/proxy.js — ephemeral Anthropic <-> OpenAI translation proxy.
+//
+// Binds to 127.0.0.1:0 (OS-assigned port), translates Claude Code's
+// /v1/messages traffic to an OpenAI-compatible chat-completions upstream
+// (OpenCode Zen or any OpenCode custom provider), and streams Anthropic-SSE
+// back. Zero dependencies; everything is defensive against the formatting
+// quirks of free-tier models.
+
+import http from 'node:http';
+import { randomUUID } from 'node:crypto';
+import {
+  OPENCODE_CORE_TOOLS,
+  OPENCODE_FREE_LANE_BASES,
+  detectOpencodeCliVersion,
+  isFreeOpencodeModel,
+  newOpencodeRequestId,
+  newOpencodeSessionId,
+  normalizeServedModel,
+  opencodeCliHeaders,
+  readSessionModel,
+  rememberSessionModel,
+  serveChat,
+  startOpencodeServer,
+  userAgent,
+} from './opencode.js';
+
+// ---------------------------------------------------------------------------
+// Model tier mapping
+// ---------------------------------------------------------------------------
+
+/**
+ * Claude Code only keeps discovered gateway ids that look like Anthropic model
+ * ids, so models are served as `claude-code/<provider>/<model-id>` (e.g.
+ * `claude-code/opencode/iceman-free`). A model id that already begins with its
+ * provider segment (NVIDIA's `nvidia/nemotron-...`) collapses that doubled
+ * segment in the served id; routing still forwards the exact raw upstream id.
+ */
+export const MODEL_ID_PREFIX = 'claude-code';
+
+export function servedModelId(provider, modelId) {
+  let raw = String(modelId || '');
+  while (raw.startsWith(MODEL_ID_PREFIX + '/')) raw = raw.slice(MODEL_ID_PREFIX.length + 1);
+  const providerPrefix = `${provider}/`;
+  const collapsed = raw.startsWith(providerPrefix) ? raw.slice(providerPrefix.length) : raw;
+  return `${MODEL_ID_PREFIX}/${provider}/${collapsed}`;
+}
+
+/**
+ * Strip a `claude-code/` prefix from a served id so both
+ * `claude-code/<provider>/<model-id>` and `<provider>/<model-id>` normalize to
+ * the same canonical form. Idempotent on ids without the prefix.
+ */
+export function normalizeModelId(id) {
+  let ref = String(id || '');
+  while (ref.startsWith(MODEL_ID_PREFIX + '/')) ref = ref.slice(MODEL_ID_PREFIX.length + 1);
+  return ref;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Extract the Claude Code session id from metadata.user_id
+ * (e.g. `user_abc_account_123_session_<uuid>`) or from a plain / resumed id.
+ */
+export function extractClaudeSessionId(input) {
+  if (!input) return null;
+  if (typeof input === 'object') {
+    for (const key of ['user_id', 'session_id', 'sessionId', 'id']) {
+      const hit = extractClaudeSessionId(input[key]);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  let raw = String(input).trim();
+  if (!raw) return null;
+  if (raw.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw);
+      const hit = extractClaudeSessionId(parsed);
+      if (hit) return hit;
+    } catch {
+      /* not JSON; scan the raw string below */
+    }
+  }
+  if (UUID_RE.test(raw)) return raw;
+  // Session marker followed by a UUID: `_session_<uuid>`, `session-<uuid>`,
+  // `session=<uuid>`, `session:<uuid>`.
+  const marker = /(?:^|[^a-z0-9])session(?:\s*[=:]\s*|[_-]|%3A)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(raw);
+  if (marker) return marker[1];
+  // Non-UUID session ids (tests / custom clients) after the same marker.
+  const loose = /(?:^|[^a-z0-9])session(?:\s*[=:]\s*|[_-]|%3A)([A-Za-z0-9][A-Za-z0-9_-]{5,})/i.exec(raw);
+  return loose ? loose[1] : null;
+}
+
+/**
+ * Build the Anthropic-shaped /v1/models payload (models labelled by provider)
+ * plus the served-id -> {provider, modelId} map.
+ * models: [{ id: 'provider/model', provider, modelId, name, free }]
+ */
+export function buildModelCatalog(models, { defaultRoute = null } = {}) {
+  // Dedupe on the provider/model pair case-insensitively: providers advertise
+  // both `DeepSeek-V4-Flash` and `deepseek-v4-flash` and /model should list one.
+  const seen = new Set();
+  const picked = [];
+  for (const m of models || []) {
+    if (!m || typeof m.id !== 'string' || !m.id) continue;
+    const slash = m.id.indexOf('/');
+    const provider = m.provider || (slash > 0 ? m.id.slice(0, slash) : 'opencode');
+    const modelId = m.modelId || (m.id.startsWith(provider + '/') ? m.id.slice(provider.length + 1) : m.id);
+    const key = `${provider}/${modelId}`.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    picked.push({ provider, modelId, name: m.name && m.name !== modelId ? m.name : modelId, free: Boolean(m.free) });
+  }
+
+  // The session's model leads the picker; the rest stay in provider groups.
+  const isDefault = (e) =>
+    Boolean(defaultRoute && defaultRoute.provider === e.provider && defaultRoute.modelId === e.modelId);
+  picked.sort((a, b) => Number(isDefault(b)) - Number(isDefault(a)));
+
+  const data = [];
+  const aliasMap = new Map();
+  for (const e of picked) {
+    const route = { provider: e.provider, modelId: e.modelId };
+    const served = servedModelId(e.provider, e.modelId);
+    aliasMap.set(served, route);
+    // Accept the clean, raw and legacy/prefixed forms too, so resumed
+    // transcripts and `-m <provider>/<model>` resolve to the same route.
+    for (const alias of [
+      normalizeModelId(served),
+      `${e.provider}/${e.modelId}`,
+      `${MODEL_ID_PREFIX}/${e.provider}/${e.modelId}`,
+    ]) {
+      if (!alias || aliasMap.has(alias)) continue;
+      aliasMap.set(alias, route);
+    }
+    data.push({
+      type: 'model',
+      id: served,
+      display_name: `${e.provider} \u00b7 ${e.name}${e.free ? ' [free]' : ''}`,
+      created_at: '2026-01-01T00:00:00Z',
+    });
+  }
+  return {
+    data,
+    aliasMap,
+    first_id: data.length ? data[0].id : null,
+    last_id: data.length ? data[data.length - 1].id : null,
+  };
+}
+
+/**
+ * Resolve the model Claude Code asks for into {provider, modelId}:
+ *  1. exact served discovery id (`claude-code/<provider>/<model>`, incl. legacy claude-ob- ids)
+ *  2. raw `<provider>/<model-id>` when that provider is connected
+ *  3. haiku-tier names (background/sub-agent calls) -> the haiku route
+ *  4. anything else (bare ids, Claude Code built-ins) -> the default route
+ */
+export function parseModelRef(requested, { providers, defaultRoute, haikuRoute, aliasMap } = {}) {
+  let m = String(requested || '');
+  const bracket = m.indexOf('['); // strip context-window suffixes like "[1m]"
+  if (bracket > 0) m = m.slice(0, bracket);
+  if (!m) return defaultRoute;
+  const alias = (key) => (aliasMap && aliasMap.size ? aliasMap.get(key) : undefined);
+  let hit = alias(m);
+  if (hit) return hit;
+  let ref = normalizeModelId(m);
+  if (ref.startsWith('claude-ob-')) ref = ref.slice('claude-ob-'.length); // legacy 0.1.x ids
+  if (ref !== m) {
+    hit = alias(ref) || alias(`${MODEL_ID_PREFIX}/${ref}`);
+    if (hit) return hit;
+  }
+  const slash = ref.indexOf('/');
+  if (slash > 0 && providers) {
+    const provider = ref.slice(0, slash);
+    const rest = ref.slice(slash + 1);
+    const has = typeof providers.has === 'function' ? providers.has(provider) : Boolean(providers[provider]);
+    if (has) {
+      // Collapsed served ids lose a doubled provider segment; recover the raw
+      // upstream id from the alias map when it is known.
+      return alias(`${provider}/${rest}`) || { provider, modelId: rest };
+    }
+  }
+  if (ref.toLowerCase().includes('haiku') && haikuRoute) return haikuRoute;
+  return defaultRoute;
+}
+
+/** Claude-family ids are served natively by Zen's Anthropic /messages surface. */
+export function modelFamily(modelId) {
+  return /claude|anthropic/i.test(modelId || '') ? 'anthropic' : 'openai';
+}
+
+// ---------------------------------------------------------------------------
+// Defensive JSON repair for tool-call arguments
+// ---------------------------------------------------------------------------
+
+/** Balance unclosed braces/brackets, string-aware. */
+function balanceBraces(s) {
+  const stack = [];
+  let inStr = false;
+  let esc = false;
+  for (const ch of s) {
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      continue;
+    }
+    if (ch === '{' || ch === '[') stack.push(ch === '{' ? '}' : ']');
+    else if (ch === '}' || ch === ']') {
+      if (stack.length && stack[stack.length - 1] === ch) stack.pop();
+    }
+  }
+  return s + stack.reverse().join('');
+}
+
+/**
+ * Best-effort repair of tool-call argument JSON emitted by chatty or
+ * truncated free-tier models. Falls back to {} — a tool call with empty input
+ * is recoverable by Claude Code; a malformed one is not.
+ */
+export function repairJson(input) {
+  if (typeof input !== 'string') return {};
+  let s = input.trim();
+  if (!s) return {};
+  // Cut wrapper chatter ("Sure! Here is the JSON: {...}") down to the outer object.
+  const firstOpen = s.search(/[{\[]/);
+  const lastClose = Math.max(s.lastIndexOf('}'), s.lastIndexOf(']'));
+  if (firstOpen >= 0 && lastClose > firstOpen) {
+    const candidate = s.slice(firstOpen, lastClose + 1);
+    try {
+      return JSON.parse(candidate);
+    } catch {
+      s = candidate;
+    }
+  }
+  try {
+    return JSON.parse(s);
+  } catch { /* continue */ }
+  // Single-quoted keys/values (only when no double quotes exist to collide with).
+  if (!s.includes('"')) {
+    try {
+      return JSON.parse(s.replace(/'/g, '"'));
+    } catch { /* continue */ }
+  }
+  // Unquoted bare keys: {foo: 1} -> {"foo": 1}
+  const quoted = s.replace(/([{,]\s*)([A-Za-z_$][\w$-]*)(\s*:)/g, '$1"$2"$3');
+  try {
+    return JSON.parse(quoted);
+  } catch { /* continue */ }
+  // Trailing commas.
+  const noTrail = quoted.replace(/,(\s*[}\]])/g, '$1');
+  try {
+    return JSON.parse(noTrail);
+  } catch { /* continue */ }
+  // Unbalanced brackets.
+  const balanced = balanceBraces(noTrail);
+  try {
+    return JSON.parse(balanced);
+  } catch { /* continue */ }
+  // Last resort: truncate to the last complete member, then balance.
+  for (let i = balanced.length - 1; i > 1; i--) {
+    if (balanced[i] === '}' || balanced[i] === ']' || balanced[i] === ',') {
+      try {
+        const v = JSON.parse(balanceBraces(balanced.slice(0, i)));
+        if (v && typeof v === 'object') return v;
+      } catch { /* keep cutting */ }
+    }
+  }
+  return {};
+}
+
+// ---------------------------------------------------------------------------
+// Request translation: Anthropic -> OpenAI
+// ---------------------------------------------------------------------------
+
+function systemToText(system) {
+  if (typeof system === 'string') return system;
+  if (Array.isArray(system)) {
+    return system
+      .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+      .map((b) => b.text)
+      .join('\n\n');
+  }
+  return '';
+}
+
+/**
+ * Remove stale model-identity claims from Claude Code's system/context
+ * messages. Claude Code may include lines such as "You are powered by the
+ * model named … The exact model ID is …"; after a mid-session /model switch
+ * those would tell the new upstream model it is the previous one.
+ */
+export function sanitizeModelIdentityText(text, model = '') {
+  if (typeof text !== 'string' || !text) return text;
+  let out = text;
+  out = out.replace(
+    /^.*\bYou are powered by the model named\b.*$/gim,
+    'You are an AI assistant accessed through OpenBridge.',
+  );
+  out = out.replace(/^.*\bThe exact model ID is\b.*$/gim, '');
+  // Also catch inline identity notes that share a line with other context.
+  out = out.replace(
+    /You are powered by the model named[\s\S]*?The exact model ID is[^.\n]*\.?/gi,
+    'You are an AI assistant accessed through OpenBridge.',
+  );
+  if (model) {
+    out = out.replace(/^\s*The exact model ID is[^\n]*$/gim, '');
+  }
+  return out;
+}
+
+function sanitizeSystem(system, targetModel) {
+  if (typeof system === 'string') return sanitizeModelIdentityText(system, targetModel);
+  if (Array.isArray(system)) {
+    return system.map((b) => {
+      if (!b || typeof b !== 'object') return b;
+      if (b.type === 'text' && typeof b.text === 'string') {
+        return { ...b, text: sanitizeModelIdentityText(b.text, targetModel) };
+      }
+      return b;
+    });
+  }
+  return system;
+}
+
+function imageBlockToOpenai(block) {
+  const src = block.source || {};
+  if (src.type === 'url' && src.url) return { type: 'image_url', image_url: { url: src.url } };
+  if (src.type === 'base64' && src.data) {
+    const media = src.media_type || 'image/png';
+    return { type: 'image_url', image_url: { url: `data:${media};base64,${src.data}` } };
+  }
+  return null;
+}
+
+function anthropicToolsToOpenai(tools) {
+  if (!Array.isArray(tools)) return undefined;
+  const out = [];
+  for (const t of tools) {
+    // Anthropic tool objects are {name, description, input_schema}; `type` is
+    // optional in the wire spec, so only a missing name disqualifies a tool.
+    if (!t || !t.name) continue;
+    out.push({
+      type: 'function',
+      function: {
+        name: t.name,
+        ...(t.description ? { description: t.description } : {}),
+        parameters: t.input_schema || { type: 'object', properties: {} },
+      },
+    });
+  }
+  return out.length ? out : undefined;
+}
+
+function anthropicToolChoiceToOpenai(choice) {
+  if (choice === undefined || choice === null) return undefined;
+  if (typeof choice === 'string') {
+    return choice === 'any' ? 'required' : choice; // auto | none | required
+  }
+  if (typeof choice === 'object') {
+    if (choice.type === 'any') return 'required';
+    if (choice.type === 'tool') {
+      return { type: 'function', function: { name: choice.name } };
+    }
+    return 'auto';
+  }
+  return undefined;
+}
+
+function toolResultToText(content, isError) {
+  let text;
+  if (typeof content === 'string') {
+    text = content;
+  } else if (Array.isArray(content)) {
+    text = content
+      .map((b) => {
+        if (!b || typeof b !== 'object') return String(b);
+        if (b.type === 'text') return b.text || '';
+        if (b.type === 'image') return '[image]';
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  } else if (content && typeof content === 'object') {
+    text = JSON.stringify(content);
+  } else {
+    text = '';
+  }
+  return isError && !/^error:/i.test(text) ? `Error: ${text}` : text;
+}
+
+function safeStringify(value) {
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value ?? {});
+  } catch {
+    return '{}';
+  }
+}
+
+function assembleOpenaiContent(textParts, imageParts) {
+  if (imageParts.length) {
+    const parts = [];
+    if (textParts.length) parts.push({ type: 'text', text: textParts.join('\n\n') });
+    return parts.concat(imageParts);
+  }
+  return textParts.length ? textParts.join('\n\n') : null;
+}
+
+function convertMessage(msg, out, { targetModel = '' } = {}) {
+  const rawRole = String(msg?.role || '').toLowerCase();
+  if (rawRole === 'system' || rawRole === 'developer' || rawRole === 'context') {
+    const text =
+      typeof msg.content === 'string'
+        ? msg.content
+        : Array.isArray(msg.content)
+          ? msg.content
+              .filter((b) => b && (b.type === 'text' || b.type === 'input_text') && typeof b.text === 'string')
+              .map((b) => b.text)
+              .join('\n')
+          : '';
+    const clean = sanitizeModelIdentityText(text, targetModel).trim();
+    if (clean) out.push({ role: 'system', content: clean });
+    return;
+  }
+  const role = rawRole === 'assistant' ? 'assistant' : 'user';
+  if (typeof msg.content === 'string') {
+    if (msg.content.length) out.push({ role, content: msg.content });
+    return;
+  }
+  if (!Array.isArray(msg.content)) return;
+
+  const textParts = [];
+  const imageParts = [];
+  const toolCalls = [];
+  const toolMessages = [];
+
+  for (const block of msg.content) {
+    if (!block || typeof block !== 'object') continue;
+    switch (block.type) {
+      case 'text':
+        if (typeof block.text === 'string' && block.text.length) textParts.push(block.text);
+        break;
+      case 'image': {
+        const img = imageBlockToOpenai(block);
+        if (img) imageParts.push(img);
+        break;
+      }
+      case 'tool_use':
+        toolCalls.push({
+          id: block.id || `call_${randomUUID()}`,
+          type: 'function',
+          function: {
+            name: block.name || 'unknown_tool',
+            arguments: safeStringify(block.input),
+          },
+        });
+        break;
+      case 'tool_result':
+        toolMessages.push({
+          role: 'tool',
+          tool_call_id: block.tool_use_id || '',
+          content: toolResultToText(block.content, block.is_error),
+        });
+        break;
+      // thinking / redacted_thinking / document / server_tool_use /
+      // web_search_tool_result have no OpenAI-chat representation upstream.
+      default:
+        break;
+    }
+  }
+
+  if (role === 'assistant') {
+    if (toolCalls.length) {
+      out.push({ role: 'assistant', content: textParts.join('\n\n') || '', tool_calls: toolCalls });
+    } else if (textParts.length || imageParts.length) {
+      out.push({ role: 'assistant', content: assembleOpenaiContent(textParts, imageParts) || '' });
+    }
+    return;
+  }
+
+  const main = assembleOpenaiContent(textParts, imageParts);
+  if (main !== null) out.push({ role: 'user', content: main });
+  for (const t of toolMessages) out.push(t);
+}
+
+/**
+ * Translate an Anthropic /v1/messages request body into an OpenAI
+ * chat-completions body. `model`/`haikuModel` are the resolved OpenCode ids.
+ */
+export function anthropicToOpenai(body, { model, haikuModel } = {}) {
+  // Tier-aware target resolution for direct/legacy callers; the proxy router
+  // passes an already-resolved model and haikuModel === model.
+  const requested = String(body.model || '').toLowerCase();
+  const target = !requested ? model : requested.includes('haiku') && haikuModel ? haikuModel : model;
+  const out = {
+    model: target,
+    messages: [],
+    stream: Boolean(body.stream),
+    max_tokens: typeof body.max_tokens === 'number' ? body.max_tokens : 8192,
+  };
+
+  const systemText = sanitizeModelIdentityText(systemToText(body.system), target);
+  if (systemText) out.messages.push({ role: 'system', content: systemText });
+
+  const tools = anthropicToolsToOpenai(body.tools);
+  if (tools) out.tools = tools;
+  const toolChoice = anthropicToolChoiceToOpenai(body.tool_choice);
+  if (toolChoice !== undefined) out.tool_choice = toolChoice;
+
+  if (typeof body.temperature === 'number') out.temperature = body.temperature;
+  if (typeof body.top_p === 'number') out.top_p = body.top_p;
+  if (Array.isArray(body.stop_sequences) && body.stop_sequences.length) {
+    out.stop = body.stop_sequences.slice(0, 4);
+  }
+
+  for (const msg of body.messages || []) convertMessage(msg, out.messages, { targetModel: target });
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Response translation: OpenAI -> Anthropic (non-streaming)
+// ---------------------------------------------------------------------------
+
+function mapFinishReason(finishReason, hasToolCalls) {
+  switch (finishReason) {
+    case 'tool_calls':
+    case 'function_call':
+      return 'tool_use';
+    case 'length':
+      return 'max_tokens';
+    case 'content_filter':
+      return 'refusal';
+    default:
+      return hasToolCalls ? 'tool_use' : 'end_turn';
+  }
+}
+
+export function parseToolArguments(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return repairJson(raw);
+  }
+}
+
+/** Translate an OpenAI chat-completion JSON response into an Anthropic message. */
+export function openaiToAnthropic(resp, requestedModel) {
+  const choice = resp?.choices?.[0] || {};
+  const msg = choice.message || {};
+  const content = [];
+
+  const text = typeof msg.content === 'string' ? msg.content : '';
+  // Some free-tier models park the whole answer in reasoning_content and leave
+  // content empty — surface it as text rather than an empty reply.
+  const reasoning = typeof msg.reasoning === 'string' ? msg.reasoning : typeof msg.reasoning_content === 'string' ? msg.reasoning_content : '';
+  if (text) content.push({ type: 'text', text });
+  else if (reasoning) content.push({ type: 'text', text: reasoning });
+
+  for (const tc of msg.tool_calls || []) {
+    content.push({
+      type: 'tool_use',
+      id: tc.id || `toolu_${randomUUID()}`,
+      name: tc.function?.name || 'unknown_tool',
+      input: parseToolArguments(tc.function?.arguments),
+    });
+  }
+
+  if (!content.length) content.push({ type: 'text', text: '' });
+
+  return {
+    id: resp?.id ? `msg_${resp.id}` : `msg_${randomUUID()}`,
+    type: 'message',
+    role: 'assistant',
+    model: requestedModel || resp?.model || 'unknown',
+    content,
+    stop_reason: mapFinishReason(choice.finish_reason, (msg.tool_calls || []).length > 0),
+    stop_sequence: null,
+    usage: {
+      input_tokens: resp?.usage?.prompt_tokens || 0,
+      output_tokens: resp?.usage?.completion_tokens || 0,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Token estimation (count_tokens endpoint + stream usage)
+// ---------------------------------------------------------------------------
+
+export function estimateTokens(body) {
+  let tokens = 0;
+  const count = (s) => {
+    if (typeof s !== 'string') return;
+    tokens += Math.max(1, Math.ceil(s.length / 4));
+  };
+  const sys = systemToText(body?.system);
+  if (sys) tokens += Math.ceil(sys.length / 4) + 4;
+  for (const msg of body?.messages || []) {
+    tokens += 4;
+    if (typeof msg.content === 'string') {
+      count(msg.content);
+      continue;
+    }
+    if (!Array.isArray(msg.content)) continue;
+    for (const b of msg.content) {
+      if (!b || typeof b !== 'object') continue;
+      if (b.type === 'text') count(b.text);
+      else if (b.type === 'image') tokens += 1000; // rough vision overhead
+      else if (b.type === 'tool_result') {
+        if (typeof b.content === 'string') count(b.content);
+        else if (Array.isArray(b.content)) for (const p of b.content) count(p?.text);
+      } else if (b.type === 'tool_use') {
+        count(b.name);
+        count(safeStringify(b.input));
+      }
+    }
+  }
+  return Math.max(1, tokens);
+}
+
+/** Emit a complete Anthropic SSE document for one OpenAI JSON completion. */
+export function bridgeNonStreamIntoSse(openaiResp, requestedModel, writeEvent) {
+  const anthropic = openaiToAnthropic(openaiResp, requestedModel);
+  writeEvent('message_start', {
+    type: 'message_start',
+    message: {
+      id: anthropic.id,
+      type: 'message',
+      role: 'assistant',
+      model: anthropic.model,
+      content: [],
+      stop_reason: null,
+      stop_sequence: null,
+      usage: { ...anthropic.usage, output_tokens: 1 },
+    },
+  });
+  writeEvent('ping', { type: 'ping' });
+  anthropic.content.forEach((block, i) => {
+    writeEvent('content_block_start', { type: 'content_block_start', index: i, content_block: block.type === 'text' ? { type: 'text', text: '' } : { type: 'tool_use', id: block.id, name: block.name, input: {} } });
+    if (block.type === 'text' && block.text) {
+      writeEvent('content_block_delta', { type: 'content_block_delta', index: i, delta: { type: 'text_delta', text: block.text } });
+    } else if (block.type === 'tool_use') {
+      writeEvent('content_block_delta', { type: 'content_block_delta', index: i, delta: { type: 'input_json_delta', partial_json: safeStringify(block.input) } });
+    }
+    writeEvent('content_block_stop', { type: 'content_block_stop', index: i });
+  });
+  writeEvent('message_delta', {
+    type: 'message_delta',
+    delta: { stop_reason: anthropic.stop_reason, stop_sequence: null },
+    usage: { output_tokens: anthropic.usage.output_tokens },
+  });
+  writeEvent('message_stop', { type: 'message_stop' });
+}
+
+// ---------------------------------------------------------------------------
+// SSE helpers
+// ---------------------------------------------------------------------------
+
+/** Parse a raw SSE document into [{event, data}] (data JSON-parsed when possible). */
+export function parseSseEvents(rawText) {
+  const events = [];
+  for (const block of String(rawText).split(/\r?\n\r?\n/)) {
+    if (!block.trim()) continue;
+    let eventName = null;
+    const dataLines = [];
+    for (const line of block.split(/\r?\n/)) {
+      if (line.startsWith('event:')) eventName = line.slice(6).trim();
+      else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+    }
+    if (!dataLines.length) continue;
+    const raw = dataLines.join('\n');
+    let data;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      data = raw;
+    }
+    events.push({ event: eventName, data });
+  }
+  return events;
+}
+
+/**
+ * Stateful translator: OpenAI chat-completion stream chunks -> compliant
+ * Anthropic SSE events. Text deltas stream live; tool-call arguments are
+ * buffered per tool index and flushed (repaired) when the call completes so
+ * malformed JSON from free-tier models never breaks Claude Code's tool loop.
+ */
+/**
+ * Free models (big-pickle, iceman-free, ...) occasionally leak reasoning
+ * wrappers into visible text: `<think>...</think>` blocks or stray closers like
+ * `</think:6124c78e>`. Strip them from text output only; genuine thinking
+ * blocks are separate content blocks and stay untouched.
+ *
+ * Streaming-safe: a partially received tag at a chunk boundary is held back
+ * until the next chunk (or flush()).
+ */
+export function createThinkStripper() {
+  let carry = '';
+  const TAGS = /<\/?(?:think|thinking|reasoning)(?::[^>]*)?>/gi;
+  const BLOCKS = /<(?:think|thinking|reasoning)(?::[^>]*)?>[\s\S]*?<\/(?:think|thinking|reasoning)(?::[^>]*)?>/gi;
+  const strip = (text) => String(text).replace(BLOCKS, '').replace(TAGS, '');
+  return {
+    push(chunk) {
+      let text = carry + String(chunk || '');
+      carry = '';
+      text = text.replace(BLOCKS, '');
+      // Hold a trailing partial tag ("</thi", "<think:ab") so it never splits
+      // across two deltas.
+      const partial = text.match(/<(?:[^>]{0,24})$/);
+      if (partial && /^<\/?(?:think|thinking|reasoning)\b/i.test(partial[0])) {
+        carry = partial[0];
+        text = text.slice(0, partial.index);
+      }
+      return strip(text);
+    },
+    flush() {
+      const out = strip(carry);
+      carry = '';
+      return out;
+    },
+  };
+}
+
+/** Strip leaked reasoning tags from a complete string. */
+export function stripThinkTags(text) {
+  const stripper = createThinkStripper();
+  return stripper.push(text) + stripper.flush();
+}
+
+export function createAnthropicSseSink(writeEvent, { sanitizeThink = false } = {}) {
+  const stripper = sanitizeThink ? createThinkStripper() : null;
+  let started = false;
+  let finishReason = null;
+  let outTokens = 0;
+  const msgId = `msg_${randomUUID().replace(/-/g, '').slice(0, 24)}`;
+  let blockIndex = 0;
+  let textBlockIndex = -1;
+  const toolBlocks = new Map(); // OpenAI tool index -> Anthropic tool block state
+
+  const ensureStarted = (model) => {
+    if (started) return;
+    started = true;
+    writeEvent('message_start', {
+      type: 'message_start',
+      message: {
+        id: msgId,
+        type: 'message',
+        role: 'assistant',
+        model,
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: { input_tokens: 0, output_tokens: 1 },
+      },
+    });
+    writeEvent('ping', { type: 'ping' });
+  };
+
+  const openText = () => {
+    textBlockIndex = blockIndex++;
+    writeEvent('content_block_start', {
+      type: 'content_block_start',
+      index: textBlockIndex,
+      content_block: { type: 'text', text: '' },
+    });
+  };
+
+  const closeText = () => {
+    if (textBlockIndex < 0) return;
+    writeEvent('content_block_stop', { type: 'content_block_stop', index: textBlockIndex });
+    textBlockIndex = -1;
+  };
+
+  return {
+    handleDelta(chunk) {
+      const choice = chunk?.choices?.[0];
+      if (!choice) return;
+      const delta = choice.delta || {};
+      const content = delta.content;
+      const toolCalls = delta.tool_calls;
+      // Always emit text content before recording finish_reason: some upstreams
+      // send the final text and `finish_reason: "stop"` in the very same frame.
+      if (content || toolCalls) {
+        const model = chunk.model || 'unknown';
+        ensureStarted(model);
+
+        if (content) {
+          const text = stripper ? stripper.push(content) : content;
+          if (text) {
+            if (textBlockIndex < 0) openText();
+            outTokens += Math.max(1, Math.ceil(text.length / 4));
+            writeEvent('content_block_delta', {
+              type: 'content_block_delta',
+              index: textBlockIndex,
+              delta: { type: 'text_delta', text },
+            });
+          }
+        }
+
+        if (toolCalls) {
+          closeText();
+          for (const tc of toolCalls) {
+            const idx = typeof tc.index === 'number' ? tc.index : 0;
+            let tb = toolBlocks.get(idx);
+            if (!tb) {
+              tb = { block: blockIndex++, id: tc.id || `toolu_${randomUUID()}`, name: tc.function?.name || null, rawArgs: '', started: false };
+              toolBlocks.set(idx, tb);
+            }
+            if (!tb.name && tc.function?.name) tb.name = tc.function.name;
+            if (!tb.started && tb.name) {
+              tb.started = true;
+              writeEvent('content_block_start', {
+                type: 'content_block_start',
+                index: tb.block,
+                content_block: { type: 'tool_use', id: tb.id, name: tb.name, input: {} },
+              });
+            }
+            if (tc.function?.arguments) {
+              tb.rawArgs += tc.function.arguments;
+              outTokens += Math.ceil(tc.function.arguments.length / 4);
+            }
+          }
+        }
+      }
+      if (choice.finish_reason) finishReason = choice.finish_reason;
+    },
+
+    finish() {
+      // Flush buffered (and repaired) tool arguments, then close every block.
+      for (const tb of toolBlocks.values()) {
+        if (!tb.started) {
+          tb.name = tb.name || 'unknown_tool';
+          writeEvent('content_block_start', {
+            type: 'content_block_start',
+            index: tb.block,
+            content_block: { type: 'tool_use', id: tb.id, name: tb.name, input: {} },
+          });
+        }
+        if (tb.rawArgs.length) {
+          const repaired = repairJson(tb.rawArgs);
+          writeEvent('content_block_delta', {
+            type: 'content_block_delta',
+            index: tb.block,
+            delta: { type: 'input_json_delta', partial_json: safeStringify(repaired) },
+          });
+        }
+        writeEvent('content_block_stop', { type: 'content_block_stop', index: tb.block });
+      }
+
+      if (!started) {
+        ensureStarted('unknown');
+        openText();
+      } else if (textBlockIndex < 0 && toolBlocks.size === 0) {
+        openText(); // guarantee a non-empty content array
+      }
+      if (stripper) {
+        const tail = stripper.flush();
+        if (tail) {
+          if (textBlockIndex < 0) openText();
+          outTokens += Math.ceil(tail.length / 4);
+          writeEvent('content_block_delta', {
+            type: 'content_block_delta',
+            index: textBlockIndex,
+            delta: { type: 'text_delta', text: tail },
+          });
+        }
+      }
+      closeText();
+
+      writeEvent('message_delta', {
+        type: 'message_delta',
+        delta: { stop_reason: mapFinishReason(finishReason, toolBlocks.size > 0), stop_sequence: null },
+        usage: { input_tokens: 0, output_tokens: Math.max(1, outTokens) },
+      });
+      writeEvent('message_stop', { type: 'message_stop' });
+    },
+  };
+}
+
+/** Consume an OpenAI SSE response body and emit Anthropic SSE events. */
+export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = () => {}, { sanitizeThink = false } = {}) {
+  const sink = createAnthropicSseSink(writeEvent, { sanitizeThink });
+  const reader = readable.getReader();
+  const decoder = new TextDecoder();
+  let lineBuf = '';
+  let dataLines = [];
+  let done = false;
+
+  const dispatch = () => {
+    if (!dataLines.length) return;
+    const raw = dataLines.join('\n').trim();
+    dataLines = [];
+    if (!raw) return;
+    if (raw === '[DONE]') {
+      done = true;
+      return;
+    }
+    let chunk;
+    try {
+      chunk = JSON.parse(raw);
+    } catch {
+      log(`[openbridge] skipping unparseable upstream SSE chunk: ${raw.slice(0, 120)}`);
+      return;
+    }
+    if (chunk.error) throw new Error(chunk.error.message || 'upstream stream error');
+    sink.handleDelta(chunk);
+  };
+
+  const handleLine = (rawLine) => {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (line === '') {
+      dispatch();
+      return;
+    }
+    if (line.startsWith(':')) return;
+    if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+  };
+
+  const consumeLines = () => {
+    let idx;
+    while (!done && (idx = lineBuf.indexOf('\n')) >= 0) {
+      const line = lineBuf.slice(0, idx);
+      lineBuf = lineBuf.slice(idx + 1);
+      handleLine(line);
+    }
+  };
+
+  try {
+    while (!done) {
+      const { done: readerDone, value } = await reader.read();
+      if (readerDone) break;
+      lineBuf += decoder.decode(value, { stream: true });
+      consumeLines();
+    }
+    // Flush the decoder and the final line even when the upstream omitted the
+    // trailing newline / blank separator on its last SSE frame.
+    lineBuf += decoder.decode();
+    consumeLines();
+    if (!done && lineBuf.length) {
+      handleLine(lineBuf);
+      lineBuf = '';
+    }
+    if (!done) dispatch();
+  } catch (err) {
+    // Cancel the upstream body so no keep-alive socket is left busy (this
+    // would otherwise keep the Node event loop alive after claude exits).
+    try {
+      await reader.cancel();
+    } catch { /* best effort */ }
+    throw err;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch { /* already released */ }
+  }
+  sink.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Anthropic-native passthrough (Zen serves Claude-family models on its
+// /messages surface; forwarding verbatim avoids translation drift)
+// ---------------------------------------------------------------------------
+
+/**
+ * Upstream request timeout that never lingers: a manual AbortController whose
+ * timer is cleared once the response is fully consumed. (AbortSignal.timeout
+ * would leave a pending 15-min timer + signal alive at process exit, which
+ * trips libuv's UV_HANDLE_CLOSING assertion on Windows.)
+ */
+function upstreamTimeout(ms = 15 * 60 * 1000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new Error('upstream timeout')), ms);
+  if (typeof timer.unref === 'function') timer.unref();
+  return { signal: ctrl.signal, settled: () => clearTimeout(timer) };
+}
+
+const HOP_BY_HOP = new Set([
+  'connection',
+  'keep-alive',
+  'transfer-encoding',
+  'content-length',
+  'upgrade',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+]);
+
+async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, res, fetchImpl, log, authScheme = 'bearer' }) {
+  const headers = {
+    'content-type': 'application/json',
+    accept: 'text/event-stream, application/json',
+    'user-agent': userAgent(),
+  };
+  if (authScheme === 'x-api-key') {
+    headers['x-api-key'] = token;
+  } else {
+    headers.authorization = `Bearer ${token}`;
+  }
+  for (const h of ['anthropic-version', 'anthropic-beta', 'x-stainless-lang', 'x-stainless-runtime']) {
+    const v = req.headers[h];
+    if (v) headers[h] = v;
+  }
+  if (authScheme === 'x-api-key' && !headers['anthropic-version']) {
+    headers['anthropic-version'] = '2023-06-01';
+  }
+  const sanitizedMessages = Array.isArray(body.messages)
+    ? body.messages.map((m) => {
+        const role = String(m?.role || '').toLowerCase();
+        if (role !== 'system' && role !== 'developer' && role !== 'context') return m;
+        return { ...m, content: sanitizeSystem(m.content, targetModel) };
+      })
+    : body.messages;
+  const upstreamBody = {
+    ...body,
+    model: targetModel,
+    ...(body.system !== undefined ? { system: sanitizeSystem(body.system, targetModel) } : {}),
+    ...(Array.isArray(body.messages) ? { messages: sanitizedMessages } : {}),
+  };
+
+  const timeout = upstreamTimeout();
+  let up;
+  try {
+    up = await fetchImpl(`${baseUrl}/messages`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(upstreamBody),
+      signal: timeout.signal,
+    });
+  } catch (err) {
+    timeout.settled();
+    log(`[openbridge] native passthrough failed: ${err.message}`);
+    return {
+      ok: false,
+      status: 502,
+      type: 'api_error',
+      message: `OpenBridge could not reach upstream (${baseUrl}): ${err.message}`,
+      authFailure: false,
+    };
+  }
+
+  if (!up.ok) {
+    const text = await up.text().catch(() => '');
+    const parsed = safeParseJson(text);
+    const message = parsed?.error?.message || parsed?.message || text.slice(0, 300) || up.statusText;
+    return {
+      ok: false,
+      status: up.status,
+      type: statusToErrorType(up.status),
+      message: withFreeTierHint(message, text),
+      authFailure: up.status === 401 || up.status === 403,
+    };
+  }
+
+  const resHeaders = { connection: 'keep-alive' };
+  const upType = up.headers.get('content-type');
+  if (upType) resHeaders['content-type'] = upType;
+  res.writeHead(up.status, resHeaders);
+  const reader = up.body.getReader();
+  try {
+    while (true) {
+      const { done: rDone, value } = await reader.read();
+      if (rDone) break;
+      if (!res.destroyed) {
+        const ok = res.write(value);
+        if (ok === false && typeof res.once === 'function') {
+          await new Promise((resolve) => {
+            let settled = false;
+            const done = () => {
+              if (settled) return;
+              settled = true;
+              res.removeListener?.('drain', done);
+              res.removeListener?.('close', done);
+              res.removeListener?.('error', done);
+              resolve();
+            };
+            res.once('drain', done);
+            res.once('close', done);
+            res.once('error', done);
+          });
+        }
+      }
+    }
+  } catch (err) {
+    log(`[openbridge] passthrough stream error: ${err.message}`);
+  } finally {
+    timeout.settled();
+    if (!res.writableEnded) res.end();
+  }
+  return { ok: true };
+}
+
+// ---------------------------------------------------------------------------
+// HTTP server
+// ---------------------------------------------------------------------------
+
+const JSON_HDR = { 'content-type': 'application/json' };
+const SSE_HDR = { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' };
+
+function sendAnthropicError(res, status, type, message) {
+  if (res.headersSent) {
+    res.end();
+    return;
+  }
+  res.writeHead(status, JSON_HDR);
+  res.end(JSON.stringify({ type: 'error', error: { type, message } }));
+}
+
+function statusToErrorType(status) {
+  if (status === 400 || status === 409) return 'invalid_request_error';
+  if (status === 401) return 'authentication_error';
+  if (status === 403) return 'permission_error';
+  if (status === 404) return 'not_found_error';
+  if (status === 429) return 'rate_limit_error';
+  if (status >= 500) return 'api_error';
+  return 'api_error';
+}
+
+function withFreeTierHint(message, rawText) {
+  if (/freetiererror|free tier|only be used from within opencode/i.test(rawText || message || '')) {
+    return (
+      message +
+      ' (OpenCode Zen restricts its free tier; try a paid Zen/Go model with --model, or run the model inside OpenCode itself)'
+    );
+  }
+  return message;
+}
+
+function safeParseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+function readBody(req, limit = 256 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) {
+        reject(Object.assign(new Error('request body too large'), { statusCode: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+async function handleRequest(req, res, opts, log) {
+  const { fetchImpl, catalog } = opts;
+  const url = new URL(req.url, 'http://127.0.0.1');
+
+  if (req.method === 'GET' && url.pathname === '/healthz') {
+    res.writeHead(200, JSON_HDR);
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+
+  // Gateway model discovery — feeds Claude Code's /model picker with every
+  // connected provider's models (served as claude-code/<provider>/<model>).
+  if (req.method === 'GET' && url.pathname === '/v1/models') {
+    const counts = new Map();
+    for (const m of catalog.data) {
+      const provider = (catalog.aliasMap && catalog.aliasMap.get(m.id)?.provider) || 'unknown';
+      counts.set(provider, (counts.get(provider) || 0) + 1);
+    }
+    const breakdown = [...counts.entries()]
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([provider, count]) => `${provider}:${count}`)
+      .join(', ');
+    log(`[openbridge] GET /v1/models -> ${catalog.data.length} models${breakdown ? ` (${breakdown})` : ''}`);
+    res.writeHead(200, JSON_HDR);
+    res.end(
+      JSON.stringify({
+        data: catalog.data,
+        has_more: false,
+        first_id: catalog.first_id,
+        last_id: catalog.last_id,
+      }),
+    );
+    return;
+  }
+  if (req.method === 'GET' && url.pathname.startsWith('/v1/models/')) {
+    const raw = decodeURIComponent(url.pathname.slice('/v1/models/'.length));
+    const id = normalizeModelId(raw);
+    const route =
+      (catalog.aliasMap && (catalog.aliasMap.get(raw) || catalog.aliasMap.get(id))) || null;
+    const candidate = route ? servedModelId(route.provider, route.modelId) : null;
+    const entry =
+      catalog.data.find((m) => m.id === raw) ||
+      catalog.data.find((m) => m.id === id) ||
+      (candidate ? catalog.data.find((m) => m.id === candidate) : null);
+    if (entry) {
+      res.writeHead(200, JSON_HDR);
+      res.end(JSON.stringify(entry));
+    } else {
+      sendAnthropicError(res, 404, 'not_found_error', `OpenBridge: unknown model ${id}`);
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/v1/messages/count_tokens') {
+    try {
+      const raw = await readBody(req);
+      const est = estimateTokens(safeParseJson(raw) || {});
+      res.writeHead(200, JSON_HDR);
+      res.end(JSON.stringify({ input_tokens: est }));
+    } catch (err) {
+      sendAnthropicError(res, err.statusCode || 500, 'invalid_request_error', err.message);
+    }
+    return;
+  }
+
+  if (req.method !== 'POST' || url.pathname !== '/v1/messages') {
+    sendAnthropicError(res, 404, 'not_found_error', `OpenBridge: unknown endpoint ${req.method} ${url.pathname}`);
+    return;
+  }
+
+  try {
+    await handleMessages(req, res, opts, log);
+  } catch (err) {
+    log(`[openbridge] /v1/messages failed: ${err.stack || err.message}`);
+    sendAnthropicError(res, 502, 'api_error', `OpenBridge translation failed: ${err.message}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Free-tier lane: keyless public path + local `opencode serve` fallback
+// ---------------------------------------------------------------------------
+
+/** Merge OpenCode's core tools into the forwarded tools (by name). */
+export function mergeOpencodeCoreTools(tools) {
+  const out = Array.isArray(tools) ? [...tools] : [];
+  const names = new Set(out.map((t) => t && t.function && t.function.name).filter(Boolean));
+  for (const t of OPENCODE_CORE_TOOLS) {
+    if (names.has(t.name)) continue;
+    out.push({
+      type: 'function',
+      function: { name: t.name, description: t.description, parameters: t.input_schema },
+    });
+  }
+  return out;
+}
+
+/** Fold an SSE chat-completion stream into one OpenAI-shaped response. */
+export function collectSseToOpenai(rawText) {
+  let model = 'unknown';
+  let content = '';
+  let finish = null;
+  let usage = null;
+  const toolCalls = new Map();
+  for (const ev of parseSseEvents(rawText)) {
+    const d = ev.data;
+    if (!d || typeof d !== 'object') continue;
+    if (typeof d.model === 'string') model = d.model;
+    if (d.usage) usage = d.usage;
+    for (const choice of d.choices || []) {
+      if (choice.finish_reason) finish = choice.finish_reason;
+      const delta = choice.delta || {};
+      if (typeof delta.content === 'string') content += delta.content;
+      for (const tc of delta.tool_calls || []) {
+        const idx = typeof tc.index === 'number' ? tc.index : 0;
+        const cur = toolCalls.get(idx) || { id: null, type: 'function', function: { name: '', arguments: '' } };
+        if (tc.id) cur.id = tc.id;
+        if (tc.function && tc.function.name) cur.function.name += tc.function.name;
+        if (tc.function && tc.function.arguments) cur.function.arguments += tc.function.arguments;
+        toolCalls.set(idx, cur);
+      }
+    }
+  }
+  const message = { role: 'assistant', content: content || null };
+  if (toolCalls.size) {
+    message.tool_calls = [...toolCalls.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, v], i) => ({ ...v, id: v.id || `call_${i}` }));
+  }
+  return {
+    id: `chatcmpl-${Date.now()}`,
+    model,
+    choices: [
+      {
+        index: 0,
+        message,
+        finish_reason: finish || (toolCalls.size ? 'tool_calls' : 'stop'),
+      },
+    ],
+    usage: usage || {},
+  };
+}
+
+/**
+ * Serve one request for an `opencode` provider.
+ *
+ * Free models never see the personal `oc_sk_...` key: they go to the keyless
+ * public lane with the CLI fingerprint, `stream: true`, and OpenCode's core
+ * tools. Paid/config models try the personal key first and fall back to the
+ * keyless lane on 401/403. When the lane is unavailable (401/403/429 for a free
+ * model) the request is transparently bridged through a local
+ * `opencode serve` instance.
+ *
+ * Returns true when the response was written.
+ */
+const GATEWAY_BUSY = new Set([502, 503, 504]);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Strip leaked reasoning wrappers from a buffered OpenAI-shaped response. */
+function sanitizeOpenaiLike(json) {
+  if (!json) return json;
+  for (const choice of json.choices || []) {
+    const msg = choice && choice.message;
+    if (msg && typeof msg.content === 'string') msg.content = stripThinkTags(msg.content);
+  }
+  return json;
+}
+
+const STATEFUL_SESSION_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ALIAS_TIER_RE = /(?:haiku|sonnet|opus|small[-_]?fast|background|auxiliary|subagent)/i;
+
+/** Whether a model reference is Claude Code's tiered/background alias. */
+function isAliasRequest(requestedModel, rawModel, canonicalModel, defaultRoute, haikuRoute) {
+  const servedDefault = servedModelId(defaultRoute.provider, defaultRoute.modelId);
+  const servedHaiku = servedModelId(haikuRoute.provider, haikuRoute.modelId);
+  if (canonicalModel === servedHaiku && canonicalModel !== servedDefault) return true;
+  if (rawModel && ALIAS_TIER_RE.test(rawModel)) return true;
+  return false;
+}
+
+/** Should a provider retry/mark credential invalid on 401/403? */
+function isCredentialRejected(status) {
+  return status === 401 || status === 403;
+}
+
+/**
+ * The provider's personal OpenCode credential should never be tried for a
+ * free/OpenCode model when it is a workspace/zen key: free models must use
+ * the keyless lane (`Bearer public`). Custom OpenAI-compatible providers may
+ * reuse a provider id with their own token (tests / private gateways), so
+ * those keep their token.
+ */
+function usesPublicOpencodeLane(providerId, provider, modelId, opts) {
+  if (!provider || routeIsFreeOpencode(providerId, modelId, provider)) return true;
+  const onOpencodeHost = (() => {
+    try {
+      return /(^|\.)opencode\.ai$/i.test(new URL(provider.baseUrl).hostname);
+    } catch {
+      return false;
+    }
+  })();
+  return provider.freeLane === true || (providerId === 'opencode' && onOpencodeHost) || /^oc_sk_|^wrk_/i.test(String(provider.token || ''));
+}
+
+function routeIsFreeOpencode(providerId, modelId, provider) {
+  if (providerId !== 'opencode' && provider?.freeLane !== true) return false;
+  return isFreeOpencodeModel(modelId, {
+    free: provider?.freeModels ? provider.freeModels.has(modelId) : false,
+  });
+}
+
+/**
+ * Execute one route attempt. Returns a structured outcome so handleMessages
+ * can fail over on auth failures before any bytes were written to `res`.
+ */
+async function attemptRoute({
+  res,
+  body,
+  req,
+  route,
+  provider,
+  opts,
+  log,
+  requestedModel,
+  writeEvent,
+  isBackground = false,
+}) {
+  const { fetchImpl } = opts;
+  const target = route.modelId;
+  const nativeCapable = provider.nativeAnthropic === true || provider.compat === 'anthropic';
+  const useNative = nativeCapable && modelFamily(target) === 'anthropic' && !opts.forceTranslation;
+
+  if (useNative) {
+    const outcome = await relayAnthropicNative({
+      body,
+      targetModel: target,
+      baseUrl: provider.baseUrl,
+      token: provider.token,
+      req,
+      res,
+      fetchImpl,
+      log,
+      authScheme: provider.authScheme || 'bearer',
+    });
+    if (outcome && outcome.ok) return outcome;
+    return outcome || { ok: false, status: 502, type: 'api_error', message: 'native passthrough failed' };
+  }
+
+  const openaiBody = anthropicToOpenai(body, { model: target, haikuModel: target });
+  const free = routeIsFreeOpencode(route.provider, route.modelId, provider);
+  const publicLane = usesPublicOpencodeLane(route.provider, provider, target, opts);
+  const freeLaneEnabled = process.env.OPENBRIDGE_FREE_LANE !== '0';
+  const onOpencodeHost = (() => {
+    try {
+      return /(^|\.)opencode\.ai$/i.test(new URL(provider.baseUrl).hostname);
+    } catch {
+      return false;
+    }
+  })();
+  const laneEligible = publicLane && freeLaneEnabled && (provider.freeLane === true || route.provider === 'opencode' || onOpencodeHost || free);
+
+  if (laneEligible) {
+    const outcome = await handleOpencodeLane({
+      res,
+      body,
+      openaiBody,
+      route,
+      provider,
+      opts,
+      log,
+      requestedModel,
+      writeEvent,
+      free,
+      publicLane,
+      isBackground,
+    });
+    if (outcome && outcome.ok) return outcome;
+    return outcome || { ok: false, status: 502, type: 'api_error', message: 'opencode lane failed' };
+  }
+
+  const authScheme = provider.authScheme || 'bearer';
+  const upstreamAuthHeaders =
+    authScheme === 'x-api-key'
+      ? { 'x-api-key': provider.token, 'anthropic-version': '2023-06-01' }
+      : { authorization: `Bearer ${provider.token}` };
+
+  // The OpenCode Go gateway requires the CLI's session headers to route
+  // requests; without x-opencode-session it rejects them with HTTP 400.
+  const gatewayHeaders =
+    route.provider === 'opencode-go'
+      ? opencodeCliHeaders({
+          version: detectOpencodeCliVersion({ binary: opts.opencodeBinary }),
+          sessionId: opts.__goSessionId || (opts.__goSessionId = newOpencodeSessionId()),
+          requestId: newOpencodeRequestId(),
+        })
+      : {};
+
+  const timeout = upstreamTimeout();
+  let up;
+  try {
+    up = await fetchImpl(`${provider.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        ...upstreamAuthHeaders,
+        'content-type': 'application/json',
+        accept: openaiBody.stream ? 'text/event-stream' : 'application/json',
+        'user-agent': userAgent(),
+        ...gatewayHeaders,
+      },
+      body: JSON.stringify(openaiBody),
+      signal: timeout.signal,
+    });
+  } catch (err) {
+    timeout.settled();
+    log(`[openbridge] upstream fetch failed (${route.provider}): ${err.message}`);
+    return {
+      ok: false,
+      status: 502,
+      type: 'api_error',
+      message: `OpenBridge could not reach ${route.provider} (${provider.baseUrl}): ${err.message}`,
+      authFailure: false,
+    };
+  }
+
+  if (!up.ok) {
+    const text = await up.text().catch(() => '');
+    timeout.settled();
+    const parsed = safeParseJson(text);
+    const message = parsed?.error?.message || parsed?.message || text.slice(0, 300) || up.statusText;
+    log(`[openbridge] ${route.provider} upstream ${up.status}: ${message}`);
+    return {
+      ok: false,
+      status: up.status,
+      type: statusToErrorType(up.status),
+      message: withFreeTierHint(message, text),
+      authFailure: isCredentialRejected(up.status),
+    };
+  }
+
+  if (openaiBody.stream) {
+    res.writeHead(200, SSE_HDR);
+    try {
+      if (!up.body) {
+        // Some compatible servers answer 200 without a body; treat as JSON.
+        const text = await up.text();
+        const json = safeParseJson(text);
+        if (json) bridgeNonStreamIntoSse(json, requestedModel, writeEvent);
+      } else {
+        await bridgeOpenaiStreamToAnthropic(up.body, writeEvent, log);
+      }
+    } catch (err) {
+      log(`[openbridge] stream bridge failed: ${err.message}`);
+      writeEvent('error', { type: 'error', error: { type: 'api_error', message: `Upstream stream error: ${err.message}` } });
+      writeEvent('message_stop', { type: 'message_stop' });
+    }
+    timeout.settled(); // response fully consumed — no pending timer at exit
+    if (res.writableEnded) return { ok: true };
+    await endResponse(res);
+    return { ok: true };
+  }
+
+  const text = up.body ? await up.text().catch(() => '') : '';
+  timeout.settled();
+  const json = safeParseJson(text);
+  if (!json) {
+    return { ok: false, status: 502, type: 'api_error', message: 'OpenBridge: upstream returned a non-JSON response' };
+  }
+  res.writeHead(200, JSON_HDR);
+  res.end(JSON.stringify(openaiToAnthropic(json, requestedModel)));
+  return { ok: true };
+}
+
+/** Resolve a fresh background/alias route that avoids expired/credential-failing providers. */
+function resolveSafeBackgroundRoute({ defaultRoute, haikuRoute, requestedRoute, providers, invalidProviders, alias }) {
+  const haikuIsInvalid = invalidProviders.has(haikuRoute.provider);
+  const haikuIsExpired = haikuRoute.provider === 'opencode-go' && invalidProviders.has(haikuRoute.provider);
+  const candidate = haikuRoute.provider === 'opencode-go' || haikuIsExpired || invalidProviders.has(requestedRoute.provider) ? defaultRoute : haikuRoute;
+  // If the configured haiku route is on an expired provider, or the active
+  // default provider is invalid, fall back to the session's active model.
+  if (invalidProviders.has(candidate.provider)) return defaultRoute;
+  if (alias && candidate.provider === 'opencode-go' && invalidProviders.size === 0) {
+    // The shared Go/Zen workspace key is known to expire; avoid routing
+    // background haiku calls to opencode-go when the active session uses a
+    // different working provider.
+    if (defaultRoute.provider !== 'opencode-go') return defaultRoute;
+  }
+  return candidate;
+}
+
+/** Pick a provider/model failover target for a background/alias 401/403. */
+function selectFailoverRoute({ requestedRoute, defaultRoute, haikuRoute, providers, invalidProviders, catalog, sessionId, opts, log }) {
+  try {
+    const sessionRef = sessionId ? lookupSessionModelRef(sessionId, opts) : null;
+    if (sessionRef) {
+      const parsed = parseModelRef(sessionRef, { providers, defaultRoute, haikuRoute, aliasMap: catalog?.aliasMap });
+      if (parsed && providers.has(parsed.provider) && !invalidProviders.has(parsed.provider)) return parsed;
+    }
+  } catch {
+    /* best effort */
+  }
+  const candidates = [];
+  if (defaultRoute && !invalidProviders.has(defaultRoute.provider)) candidates.push(defaultRoute);
+  // Any other configured provider whose models are in the catalog (e.g. a
+  // verified working provider or the keyless OpenCode lane).
+  for (const [pid] of providers) {
+    if (invalidProviders.has(pid)) continue;
+    if (pid === 'opencode') candidates.push({ provider: 'opencode', modelId: pickFreeOpencodeModel(catalog, providers, null) || 'big-pickle' });
+    else {
+      const entry = (catalog?.data || []).find((m) => (catalog?.aliasMap?.get(m.id)?.provider) === pid);
+      const hit = entry ? catalog.aliasMap.get(entry.id) : null;
+      if (hit) candidates.push(hit);
+    }
+  }
+  if (!candidates.some((c) => c.provider === 'opencode') && providers.has('opencode')) {
+    candidates.push({ provider: 'opencode', modelId: pickFreeOpencodeModel(catalog, providers, null) || 'big-pickle' });
+  }
+  const seen = new Set();
+  const ordered = [];
+  for (const c of candidates) {
+    const key = `${c.provider}/${c.modelId}`;
+    if (seen.has(key) || invalidProviders.has(c.provider)) continue;
+    seen.add(key);
+    if (c.provider === requestedRoute.provider && c.modelId === requestedRoute.modelId) continue;
+    ordered.push(c);
+  }
+  log(`[openbridge] failover candidates: ${ordered.map((c) => servedModelId(c.provider, c.modelId)).join(', ') || '(none)'}`);
+  return ordered[0] || null;
+}
+
+function pickFreeOpencodeModel(catalog, providers, fallbackModel = null) {
+  for (const m of catalog?.data || []) {
+    const route = catalog.aliasMap?.get(m.id);
+    if (!route || route.provider !== 'opencode') continue;
+    if (routeIsFreeOpencode(route.provider, route.modelId, providers.get(route.provider))) return route.modelId;
+  }
+  if (fallbackModel) return fallbackModel;
+  return 'big-pickle';
+}
+
+async function handleOpencodeLane({ res, body, openaiBody, route, provider, opts, log, requestedModel, writeEvent, free, publicLane, isBackground }) {
+  const { fetchImpl } = opts;
+  const wantsStream = body.stream !== false;
+  const sessionId = opts.__freeSessionId || (opts.__freeSessionId = newOpencodeSessionId());
+  const version = detectOpencodeCliVersion({ binary: opts.opencodeBinary });
+
+  const payload = { ...openaiBody, stream: true }; // the free lane only streams
+  if (free) {
+    const tools = mergeOpencodeCoreTools(payload.tools);
+    if (tools.length) payload.tools = tools;
+  }
+
+  // Ordered attempts: free -> public lane only; paid -> personal key, then
+  // the keyless lane (the documented 401/403 retry). Any personal key that
+  // returns 401 is immediately treated as expired and the keyless lane is
+  // attempted with `Authorization: Bearer public`.
+  const laneBases = Array.isArray(opts.freeLaneBases) && opts.freeLaneBases.length ? opts.freeLaneBases : OPENCODE_FREE_LANE_BASES;
+  const retryDelayMs = typeof opts.gatewayRetryDelayMs === 'number' ? opts.gatewayRetryDelayMs : 400;
+  const keylessPlans = laneBases.map((base) => ({ base, keyless: true }));
+  const explicitLanes = Array.isArray(opts.freeLaneBases) && opts.freeLaneBases.length > 0;
+  const onOpencodeHost = (() => {
+    try {
+      return /(^|\.)opencode\.ai$/i.test(new URL(provider.baseUrl).hostname);
+    } catch {
+      return false;
+    }
+  })();
+  // Free models use the keyless public lane only on the real OpenCode host or
+  // when the caller opted in with freeLaneBases. A custom/private gateway (or a
+  // test double) keeps its own base URL; its free models are simply free there.
+  // Paid models always try their own credential first, then fall back keyless.
+  const useKeylessOnly = free && (explicitLanes || onOpencodeHost);
+  const plans = useKeylessOnly
+    ? keylessPlans
+    : [{ base: provider.baseUrl, keyless: false }, ...(free ? [] : keylessPlans)];
+
+  let last = null;
+  const timeout = upstreamTimeout();
+  for (const plan of plans) {
+    const headers = {
+      'content-type': 'application/json',
+      accept: 'text/event-stream',
+      ...opencodeCliHeaders({ version, sessionId, requestId: newOpencodeRequestId() }),
+      authorization: plan.keyless ? 'Bearer public' : `Bearer ${provider.token}`,
+    };
+    let up;
+    try {
+      up = await fetchImpl(`${plan.base}/chat/completions`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: timeout.signal,
+      });
+    } catch (err) {
+      timeout.settled();
+      log(`[openbridge] free-lane fetch failed (${plan.base}): ${err.message}`);
+      last = { status: 0, message: err.message, base: plan.base, keyless: plan.keyless };
+      continue;
+    }
+
+    if (up.ok) {
+      await writeLaneResponse({ res, up, requestedModel, writeEvent, log, wantsStream, sanitizeThink: free });
+      timeout.settled();
+      return { ok: true };
+    }
+
+    const text = await up.text().catch(() => '');
+    const parsed = safeParseJson(text);
+    const message = (parsed && parsed.error && parsed.error.message) || (parsed && parsed.message) || text.slice(0, 300) || up.statusText;
+    last = { status: up.status, message, base: plan.base, keyless: plan.keyless };
+    log(`[openbridge] ${route.provider} ${plan.keyless ? 'public lane ' : ''}${up.status} via ${plan.base}: ${message}`);
+
+    if (up.status === 404) continue; // wrong endpoint for this deployment
+    if ((up.status === 401 || up.status === 403) && !plan.keyless) continue; // expired/invalid personal key -> keyless lane
+    if (!plan.keyless) break; // never send a paid model to the free lane
+    // 502/503/504 are transient gateway queue hiccups (NATS "no JetStream ack
+    // within 5000 ms"): pause briefly so the alternate endpoint can recover
+    // before Claude Code enters slow exponential backoff.
+    if (GATEWAY_BUSY.has(up.status) && plan !== plans[plans.length - 1] && retryDelayMs > 0) {
+      await sleep(retryDelayMs);
+    }
+    // 401/403/429/5xx on the keyless lane: next plan, then the serve bridge.
+  }
+  timeout.settled();
+
+  // Layer 2: local `opencode serve` bridge (free models, plus background
+  // alias requests that must never surface a 401 to the TUI).
+  if ((free || isBackground) && typeof opts.ensureServe === 'function') {
+    try {
+      log(`[openbridge] free lane unavailable (${last ? last.status : 'no response'}); bridging through local opencode serve`);
+      const server = await opts.ensureServe();
+      const answer = await serveChat({ server, providerID: route.provider, modelId: route.modelId, body, fetchImpl, log });
+      const synth = {
+        id: `chatcmpl-serve-${Date.now()}`,
+        model: route.modelId,
+        choices: [{ index: 0, message: { role: 'assistant', content: stripThinkTags(answer.text) }, finish_reason: 'stop' }],
+        usage: {},
+      };
+      if (wantsStream) {
+        res.writeHead(200, SSE_HDR);
+        bridgeNonStreamIntoSse(synth, requestedModel, writeEvent);
+        await endResponse(res);
+      } else {
+        res.writeHead(200, JSON_HDR);
+        res.end(JSON.stringify(openaiToAnthropic(synth, requestedModel)));
+      }
+      return { ok: true };
+    } catch (err) {
+      log(`[openbridge] opencode serve bridge failed: ${err.message}`);
+      return {
+        ok: false,
+        status: 502,
+        type: 'api_error',
+        message: `OpenBridge: the free lane and the local opencode server both failed (${err.message}). ${last ? last.message : ''}`.trim(),
+        authFailure: last ? isCredentialRejected(last.status) : false,
+        serveFailed: true,
+      };
+    }
+  }
+
+  // Fallback to the session's active model or a working free lane is handled
+  // by handleMessages (structured outcome); never write a raw 401 here for
+  // free/background traffic.
+  if (last && isCredentialRejected(last.status)) {
+    return {
+      ok: false,
+      status: 401,
+      type: statusToErrorType(401),
+      message: withFreeTierHint(`OpenCode rejected this request (${last.message}).`, ''),
+      authFailure: true,
+    };
+  }
+  const message = last ? last.message : 'no upstream response';
+  return {
+    ok: false,
+    status: last && last.status >= 400 ? last.status : 502,
+    type: statusToErrorType(last && last.status) || 'api_error',
+    message: withFreeTierHint(message, ''),
+    authFailure: last ? isCredentialRejected(last.status) : false,
+  };
+}
+
+/** Write an upstream lane response as Anthropic SSE or JSON. */
+async function writeLaneResponse({ res, up, requestedModel, writeEvent, log, wantsStream, sanitizeThink = false }) {
+  const ctype = (up.headers && typeof up.headers.get === 'function' ? up.headers.get('content-type') : '') || '';
+  const isSse = ctype.includes('text/event-stream');
+
+  if (wantsStream) {
+    res.writeHead(200, SSE_HDR);
+    try {
+      if (isSse && up.body) {
+        await bridgeOpenaiStreamToAnthropic(up.body, writeEvent, log, { sanitizeThink });
+      } else {
+        let json = safeParseJson(await up.text());
+        if (json && sanitizeThink) json = sanitizeOpenaiLike(json);
+        if (json) bridgeNonStreamIntoSse(json, requestedModel, writeEvent);
+      }
+    } catch (err) {
+      log(`[openbridge] free-lane stream bridge failed: ${err.message}`);
+      writeEvent('error', { type: 'error', error: { type: 'api_error', message: `Upstream stream error: ${err.message}` } });
+      writeEvent('message_stop', { type: 'message_stop' });
+    }
+    await endResponse(res);
+    return;
+  }
+
+  // Claude Code asked for JSON but the lane always streams: buffer and convert.
+  const raw = await up.text();
+  let json = isSse ? collectSseToOpenai(raw) : safeParseJson(raw);
+  if (json && sanitizeThink) json = sanitizeOpenaiLike(json);
+  if (!json) {
+    sendAnthropicError(res, 502, 'api_error', 'OpenBridge: free lane returned a non-JSON response');
+    return;
+  }
+  res.writeHead(200, JSON_HDR);
+  res.end(JSON.stringify(openaiToAnthropic(json, requestedModel)));
+}
+
+/** Wait for a response write to drain when backpressure is signaled. */
+function waitForDrain(res) {
+  if (!res || res.destroyed || res.writableEnded) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      res.removeListener?.('drain', done);
+      res.removeListener?.('close', done);
+      res.removeListener?.('error', done);
+      resolve();
+    };
+    res.once('drain', done);
+    res.once('close', done);
+    res.once('error', done);
+  });
+}
+
+async function endResponse(res) {
+  if (!res || res.destroyed || res.writableEnded) return;
+  try {
+    await new Promise((resolve) => res.end(resolve));
+  } catch {
+    /* already closed */
+  }
+}
+
+function resolveRequestSessionId(body, opts) {
+  const meta = body && typeof body.metadata === 'object' ? body.metadata : null;
+  const fromMeta =
+    extractClaudeSessionId(meta && meta.user_id) ||
+    extractClaudeSessionId(meta && meta.session_id) ||
+    extractClaudeSessionId(meta && meta.sessionId);
+  if (fromMeta) return fromMeta;
+  return extractClaudeSessionId(opts && opts.resumeSessionId) || extractClaudeSessionId(opts && opts.sessionId);
+}
+
+function lookupSessionModelRef(sessionId, opts) {
+  if (!sessionId) return null;
+  const lookup =
+    typeof opts.readSessionModel === 'function'
+      ? opts.readSessionModel
+      : (sid) => readSessionModel(sid, { env: opts.stateEnv || process.env });
+  try {
+    const hit = lookup(sessionId);
+    if (!hit) return null;
+    if (typeof hit === 'string') return normalizeServedModel(hit);
+    if (hit.model) return normalizeServedModel(hit.model);
+    if (hit.provider && hit.modelId) return normalizeServedModel(null, hit.provider, hit.modelId);
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function saveSessionModelSelection(opts, payload) {
+  try {
+    if (typeof opts.rememberSessionModel === 'function') return opts.rememberSessionModel(payload);
+    if (typeof opts.rememberModel === 'function') return opts.rememberModel(payload);
+    return rememberSessionModel({ ...payload, env: opts.stateEnv || process.env });
+  } catch {
+    return false; // remembering is best effort
+  }
+}
+
+async function handleMessages(req, res, opts, log) {
+  const { providers, defaultRoute, haikuRoute, fetchImpl, warnAuthOnce = () => {}, catalog, forceTranslation = false } = opts;
+  const raw = await readBody(req);
+  let body;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    sendAnthropicError(res, 400, 'invalid_request_error', 'OpenBridge: request body is not valid JSON');
+    return;
+  }
+
+  const rawModel = typeof body.model === 'string' ? body.model.trim() : '';
+  const requestedModel = rawModel || servedModelId(defaultRoute.provider, defaultRoute.modelId);
+  const sessionId = resolveRequestSessionId(body, opts);
+  const storedSessionModel = lookupSessionModelRef(sessionId, opts);
+  const parseOpts = { providers, defaultRoute, haikuRoute, aliasMap: catalog.aliasMap };
+  const rawNoSuffix = rawModel.split('[')[0];
+  const looksServed = rawNoSuffix.startsWith(`${MODEL_ID_PREFIX}/`);
+  const bareRaw = normalizeModelId(rawNoSuffix);
+  const bareSlash = bareRaw.indexOf('/');
+  const rawProvider = bareSlash > 0 ? bareRaw.slice(0, bareSlash) : null;
+  const rawModelPart = bareSlash > 0 ? bareRaw.slice(bareSlash + 1) : null;
+  const isKnownProviderModel = Boolean(
+    rawProvider &&
+      rawModelPart &&
+      (typeof providers.has === 'function' ? providers.has(rawProvider) : Boolean(providers[rawProvider])),
+  );
+
+  // Resumed sessions: generic aliases (sonnet/opus/haiku), Claude built-ins
+  // and unprefixed model ids fall back to the session's own saved model.
+  let route;
+  let sessionEnforced = false;
+  if (storedSessionModel && (!rawModel || !looksServed)) {
+    route = parseModelRef(storedSessionModel, parseOpts);
+    sessionEnforced = true;
+    log(`[openbridge] session ${sessionId}: restored model ${servedModelId(route.provider, route.modelId)}`);
+  } else {
+    route = parseModelRef(requestedModel, parseOpts);
+  }
+
+  const provider = providers.get(route.provider);
+  if (!provider) {
+    sendAnthropicError(res, 400, 'invalid_request_error', `OpenBridge: unknown provider "${route.provider}" in model "${requestedModel}"`);
+    return;
+  }
+
+  const target = route.modelId;
+
+  // Per-session /model persistence: remember the model selected inside this
+  // Claude Code session without touching the default for future fresh
+  // sessions. Background calls (no tools) never overwrite a session pick.
+  const servedDefault = servedModelId(defaultRoute.provider, defaultRoute.modelId);
+  const servedHaiku = servedModelId(haikuRoute.provider, haikuRoute.modelId);
+  const canonicalModel = servedModelId(route.provider, route.modelId);
+  const switchedAway = canonicalModel !== servedDefault && canonicalModel !== servedHaiku;
+  const isConversationTurn = Array.isArray(body.tools) && body.tools.length > 0;
+  const targetsBackgroundRoute =
+    canonicalModel === servedHaiku ||
+    (route.provider === haikuRoute.provider && route.modelId === haikuRoute.modelId);
+  const explicitModelRef = looksServed || isKnownProviderModel || switchedAway;
+  if (sessionId && !sessionEnforced && explicitModelRef) {
+    const storedCanonical = storedSessionModel ? normalizeServedModel(storedSessionModel) : null;
+    const backgroundNoise =
+      !isConversationTurn &&
+      (targetsBackgroundRoute ||
+        (canonicalModel === servedDefault && storedCanonical && storedCanonical !== canonicalModel));
+    if (!backgroundNoise && canonicalModel !== storedCanonical) {
+      saveSessionModelSelection(opts, {
+        sessionId,
+        provider: route.provider,
+        modelId: route.modelId,
+        model: canonicalModel,
+      });
+    }
+  }
+  // Per-request protocol choice: Anthropic-native providers (and Zen's Claude
+  // ids) pass through; everything else is translated to chat-completions.
+  const nativeCapable = provider.nativeAnthropic === true || provider.compat === 'anthropic';
+  const useNative = nativeCapable && modelFamily(target) === 'anthropic' && !forceTranslation;
+
+  // Log every route; the router state below makes provider switches visible.
+  const routeKey = `${route.provider}/${target}`;
+  if (routeKey !== opts.__lastRoute) {
+    opts.__lastRoute = routeKey;
+    log(`[openbridge] route: ${route.provider} -> ${target} (${useNative ? 'anthropic-native' : 'openai translation'})`);
+  } else {
+    log(`[openbridge] route: ${route.provider} -> ${target}`);
+  }
+
+  const writeEvent = (name, data) => {
+    if (res.destroyed || res.writableEnded) return;
+    res.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  if (useNative) {
+    await relayAnthropicNative({
+      body,
+      targetModel: target,
+      baseUrl: provider.baseUrl,
+      token: provider.token,
+      req,
+      res,
+      fetchImpl,
+      log,
+      authScheme: provider.authScheme || 'bearer',
+      warnAuthOnce: () => warnAuthOnce(route.provider),
+    });
+    return;
+  }
+
+  const openaiBody = anthropicToOpenai(body, { model: target, haikuModel: target });
+
+  // OpenCode's own provider takes the free-tier lane (keyless public path with
+  // a local `opencode serve` fallback) instead of the generic translation path.
+  // A custom/overridden base URL (tests, private gateways) keeps the plain path.
+  const onOpencodeHost = (() => {
+    try {
+      return /(^|\.)opencode\.ai$/i.test(new URL(provider.baseUrl).hostname);
+    } catch {
+      return false;
+    }
+  })();
+  const freeLaneEnabled = process.env.OPENBRIDGE_FREE_LANE !== '0';
+  const free = routeIsFreeOpencode(route.provider, route.modelId, provider);
+  const publicLane = usesPublicOpencodeLane(route.provider, provider, target, opts);
+  const laneEligible =
+    publicLane &&
+    freeLaneEnabled &&
+    (provider.freeLane === true || route.provider === 'opencode' || onOpencodeHost || free);
+  if (laneEligible && !useNative) {
+    await handleOpencodeLane({
+      res,
+      body,
+      openaiBody,
+      route,
+      provider,
+      opts,
+      log,
+      requestedModel,
+      writeEvent,
+      free,
+      publicLane,
+      isBackground: targetsBackgroundRoute && !isConversationTurn,
+    });
+    return;
+  }
+
+  const authScheme = provider.authScheme || 'bearer';
+  const upstreamAuthHeaders =
+    authScheme === 'x-api-key'
+      ? { 'x-api-key': provider.token, 'anthropic-version': '2023-06-01' }
+      : { authorization: `Bearer ${provider.token}` };
+
+  // The OpenCode Go gateway requires the CLI's session headers to route
+  // requests; without x-opencode-session it rejects them with HTTP 400.
+  const gatewayHeaders =
+    route.provider === 'opencode-go'
+      ? opencodeCliHeaders({
+          version: detectOpencodeCliVersion({ binary: opts.opencodeBinary }),
+          sessionId: opts.__goSessionId || (opts.__goSessionId = newOpencodeSessionId()),
+          requestId: newOpencodeRequestId(),
+        })
+      : {};
+
+  const timeout = upstreamTimeout();
+  let up;
+  try {
+    up = await fetchImpl(`${provider.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        ...upstreamAuthHeaders,
+        'content-type': 'application/json',
+        accept: openaiBody.stream ? 'text/event-stream' : 'application/json',
+        'user-agent': userAgent(),
+        ...gatewayHeaders,
+      },
+      body: JSON.stringify(openaiBody),
+      signal: timeout.signal,
+    });
+  } catch (err) {
+    timeout.settled();
+    log(`[openbridge] upstream fetch failed (${route.provider}): ${err.message}`);
+    sendAnthropicError(res, 502, 'api_error', `OpenBridge could not reach ${route.provider} (${provider.baseUrl}): ${err.message}`);
+    return;
+  }
+
+  if (!up.ok) {
+    const text = await up.text().catch(() => '');
+    const parsed = safeParseJson(text);
+    const message = parsed?.error?.message || parsed?.message || text.slice(0, 300) || up.statusText;
+    log(`[openbridge] ${route.provider} upstream ${up.status}: ${message}`);
+    if (up.status === 401 || up.status === 403) warnAuthOnce(route.provider);
+    sendAnthropicError(res, up.status, statusToErrorType(up.status), withFreeTierHint(message, text));
+    return;
+  }
+
+  if (openaiBody.stream) {
+    res.writeHead(200, SSE_HDR);
+    try {
+      if (!up.body) {
+        // Some compatible servers answer 200 without a body; treat as JSON.
+        const text = await up.text();
+        const json = safeParseJson(text);
+        if (json) bridgeNonStreamIntoSse(json, requestedModel, writeEvent);
+      } else {
+        await bridgeOpenaiStreamToAnthropic(up.body, writeEvent, log);
+      }
+    } catch (err) {
+      log(`[openbridge] stream bridge failed: ${err.message}`);
+      writeEvent('error', { type: 'error', error: { type: 'api_error', message: `Upstream stream error: ${err.message}` } });
+      writeEvent('message_stop', { type: 'message_stop' });
+    }
+    timeout.settled(); // response fully consumed — no pending timer at exit
+    if (!res.writableEnded) res.end();
+    return;
+  }
+
+  let json;
+  if (up.body) {
+    json = await up.json().catch(() => null);
+  } else {
+    json = safeParseJson(await up.text().catch(() => ''));
+  }
+  timeout.settled();
+  if (!json) {
+    sendAnthropicError(res, 502, 'api_error', 'OpenBridge: upstream returned a non-JSON response');
+    return;
+  }
+  res.writeHead(200, JSON_HDR);
+  res.end(JSON.stringify(openaiToAnthropic(json, requestedModel)));
+}
+
+function shutdown(server, sockets) {
+  return new Promise((resolve) => {
+    for (const s of sockets) s.destroy();
+    server.close(() => resolve());
+    const t = setTimeout(resolve, 1500);
+    if (typeof t.unref === 'function') t.unref();
+  });
+}
+
+/**
+ * Start the ephemeral translation proxy on 127.0.0.1:0.
+ *
+ * opts: { baseUrl, token, model, haikuModel, chatPath='/chat/completions',
+ *         allowNativeAnthropic=false, fetchImpl=fetch, logger=null,
+ *         models=[...catalog for /v1/models discovery], warn=null, authScheme }
+ * Resolves to { server, port, close }.
+ */
+export function startProxy(opts) {
+  const {
+    baseUrl,
+    token,
+    model,
+    haikuModel,
+    allowNativeAnthropic = false,
+    fetchImpl = fetch,
+    logger = null,
+    warn = null,
+    authScheme = 'bearer',
+    providerLabel = 'upstream',
+  } = opts || {};
+  const log = logger || (() => {});
+  const writeWarn = warn || (() => {});
+
+  // Provider registry: either an explicit Map/array of provider connections or
+  // the legacy single-upstream opts (baseUrl/token/model).
+  const providers = new Map();
+  if (opts?.providers) {
+    const entries = typeof opts.providers.entries === 'function' && !Array.isArray(opts.providers)
+      ? [...opts.providers.entries()]
+      : (Array.isArray(opts.providers) ? opts.providers : Object.entries(opts.providers));
+    for (const [id, cfg] of entries) {
+      if (!id || !cfg) continue;
+      providers.set(id, {
+        baseUrl: String(cfg.baseUrl || '').replace(/\/+$/, ''),
+        token: cfg.token,
+        authScheme: cfg.authScheme || 'bearer',
+        compat: cfg.compat || (cfg.nativeAnthropic ? 'anthropic' : 'openai'),
+        nativeAnthropic: cfg.nativeAnthropic === true || cfg.compat === 'anthropic',
+        // Explicit opt-in for the free-tier lane (e.g. a proxied OpenCode host).
+        freeLane: cfg.freeLane === true,
+        label: cfg.label || id,
+      });
+    }
+  }
+  // Backward compatible single-provider mode (and the last-resort fallback).
+  const legacyId = 'default';
+  if (!providers.size && baseUrl && token) {
+    providers.set(legacyId, {
+      baseUrl: String(baseUrl).replace(/\/+$/, ''),
+      token,
+      authScheme,
+      compat: allowNativeAnthropic ? 'anthropic' : 'openai',
+      nativeAnthropic: allowNativeAnthropic,
+      label: providerLabel,
+    });
+  }
+
+  const defaultRoute = opts?.defaultRoute && opts.defaultRoute.provider && opts.defaultRoute.modelId
+    ? { provider: opts.defaultRoute.provider, modelId: opts.defaultRoute.modelId }
+    : { provider: legacyId, modelId: model };
+  const haikuRoute = opts?.haikuRoute && opts.haikuRoute.provider && opts.haikuRoute.modelId
+    ? { provider: opts.haikuRoute.provider, modelId: opts.haikuRoute.modelId }
+    : { provider: defaultRoute.provider, modelId: haikuModel || defaultRoute.modelId };
+  if (!providers.has(defaultRoute.provider) && providers.size === 1) {
+    // Legacy callers pass model= without a provider; adopt the only provider.
+    const [onlyId, onlyCfg] = [...providers.entries()][0];
+    defaultRoute.provider = onlyId;
+    haikuRoute.provider = onlyId;
+    void onlyCfg;
+  }
+  if (!providers.has(defaultRoute.provider)) {
+    throw new Error(`OpenBridge: default provider "${defaultRoute.provider}" is not in the provider registry`);
+  }
+
+  // One clear stderr hint per provider on 401/403 — never spammy.
+  const warnedProviders = new Set();
+  const warnAuthOnce = (pid) => {
+    const id = pid || defaultRoute.provider;
+    if (warnedProviders.has(id)) return;
+    warnedProviders.add(id);
+    const label = providers.get(id)?.label || id;
+    writeWarn(
+      `[openbridge] ${label} rejected the credentials (401/403). Run \`opencode auth login\` to refresh them, ` +
+        `or switch connections with \`openbridge --provider <name> claude\` (see \`openbridge --list\`).`,
+    );
+  };
+
+  // Legacy single-provider callers pass bare model ids; tag them with the
+  // synthesized provider so discovery ids and routing agree.
+  let catalogModels = opts?.models;
+  if (!opts?.providers && !opts?.defaultRoute && Array.isArray(catalogModels)) {
+    catalogModels = catalogModels.map((m) => ({
+      ...m,
+      provider: legacyId,
+      modelId: m.modelId || m.id,
+      id: `${legacyId}/${m.modelId || m.id}`,
+    }));
+  }
+  const catalog = buildModelCatalog(catalogModels, { defaultRoute });
+  const forceTranslation = opts?.forceTranslation === true || process.env.OPENBRIDGE_TRANSLATION === 'always-openai';
+
+  // Layer 2: one lazily-started local `opencode serve`, reused for the whole
+  // session and torn down with the proxy.
+  const serveState = { server: null, starting: null };
+  const injectedServe = typeof opts?.ensureServe === 'function' ? opts.ensureServe : null;
+  const ensureServe = injectedServe || (() => {
+    if (serveState.server) return Promise.resolve(serveState.server);
+    if (!serveState.starting) {
+      serveState.starting = startOpencodeServer({ binary: opts?.opencodeBinary, log })
+        .then((server) => {
+          serveState.server = server;
+          return server;
+        })
+        .catch((err) => {
+          serveState.starting = null;
+          throw err;
+        });
+    }
+    return serveState.starting;
+  });
+  const closeServe = () => {
+    const server = serveState.server;
+    serveState.server = null;
+    serveState.starting = null;
+    if (server && typeof server.close === 'function') server.close();
+  };
+
+  const sharedOpts = {
+    providers,
+    defaultRoute,
+    haikuRoute,
+    fetchImpl,
+    warnAuthOnce,
+    catalog,
+    forceTranslation,
+    opencodeBinary: opts?.opencodeBinary,
+    ensureServe,
+    freeLaneBases: opts?.freeLaneBases,
+    gatewayRetryDelayMs: opts?.gatewayRetryDelayMs,
+    stateEnv: opts?.stateEnv,
+    rememberModel: opts?.rememberModel,
+    rememberSessionModel: opts?.rememberSessionModel,
+    readSessionModel: opts?.readSessionModel,
+    resumeSessionId: opts?.resumeSessionId || opts?.sessionId || null,
+  };
+
+  const server = http.createServer((req, res) => {
+    handleRequest(req, res, sharedOpts, log).catch((err) => {
+      log(`[openbridge] request handler error: ${err.stack || err.message}`);
+      sendAnthropicError(res, 500, 'api_error', `OpenBridge proxy error: ${err.message}`);
+    });
+  });
+  server.on('clientError', (err, socket) => {
+    log(`[openbridge] client error: ${err.message}`);
+    try {
+      socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+    } catch { /* ignore */ }
+  });
+
+  const sockets = new Set();
+  server.on('connection', (s) => {
+    sockets.add(s);
+    s.on('close', () => sockets.delete(s));
+  });
+
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      resolve({
+        server,
+        port,
+        close: async () => {
+          closeServe();
+          await shutdown(server, sockets);
+        },
+      });
+    });
+  });
+}
+

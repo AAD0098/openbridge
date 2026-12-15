@@ -1,0 +1,697 @@
+#!/usr/bin/env node
+// bin/cli.js — openbridge CLI entrypoint.
+//
+//   openbridge [flags] claude [claude-flags...]
+//
+// OpenBridge-specific flags must come before the `claude` subcommand; every
+// argument after `claude` is forwarded to the claude binary untouched (so
+// claude's own -p/--print flag never collides with openbridge's).
+
+import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+// Windows prints DEP0190 when a child is spawned with args + shell:true. We never
+// do that (src/spawn.js), but third-party deps can, and the warning corrupts the
+// live Claude Code TUI. Silence the deprecation channel for this process tree.
+process.noDeprecation = true;
+import {
+  OpenBridgeError,
+  detectInstallation,
+  detectOpencodeCliVersion,
+  installationGuide,
+  listConnectedProviders,
+  modelFamily,
+  noProvidersGuide,
+  readSessionModel,
+  resolveUpstream,
+  runOpencodeModels,
+  selectInitialModel,
+  selectSmallModel,
+  splitModelRef,
+  syncAllCatalogs,
+} from '../src/opencode.js';
+import { servedModelId, startProxy } from '../src/proxy.js';
+import {
+  buildClaudeEnv,
+  claudeNotFoundHint,
+  createClaudeSettingsGuard,
+  createLaunchSettings,
+  extractResumeSessionId,
+  findClaudeExecutable,
+  hasResumeFlag,
+  runClaude,
+  withInitialModel,
+  withSettingsFile,
+} from '../src/runner.js';
+import { createPreflight, isPrintMode, supportsAnsi } from '../src/ui.js';
+import { VERSION } from '../src/version.js';
+
+const HELP = `openbridge — run Claude Code on your local OpenCode models (incl. free Zen models)
+
+USAGE
+  openbridge [flags] claude [claude-flags...]
+  openbridge [flags] --claude [claude-flags...]   # --claude is an exact alias
+
+FLAGS (must come before the "claude" subcommand)
+  -m, --model <id>        OpenCode model id to use (e.g. big-pickle, claude-sonnet-5,
+                          opencode-go/glm-5.3): wins over opencode.json "model"
+  -p, --provider <name>   Use a specific provider from auth.json/opencode.json
+                          (e.g. openrouter, google, nvidia, anthropic). Everything
+                          after "claude" belongs to claude, so claude's own -p is safe.
+  --haiku-model <id>      Model for Claude Code's lightweight background/sub-agent calls
+                          (default: same as --model, or opencode.json "small_model")
+  --list                  List the active provider's chat-capable models, then exit
+  --verbose               Log proxy translation + model routing to stderr
+  -h, --help              Show this help
+  -v, --version           Show version
+
+Every launch runs a preflight: OpenCode install check, connected-provider
+discovery, then "opencode models" itself — OpenCode's own catalog, run in your
+working directory so it applies your opencode.json[c], auth.json, project .env
+and models.dev state. Provider /models endpoints only enrich names and [free]
+tags; OpenCode decides which models exist. Inside Claude Code /model lists those
+models as claude-code/<provider>/<model-id> and switching mid-session re-routes
+to that provider automatically. Your
+opencode.json "model" (or the best model of your highest-priority connected
+provider) becomes the default, never a hardcoded free id.
+
+  --refresh               Refresh the catalog via "opencode models --refresh"
+                          (falls back cleanly when OpenCode lacks the flag)
+
+EXAMPLES
+  openbridge claude                       # zero-config session (auto default model)
+  openbridge claude --resume              # resume a bridged session with its saved /model pick
+  openbridge claude -r <session-id>       # resume a specific session and restore its model
+  openbridge claude --continue            # flags after "claude" are forwarded untouched
+  openbridge -m big-pickle claude -p "explain this repo"
+  openbridge --provider openrouter claude # use your openrouter credentials instead
+  openbridge --provider openrouter --list # inspect that provider's models
+  openbridge --provider openrouter --claude -p "hello"   # --claude alias + forwarded -p
+  openbridge --list                       # inspect the default (Zen) setup
+
+RESUMING A BRIDGED SESSION
+  Run "openbridge claude --resume" (or "openbridge claude -r <session-id>") from
+  the terminal so OpenBridge sets the local gateway environment and restores the
+  session's saved model. Using /resume inside a running Claude Code session goes
+  through Claude Code's background daemon, which does not inherit the shell's
+  gateway env vars. Each OpenBridge launch uses an isolated Claude Code settings
+  file; fresh sessions always start on the configured default model.
+
+ENVIRONMENT
+  OPENBRIDGE_MODEL / OPENBRIDGE_HAIKU_MODEL   model overrides (flags win)
+  OPENBRIDGE_UPSTREAM_URL                     override the upstream base URL
+  OPENBRIDGE_TRANSLATION=always-openai        force OpenAI translation even for Claude ids
+  OPENBRIDGE_SYNC_TIMEOUT_MS=2000             per-provider live /models timeout
+  OPENBRIDGE_NO_UI=1                          disable the animated preflight UI
+  OPENBRIDGE_FREE_LANE=0                      disable the keyless free lane + opencode serve bridge
+  OPENBRIDGE_ZEN_API_KEY / OPENCODE_ZEN_API_KEY  Zen credential (else read from OpenCode auth.json)
+  OPENCODE_AUTH_JSON / OPENCODE_AUTH_CONTENT  alternate auth.json path / inline auth blob
+  OPENCODE_MODELS_PATH                        alternate models cache path
+  CLAUDE_PATH                                 explicit claude executable path
+
+Everything stays local: the proxy binds to 127.0.0.1 on an OS-assigned port,
+lives only as long as the claude child process, and your normal claude runs
+are completely untouched.
+`;
+
+export function parseCli(argv) {
+  const flags = { model: null, haikuModel: null, provider: null, list: false, verbose: false, help: false, version: false };
+  const claudeArgs = [];
+  let command = null;
+
+  const needValue = (name) => {
+    throw new Error(`Flag ${name} requires a value`);
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (command) {
+      // Everything after the "claude" subcommand belongs to claude — forward
+      // untouched (including claude's own -p/--print).
+      claudeArgs.push(a);
+      continue;
+    }
+    // "claude" and "--claude" are exact aliases for the subcommand; everything
+    // after either one belongs to the claude binary (including its own -p).
+    if (a === 'claude' || a === '--claude' || a === 'claude-code') {
+      command = 'claude';
+      continue;
+    }
+    if (a === 'help') {
+      flags.help = true;
+      continue;
+    }
+    if (a === 'version') {
+      flags.version = true;
+      continue;
+    }
+    if (a === '--') continue;
+    if (a === '--list') { flags.list = true; continue; }
+    if (a === '--refresh') { flags.refresh = true; continue; }
+    if (a === '--verbose') { flags.verbose = true; continue; }
+    if (a === '--help' || a === '-h') { flags.help = true; continue; }
+    if (a === '--version' || a === '-v') { flags.version = true; continue; }
+    if (a === '--model' || a === '-m') { flags.model = argv[++i] || needValue(a); continue; }
+    if (a === '--haiku-model') { flags.haikuModel = argv[++i] || needValue(a); continue; }
+    if (a === '--provider' || a === '-p') { flags.provider = argv[++i] || needValue(a); continue; }
+    if (a.startsWith('--model=')) { flags.model = a.slice('--model='.length); continue; }
+    if (a.startsWith('--haiku-model=')) { flags.haikuModel = a.slice('--haiku-model='.length); continue; }
+    if (a.startsWith('--provider=')) { flags.provider = a.slice('--provider='.length); continue; }
+    if (a.startsWith('-')) {
+      const err = new Error(`Unknown openbridge flag: ${a}\n\n${HELP}`);
+      err.usageError = true;
+      throw err;
+    }
+    const unknownCmd = new Error(`Unknown command: ${a}\n\nDid you mean "openbridge claude" (or --claude)?\n\n${HELP}`);
+    unknownCmd.usageError = true;
+    throw unknownCmd;
+  }
+  return { flags, command, claudeArgs };
+}
+
+/**
+ * OpenCode's own model list (`opencode models`), run in the user's working
+ * directory so it applies their config, credentials and models.dev state.
+ * Returns null when the CLI cannot answer, so callers fall back to provider
+ * /models endpoints.
+ */
+async function opencodeModelList(install, log = () => {}, { refresh = false } = {}) {
+  if (!install.binary) return null;
+  const res = await runOpencodeModels({
+    binary: install.binary,
+    cwd: process.cwd(),
+    refresh: refresh || process.env.OPENBRIDGE_REFRESH === '1',
+  });
+  if (res.note) log(res.note);
+  if (!res.ok) {
+    log(`opencode models unavailable (${res.error}); falling back to provider /models`);
+    return null;
+  }
+  return res;
+}
+
+async function doList(flags) {
+  const install = detectInstallation({ env: process.env });
+  if (!install.installed) {
+    process.stderr.write(`${installationGuide(install.discovery)}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  const providers = listConnectedProviders({ discovery: install.discovery, env: process.env });
+  const connected = providers.filter((p) => p.connected);
+  if (!connected.length) {
+    process.stderr.write(`${noProvidersGuide(install.discovery)}\n`);
+    process.exitCode = 1;
+    return;
+  }
+
+  // OpenCode's own catalog decides which models exist; provider /models only
+  // enriches metadata.
+  const cli = await opencodeModelList(install, () => {}, { refresh: flags.refresh });
+  const sync = await syncAllCatalogs({
+    providers: connected,
+    discovery: install.discovery,
+    cliModels: cli ? cli.models : null,
+  });
+  const routableIds = connected.filter((p) => p.routable).map((p) => p.id);
+  const initial = selectInitialModel({
+    models: sync.models,
+    config: install.discovery.config,
+    providerIds: flags.provider ? [flags.provider] : routableIds,
+    modelOverride: flags.model,
+  });
+
+  const lines = [];
+  lines.push('OpenCode installation:');
+  lines.push(`  binary: ${install.binary || '(not on PATH)'}`);
+  lines.push(`  auth.json:  ${install.discovery.authPath || '(not found)'}`);
+  lines.push(`  config:     ${(install.discovery.configPaths || []).join(', ') || '(not found)'}`);
+  lines.push('');
+  lines.push(`Providers (${connected.length} connected):`);
+  for (const p of connected) {
+    const s = sync.summary.find((x) => x.provider === p.id);
+    const count = s ? `${s.count} models (${s.source})` : 'no catalog';
+    const mark = s && s.count ? '+' : '~';
+    lines.push(`  ${mark} ${p.id} (connected${p.routable ? '' : ', unsupported protocol'}) — ${count}`);
+  }
+  lines.push('');
+  const skippedCount = cli ? cli.models.length - sync.models.length : 0;
+  lines.push(
+    `Model source: ${cli ? `opencode models (${cli.models.length} ids)` : 'provider /models (opencode models unavailable)'}` +
+      (skippedCount > 0 ? `, ${skippedCount} not routable here` : ''),
+  );
+  if (initial) {
+    const small = selectSmallModel({
+      models: sync.models,
+      config: install.discovery.config,
+      providerIds: [initial.provider],
+      fallback: { provider: initial.provider, modelId: initial.modelId },
+    });
+    lines.push(`Default route: ${servedModelId(initial.provider, initial.modelId)} (${initial.source})`);
+    lines.push(`Haiku/background route: ${servedModelId(initial.provider, small.modelId)}`);
+  } else {
+    lines.push('Default route: (none resolved) — pass --model <provider>/<model>');
+  }
+  lines.push('');
+  lines.push(`Models (${sync.models.length} chat-capable across providers):`);
+  for (const m of sync.models.slice(0, 40)) {
+    lines.push(`  ${servedModelId(m.provider, m.modelId)}${m.name && m.name !== m.modelId ? ` — ${m.name}` : ''}${m.free ? ' [free]' : ''}`);
+  }
+  if (sync.models.length > 40) lines.push(`  … and ${sync.models.length - 40} more`);
+
+  process.stdout.write(`${lines.join('\n')}\n`);
+  process.exitCode = 0;
+}
+
+async function main() {
+  const { flags, command, claudeArgs } = parseCli(process.argv.slice(2));
+
+  if (flags.version) {
+    process.stdout.write(`openbridge ${VERSION}\n`);
+    process.exitCode = 0;
+    return;
+  }
+  if (flags.help) {
+    process.stdout.write(`${HELP}\n`);
+    process.exitCode = 0;
+    return;
+  }
+  if (flags.list) {
+    await doList(flags);
+    return;
+  }
+  if (!command) {
+    process.stderr.write('Hint: run `openbridge claude` to start Claude Code.\n\n');
+    process.stdout.write(`${HELP}\n`);
+    process.exitCode = 1;
+    return;
+  }
+
+  const verbose = flags.verbose;
+  // Once claude owns the terminal, stderr belongs to its TUI renderer: any
+  // stray write corrupts the screen. Flags flip at the spawn below.
+  let claudeOwnsTerminal = false;
+  const log = (m) => {
+    if (verbose) process.stderr.write(`${m.startsWith('[openbridge]') ? m : `[openbridge] ${m}`}\n`);
+  };
+  // Auth-failure hints go to stderr before launch (and in non-interactive
+  // runs), but never into a live interactive TUI unless --verbose: a failing
+  // background request must fail over silently instead of redrawing the screen.
+  const warn = (m) => {
+    if (claudeOwnsTerminal && !verbose) return;
+    process.stderr.write(`${m.startsWith('[openbridge]') ? m : `[openbridge] ${m}`}\n`);
+  };
+
+  // Animated preflight only on a real TTY and never in claude -p/print mode,
+  // so piped stdout/JSON is never corrupted.
+  const interactive = supportsAnsi(process.stderr, process.env) && !isPrintMode(claudeArgs);
+  const ui = createPreflight({ enabled: interactive, version: VERSION });
+  let uiCleaned = false;
+  const onSigInt = () => onSignal('SIGINT');
+  const onSigTerm = () => onSignal('SIGTERM');
+  const detachSignals = () => {
+    process.removeListener('SIGINT', onSigInt);
+    process.removeListener('SIGTERM', onSigTerm);
+  };
+  const cleanupUi = () => {
+    if (uiCleaned) return;
+    uiCleaned = true;
+    detachSignals();
+    ui.cleanup();
+  };
+  const onSignal = (sig) => {
+    cleanupUi();
+    process.exit(sig === 'SIGINT' ? 130 : 143);
+  };
+  process.once('SIGINT', onSigInt);
+  process.once('SIGTERM', onSigTerm);
+
+  await ui.banner();
+
+  // ---- Step 1: OpenCode installation check --------------------------------
+  const stepInstall = ui.beginStep('Checking OpenCode installation');
+  const install = detectInstallation({ env: process.env });
+  if (!install.installed) {
+    stepInstall.fail('not found');
+    cleanupUi();
+    process.stderr.write(`\n${installationGuide(install.discovery)}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  const opencodeVersion = detectOpencodeCliVersion({ binary: install.binary, env: process.env });
+  const authKeys = Object.keys(install.discovery.auth || {});
+  const authStatus = install.discovery.authPath
+    ? authKeys.length
+      ? `${authKeys.length} provider${authKeys.length === 1 ? '' : 's'} connected`
+      : 'no credentials'
+    : 'not found';
+  const configDir =
+    (install.discovery.configPaths || []).join(', ') || install.discovery.configPath || '(none)';
+  stepInstall.succeed(
+    `OpenCode ${opencodeVersion} · ${install.binary || install.discovery.authPath || install.discovery.configPath || 'config found'}`,
+  );
+
+  // ---- Step 2: connected providers ---------------------------------------
+  const stepProviders = ui.beginStep('Finding connected providers');
+  const providers = listConnectedProviders({ discovery: install.discovery, env: process.env });
+  const connected = providers.filter((p) => p.connected);
+  if (!connected.length) {
+    stepProviders.fail('none connected');
+    cleanupUi();
+    process.stderr.write(`\n${noProvidersGuide(install.discovery)}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  stepProviders.succeed(`${connected.length} connected`);
+
+  // ---- Step 3: OpenCode's own model catalog (+ metadata enrichment) ------
+  const stepSync = ui.beginStep('Syncing models from OpenCode');
+  const syncTimeout = Number(process.env.OPENBRIDGE_SYNC_TIMEOUT_MS) || undefined;
+  const cli = await opencodeModelList(install, log, { refresh: flags.refresh });
+  const sync = await syncAllCatalogs({
+    providers: connected,
+    discovery: install.discovery,
+    cliModels: cli ? cli.models : null,
+    ...(syncTimeout ? { timeoutMs: syncTimeout } : {}),
+    log,
+  });
+  const syncDetail = cli
+    ? `${cli.models.length} models from opencode models`
+    : sync.summary.map((s) => `${s.count} from ${s.provider}`).join(', ') || 'no models';
+  stepSync.succeed(syncDetail);
+  const freeCount = sync.models.filter((m) => m.free).length;
+
+  // ---- Resolve the initial default route (flags / config) ----------------
+  let modelFlag = flags.model;
+  let providerFlag = flags.provider;
+  if (modelFlag) {
+    const ref = splitModelRef(modelFlag, new Set(connected.map((p) => p.id)));
+    if (ref) {
+      providerFlag = ref.provider;
+      modelFlag = ref.modelId;
+    }
+  }
+  const resumeMode = hasResumeFlag(claudeArgs);
+  const resumeSessionId = extractResumeSessionId(claudeArgs);
+  const restoredSession = resumeSessionId
+    ? readSessionModel(resumeSessionId, { env: process.env })
+    : null;
+  const stepDefault = ui.beginStep('Resolving default model');
+  const routableIds = connected.filter((p) => p.routable).map((p) => p.id);
+  // Fresh sessions ALWAYS start on the configured default (opencode.json[c]
+  // "model" -> highest-priority provider). Per-session /model picks live in
+  // state.json under sessions[sessionId] and are restored by the proxy.
+  const initial = selectInitialModel({
+    models: sync.models,
+    config: install.discovery.config,
+    providerIds: providerFlag ? [providerFlag] : routableIds,
+    modelOverride: flags.model,
+  });
+  let upstream;
+  try {
+    if (initial) {
+      const entry = connected.find((p) => p.id === initial.provider) || {};
+      const small = selectSmallModel({
+        models: sync.models,
+        config: install.discovery.config,
+        providerIds: [initial.provider],
+        fallback: { provider: initial.provider, modelId: initial.modelId },
+      });
+      upstream = {
+        kind: entry.source === 'opencode.json' ? 'custom' : 'provider',
+        providerId: initial.provider,
+        providerLabel: entry.label || initial.provider,
+        baseUrl: entry.baseUrl,
+        chatPath: '/chat/completions',
+        token: entry.token,
+        tokenSource: entry.tokenSource,
+        model: initial.modelId,
+        modelSource: initial.source,
+        haikuModel: small.modelId,
+        family: modelFamily(initial.modelId),
+        anthropicNative: entry.nativeAnthropic === true,
+        authScheme: entry.authScheme,
+        models: sync.models.filter((m) => m.provider === initial.provider),
+      };
+    } else if (providerFlag && sync.models.length && !sync.models.some((m) => m.provider === providerFlag)) {
+      // The provider is named explicitly but OpenCode offers no models for it
+      // (not connected, disabled, or a subscription that is not active).
+      throw new OpenBridgeError(`Provider "${providerFlag}" has no chat models in your OpenCode installation.`, {
+        hint: `OpenCode reports ${sync.models.length} models in total. Run \`openbridge --list\` to see them, or \`opencode auth login\` to connect ${providerFlag}.`,
+        code: 'NO_PROVIDER_MODELS',
+      });
+    } else {
+      // No usable route in the synced catalog (e.g. --provider with no key):
+      // fall back to the resolver so the user gets an actionable error.
+      upstream = await resolveUpstream({
+        discovery: install.discovery,
+        modelOverride: modelFlag,
+        haikuOverride: flags.haikuModel,
+        providerOverride: providerFlag,
+        env: process.env,
+        log,
+      });
+    }
+  } catch (err) {
+    stepDefault.fail(err.code || 'failed');
+    cleanupUi();
+    if (err instanceof OpenBridgeError && err.hint) {
+      process.stderr.write(`openbridge: ${err.message}\n\n${err.hint}\n`);
+    } else {
+      process.stderr.write(`openbridge: ${err.message}\n`);
+    }
+    process.exitCode = 1;
+    return;
+  }
+  stepDefault.succeed(`${upstream.providerId}/${upstream.model}${upstream.modelSource ? ` (${upstream.modelSource})` : ''}`);
+
+  // ---- Locate Claude Code -------------------------------------------------
+  const stepClaude = ui.beginStep('Locating Claude Code');
+  const claudeExec = findClaudeExecutable();
+  if (!claudeExec) {
+    stepClaude.fail('not found');
+    cleanupUi();
+    process.stderr.write(`openbridge: ${claudeNotFoundHint()}\n`);
+    process.exitCode = 127;
+    return;
+  }
+  stepClaude.succeed(claudeExec);
+
+  // ---- Step 4: proxy with the full provider registry + discovery catalog ---
+  const registry = new Map();
+  for (const p of connected) {
+    if (!p.routable) continue;
+    registry.set(p.id, {
+      baseUrl: p.baseUrl,
+      token: p.token,
+      authScheme: p.authScheme,
+      compat: p.compat,
+      nativeAnthropic: p.nativeAnthropic === true,
+      label: p.label,
+    });
+  }
+  if (!registry.has(upstream.providerId)) {
+    registry.set(upstream.providerId, {
+      baseUrl: upstream.baseUrl,
+      token: upstream.token,
+      authScheme: upstream.authScheme,
+      compat: upstream.kind === 'zen' ? 'openai' : upstream.anthropicNative ? 'anthropic' : 'openai',
+      nativeAnthropic: upstream.anthropicNative === true,
+      label: upstream.providerLabel,
+    });
+  }
+
+  // Discovery catalog: live-synced models, with the default provider's catalog
+  // as fallback if every provider sync failed.
+  let catalogModels = sync.models;
+  if (!catalogModels.length && Array.isArray(upstream.models)) {
+    catalogModels = upstream.models.map((m) => ({ ...m, provider: upstream.providerId, modelId: m.id, id: `${upstream.providerId}/${m.id}` }));
+  }
+
+  const stepProxy = ui.beginStep('Starting translation proxy');
+  let proxy;
+  try {
+    proxy = await startProxy({
+      providers: registry,
+      // Free-tier models use the keyless public lane with a local
+      // `opencode serve` fallback; that needs the discovered binary.
+      opencodeBinary: install.binary,
+      defaultRoute: { provider: upstream.providerId, modelId: upstream.model },
+      haikuRoute: { provider: upstream.providerId, modelId: upstream.haikuModel },
+      models: catalogModels,
+      logger: log,
+      warn,
+      resumeSessionId: resumeSessionId || null,
+    });
+  } catch (err) {
+    stepProxy.fail(err.message);
+    cleanupUi();
+    process.stderr.write(`openbridge: could not start local proxy: ${err.message}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  const servedDefault = servedModelId(upstream.providerId, upstream.model);
+  const servedHaiku = servedModelId(upstream.providerId, upstream.haikuModel);
+  stepProxy.succeed(`127.0.0.1:${proxy.port} · /model: ${catalogModels.length} models`);
+
+  const providerCounts = new Map();
+  for (const m of catalogModels) {
+    providerCounts.set(m.provider, (providerCounts.get(m.provider) || 0) + 1);
+  }
+  const providerRows = connected.map((p) => {
+    const s = sync.summary.find((x) => x.provider === p.id);
+    const count = s && typeof s.count === 'number' ? s.count : providerCounts.get(p.id) || 0;
+    let authSource = p.tokenSource || p.source || 'auth.json';
+    if (p.id === 'opencode' && p.routable) authSource = `${authSource} + public free lane`;
+    return {
+      id: p.id,
+      routable: p.routable,
+      freeLane: p.id === 'opencode' && p.routable,
+      source: p.source,
+      tokenSource: p.tokenSource,
+      authSource,
+      modelCount: count,
+    };
+  });
+  const sessionModel = resumeMode ? restoredSession?.model || servedDefault : servedDefault;
+  ui.summary({
+    installation: {
+      installed: true,
+      version: opencodeVersion,
+      binary: install.binary,
+      configDir,
+      authPath: install.discovery.authPath || '(env)',
+      authStatus,
+      claudePath: claudeExec,
+    },
+    providers: providerRows,
+    catalog: { total: catalogModels.length, free: freeCount },
+    proxy: { url: `http://127.0.0.1:${proxy.port}` },
+    route: servedDefault,
+    haikuRoute: servedHaiku,
+    session: { mode: resumeMode ? 'resumed' : 'new', model: sessionModel },
+  });
+
+  // Verbose runs keep the extra log details; normal TTY runs use the summary.
+  const note = (m) => {
+    if (ui.enabled) {
+      if (verbose) ui.line(m);
+    } else {
+      log(m);
+    }
+  };
+  note(`openbridge ${VERSION}`);
+  note(`opencode auth: ${install.discovery.authPath || '(env)'}`);
+  note(`providers: ${[...registry.keys()].join(', ')}`);
+  note(`default route: ${servedDefault}`);
+  note(`haiku/background route: ${servedHaiku}`);
+  const breakdown = [...providerCounts.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([provider, count]) => `${provider}:${count}`)
+    .join(', ');
+  note(
+    `discovery: ${catalogModels.length} models served from /v1/models${breakdown ? ` (${breakdown})` : ''}`,
+  );
+  // Lead with the resolved default route for fresh sessions unless the user
+  // chose a model themselves. Fresh sessions do NOT get CLI --model (that
+  // would block /model mid-session); instead they get ANTHROPIC_DEFAULT_*
+  // env vars plus an isolated --settings file. Resumed sessions seed that
+  // isolated settings file with the session's saved model.
+  const explicitModel = Boolean(flags.model);
+  let forwardArgs = withInitialModel(claudeArgs, servedDefault, {
+    force: explicitModel,
+  });
+  const initialSettingsModel = resumeMode && restoredSession?.model ? restoredSession.model : servedDefault;
+  let launchSettings = null;
+  let settingsGuard = null;
+  const cleanupLaunchFiles = () => {
+    try {
+      if (launchSettings) launchSettings.cleanup();
+    } catch {
+      /* best effort */
+    }
+    try {
+      if (settingsGuard) settingsGuard.cleanup();
+    } catch {
+      /* best effort */
+    }
+  };
+  try {
+    // Snapshot ~/.claude/settings.json and keep any gateway model leak out of
+    // it, both before launch and on exit.
+    settingsGuard = createClaudeSettingsGuard({ env: process.env });
+    launchSettings = createLaunchSettings({ model: initialSettingsModel, env: process.env });
+    if (launchSettings) forwardArgs = withSettingsFile(forwardArgs, launchSettings.path);
+  } catch (err) {
+    note(`could not create isolated Claude settings: ${err.message}`);
+  }
+  process.once('exit', cleanupLaunchFiles);
+  if (resumeMode && !explicitModel) {
+    note("resuming: keeping the session's own model (use openbridge -m to override)");
+  }
+  note(`spawning claude ${claudeExec} ${forwardArgs.join(' ')}`);
+
+  // ---- Spawn claude; everything after "claude" is forwarded ----------------
+  const childEnv = buildClaudeEnv({
+    env: process.env,
+    port: proxy.port,
+    token: 'openbridge-local',
+    lockModel: explicitModel,
+    model: servedDefault,
+    haikuModel: servedHaiku,
+  });
+
+  detachSignals();
+  ui.cleanup();
+  claudeOwnsTerminal = true;
+  let code;
+  try {
+    code = await runClaude({
+      execPath: claudeExec,
+      args: forwardArgs,
+      env: childEnv,
+      proxyClose: proxy.close,
+      logger: log,
+    });
+  } finally {
+    cleanupUi();
+    cleanupLaunchFiles();
+    process.removeListener('exit', cleanupLaunchFiles);
+  }
+  // No forced process.exit: let the event loop drain so fetch/undici sockets
+  // close cleanly (a forced exit on Windows can trip libuv's UV_HANDLE_CLOSING
+  // assertion).
+  process.exitCode = typeof code === 'number' ? code : 1;
+}
+
+/**
+ * Decide whether this module was invoked as the entry script. When run via
+ * `npm link` / global shims (or any symlink), `process.argv[1]` points at the
+ * symlinked path while `import.meta.url` points at the real target file, so a
+ * raw string comparison fails silently and main() never runs. Resolve both
+ * sides with realpathSync (and normalize case on Windows) before comparing.
+ */
+function invokedAsEntry() {
+  if (!process.argv[1]) return false;
+  const entryPath = fileURLToPath(import.meta.url);
+  const samePath = (p, q) =>
+    process.platform === 'win32' ? p.toLowerCase() === q.toLowerCase() : p === q;
+  try {
+    return samePath(realpathSync(process.argv[1]), realpathSync(entryPath));
+  } catch {
+    // Unresolvable path (deleted/cycled symlink): fall back to the raw comparison.
+    return samePath(process.argv[1], entryPath);
+  }
+}
+
+if (invokedAsEntry()) {
+  main().catch((err) => {
+    if (err && err.usageError) {
+      // CLI usage mistakes get a clean, actionable message (no stack trace).
+      process.stderr.write(`${err.message}\n`);
+    } else {
+      process.stderr.write(`openbridge: unexpected error: ${err.stack || err.message}\n`);
+    }
+    process.exitCode = 1;
+  });
+}

@@ -1,0 +1,357 @@
+// src/runner.js — scoped child-process launcher for the `claude` CLI.
+//
+// Finds claude on PATH (or CLAUDE_PATH), spawns it with stdio inherited and a
+// tightly scoped environment pointing at the ephemeral local proxy, forwards
+// signals, and guarantees proxy shutdown when claude exits.
+
+import { spawnSafe } from './spawn.js';
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir as osHomedir } from 'node:os';
+import { constants as osConstants } from 'node:os';
+import { delimiter, join } from 'node:path';
+
+/** Locate the claude executable. Returns null when not installed. */
+export function findClaudeExecutable({ env = process.env, platform = process.platform } = {}) {
+  if (env.CLAUDE_PATH) {
+    try {
+      if (statSync(env.CLAUDE_PATH).isFile()) return env.CLAUDE_PATH;
+    } catch {
+      /* fall through to PATH scan */
+    }
+  }
+  const pathStr = env.PATH || '';
+  const exts =
+    platform === 'win32'
+      ? ['', ...(env.PATHEXT || '').split(';').filter(Boolean).map((e) => e.toLowerCase())]
+      : [''];
+  const seen = new Set();
+  for (const dir of pathStr.split(delimiter)) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const p = join(dir, `claude${ext}`);
+      const key = platform === 'win32' ? p.toLowerCase() : p;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      try {
+        if (statSync(p).isFile()) return p;
+      } catch {
+        /* not here */
+      }
+    }
+  }
+  return null;
+}
+
+export function claudeNotFoundHint() {
+  return [
+    'Claude Code CLI not found on PATH.',
+    '',
+    'Install it with one of:',
+    '  npm install -g @anthropic-ai/claude-code',
+    '  brew install claude-code        (macOS)',
+    '  see https://docs.claude.com/en/docs/claude-code/setup',
+    '',
+    'If claude is installed somewhere not on PATH, set CLAUDE_PATH to the executable.',
+  ].join('\n');
+}
+
+/** True when the forwarded claude args already choose a model. */
+export function hasModelFlag(args = []) {
+  return (args || []).some((a) => a === '--model' || a === '-m' || a.startsWith('--model='));
+}
+
+/** True when the forwarded claude args already provide `--settings`. */
+export function hasSettingsFlag(args = []) {
+  return (args || []).some(
+    (a) => a === '--settings' || a === '-settings' || a.startsWith('--settings=') || a.startsWith('-settings='),
+  );
+}
+
+/**
+ * True when claude is resuming an existing conversation. In that case the
+ * transcript's own model (the user's last /model pick) must win, so neither
+ * ANTHROPIC_MODEL nor `--model` may be injected.
+ */
+export function hasResumeFlag(args = []) {
+  return (args || []).some(
+    (a) =>
+      a === '--resume' ||
+      a === '-r' ||
+      a === '-c' ||
+      a === '--continue' ||
+      a.startsWith('--resume=') ||
+      a.startsWith('--continue='),
+  );
+}
+
+/**
+ * Explicit session id from `--resume <id>` / `-r <id>` / `--resume=<id>`.
+ * Returns null for `--continue`, `-c`, or a bare `--resume` picker.
+ */
+export function extractResumeSessionId(args = []) {
+  const list = args || [];
+  for (let i = 0; i < list.length; i++) {
+    const a = String(list[i] || '');
+    if (a.startsWith('--resume=')) {
+      const v = a.slice('--resume='.length).trim();
+      return v || null;
+    }
+    if (a.startsWith('-r=')) {
+      const v = a.slice('-r='.length).trim();
+      return v || null;
+    }
+    if (a === '--resume' || a === '-r') {
+      const next = list[i + 1];
+      if (typeof next === 'string' && next && !next.startsWith('-') && !/\s/.test(next)) return next;
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Only pass `--model` to claude when the user explicitly passed openbridge
+ * `-m/--model`. Normal fresh sessions must not receive CLI `--model` because it
+ * overrides `/model` mid-session; they get their initial model from the
+ * ANTHROPIC_DEFAULT_*_MODEL env vars and the isolated settings file instead.
+ */
+export function withInitialModel(args = [], model, { force = false } = {}) {
+  if (!force || !model || hasModelFlag(args)) return args || [];
+  return ['--model', model, ...(args || [])];
+}
+
+/** Prepend `--settings <path>` unless claude's own args already select one. */
+export function withSettingsFile(args = [], settingsPath) {
+  if (!settingsPath || hasSettingsFlag(args)) return args || [];
+  return ['--settings', settingsPath, ...(args || [])];
+}
+
+/**
+ * Create a session-scoped `--settings` JSON file seeded with the initial model.
+ * It lives under `<cache>/openbridge/launch-settings-<pid>-<timestamp>.json`,
+ * respects XDG_CACHE_HOME, and must be cleaned up when openbridge exits.
+ */
+export function createLaunchSettings({
+  model,
+  env = process.env,
+  homedir = osHomedir(),
+  pid = process.pid,
+  now = Date.now(),
+} = {}) {
+  if (!model) return null;
+  const base = String(env?.XDG_CACHE_HOME || '').trim() || join(homedir, '.cache');
+  const dir = join(base, 'openbridge');
+  mkdirSync(dir, { recursive: true });
+  let stamp = Number(now) || Date.now();
+  let file = join(dir, `launch-settings-${pid}-${stamp}.json`);
+  while (existsSync(file)) {
+    stamp += 1;
+    file = join(dir, `launch-settings-${pid}-${stamp}.json`);
+  }
+  writeFileSync(file, JSON.stringify({ model }, null, 2) + '\n');
+  let cleaned = false;
+  return {
+    path: file,
+    model,
+    cleanup() {
+      if (cleaned) return;
+      cleaned = true;
+      try {
+        if (existsSync(file)) unlinkSync(file);
+      } catch {
+        /* best effort */
+      }
+    },
+  };
+}
+
+/** Path to Claude Code's user settings.json (respects CLAUDE_CONFIG_DIR). */
+export function claudeUserSettingsPath({ env = process.env, homedir = osHomedir() } = {}) {
+  const custom = String(env?.CLAUDE_CONFIG_DIR || '').trim();
+  const dir = custom || join(homedir || osHomedir(), '.claude');
+  return join(dir, 'settings.json');
+}
+
+function isGatewayModelValue(value) {
+  return typeof value === 'string' && (value.trim().startsWith('claude-code/') || value.trim().startsWith('claude-ob-'));
+}
+
+function safeParseObject(text) {
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Snapshot `~/.claude/settings.json` before launching claude and make sure a
+ * gateway model id (`claude-code/...`) is never left behind in it. Claude Code
+ * writes /model picks into its global settings; our per-launch `--settings`
+ * isolates that, and this guard repairs any leak on launch and exit.
+ */
+export function createClaudeSettingsGuard({
+  env = process.env,
+  homedir = osHomedir(),
+} = {}) {
+  const file = claudeUserSettingsPath({ env, homedir });
+  let snapshot = { exists: false, raw: null, json: null };
+  try {
+    if (existsSync(file)) {
+      const raw = readFileSync(file, 'utf8');
+      snapshot = { exists: true, raw, json: safeParseObject(raw) };
+    }
+  } catch {
+    /* unreadable settings: guard becomes a no-op */
+  }
+  const originalModel =
+    snapshot.json && typeof snapshot.json.model === 'string' && snapshot.json.model.trim() && !isGatewayModelValue(snapshot.json.model)
+      ? snapshot.json.model
+      : null;
+
+  const sanitize = () => {
+    try {
+      if (!existsSync(file)) return;
+      const raw = readFileSync(file, 'utf8');
+      const current = safeParseObject(raw);
+      if (!current || !isGatewayModelValue(current.model)) return;
+      if (originalModel) current.model = originalModel;
+      else delete current.model;
+      const keys = Object.keys(current);
+      if (!snapshot.exists && keys.length === 0) {
+        unlinkSync(file);
+        return;
+      }
+      writeFileSync(file, JSON.stringify(current, null, 2) + '\n');
+    } catch {
+      /* never let settings cleanup break the session */
+    }
+  };
+
+  // Also repair a leak left by an earlier session before launching claude.
+  sanitize();
+
+  let cleaned = false;
+  return {
+    path: file,
+    snapshot,
+    cleanup() {
+      if (cleaned) return;
+      cleaned = true;
+      sanitize();
+    },
+  };
+}
+
+/**
+ * Scoped environment for the claude child process.
+ *
+ * ANTHROPIC_MODEL is deliberately NOT set for normal runs: Claude Code prints
+ * "ANTHROPIC_MODEL is set to ... — new sessions use that while it is set" and
+ * would override the user's /model choice every time a session is resumed.
+ * It is only pinned when the user passed openbridge -m/--model explicitly.
+ */
+export function buildClaudeEnv({ env = process.env, port, token = 'openbridge-local', model, haikuModel, lockModel = false } = {}) {
+  const e = { ...env };
+  e.ANTHROPIC_BASE_URL = `http://127.0.0.1:${port}`;
+  e.ANTHROPIC_AUTH_TOKEN = token;
+  if (lockModel && model) e.ANTHROPIC_MODEL = model;
+  else delete e.ANTHROPIC_MODEL; // never inherit/pin a stale model for /model to fight
+  e.ANTHROPIC_DEFAULT_SONNET_MODEL = model;
+  e.ANTHROPIC_DEFAULT_OPUS_MODEL = model;
+  e.ANTHROPIC_DEFAULT_HAIKU_MODEL = haikuModel || model;
+  e.ANTHROPIC_SMALL_FAST_MODEL = haikuModel || model;
+  e.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
+  // Populate Claude Code's /model picker from our /v1/models endpoint.
+  e.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = '1';
+  // Don't append Anthropic attribution headers to gateway (non-Anthropic) traffic.
+  e.CLAUDE_CODE_ATTRIBUTION_HEADER = '0';
+  // Precedence guard: ANTHROPIC_API_KEY would outrank AUTH_TOKEN in some
+  // Claude Code versions and send the wrong credential to our proxy.
+  delete e.ANTHROPIC_API_KEY;
+  delete e.ANTHROPIC_CUSTOM_HEADERS;
+  // Keep the child's stderr clean: a DEP0190/DEP0040 warning printed by claude
+  // or one of its dependencies corrupts the TUI. Preserve any user NODE_OPTIONS.
+  const nodeOptions = String(e.NODE_OPTIONS || '').trim();
+  if (!/(^|\s)--no-deprecation(\s|$)/.test(nodeOptions)) {
+    e.NODE_OPTIONS = nodeOptions ? `--no-deprecation ${nodeOptions}` : '--no-deprecation';
+  }
+  return e;
+}
+
+// ---------------------------------------------------------------------------
+// Windows-safe spawn (no DEP0190: never mix args arrays with shell:true)
+// ---------------------------------------------------------------------------
+
+function launchClaude({ execPath, args, env, platform = process.platform, spawnImpl = null }) {
+  return spawnSafe(
+    execPath,
+    args || [],
+    { stdio: 'inherit', env, windowsHide: true },
+    { platform, env, ...(spawnImpl ? { spawnImpl } : {}) },
+  );
+}
+
+/**
+ * Spawn claude, forward SIGINT/SIGTERM/SIGHUP, and shut the proxy down when
+ * claude exits. Resolves with claude's exit code (127 on spawn failure).
+ */
+export function runClaude({ execPath, args, env, proxyClose, logger = () => {}, platform = process.platform, spawnImpl = null } = {}) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = launchClaude({ execPath, args, env, platform, spawnImpl });
+    } catch (err) {
+      logger(`failed to spawn claude: ${err.message}`);
+      resolve(127);
+      return;
+    }
+
+    let settled = false;
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      process.removeListener('SIGINT', forwardSigint);
+      process.removeListener('SIGTERM', forwardTerm);
+      process.removeListener('SIGHUP', forwardHup);
+      const done = () => resolve(typeof code === 'number' ? code : 1);
+      if (proxyClose) proxyClose().then(done, done);
+      else done();
+    };
+
+    const forward = (sig) => {
+      try {
+        if (!child || child.killed || child.exitCode !== null) return;
+        if (platform === 'win32') {
+          // Ctrl+C already reaches the shared console group; for TERM/HUP kill
+          // the whole tree (the cmd shim would otherwise survive).
+          spawnSafe('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' }, { platform, env });
+        } else {
+          child.kill(sig);
+        }
+      } catch { /* best effort */ }
+    };
+    const forwardSigint = () => forward('SIGINT');
+    const forwardTerm = () => forward('SIGTERM');
+    const forwardHup = () => forward('SIGHUP');
+    process.on('SIGINT', forwardSigint);
+    process.on('SIGTERM', forwardTerm);
+    process.on('SIGHUP', forwardHup);
+
+    child.on('error', (err) => {
+      logger(`failed to run claude: ${err.message}`);
+      finish(127);
+    });
+    child.on('exit', (code, signal) => {
+      if (signal) {
+        const sigNum = osConstants.signals?.[signal] ?? 0;
+        finish(sigNum ? 128 + sigNum : 1);
+      } else {
+        finish(code);
+      }
+    });
+  });
+}
+
+export { spawnSafe, spawnSyncSafe } from './spawn.js';
