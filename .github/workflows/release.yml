@@ -11,14 +11,17 @@ permissions:
 
 jobs:
   publish:
-    name: Publish to npm
+    name: Release & publish
     runs-on: ubuntu-latest
+    env:
+      # Job-level so step `if:` guards below can read it.
+      HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Node.js
+      - name: Set up Node.js (npmjs registry)
         uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -34,13 +37,51 @@ jobs:
         run: |
           node -e "const fs=require('fs');const v=JSON.parse(fs.readFileSync('package.json','utf8')).version;const t=process.env.GITHUB_REF_NAME.replace(/^v/,'');if(v!==t){console.error('Tag '+t+' does not match package version '+v);process.exit(1)}"
 
-      - name: Publish with provenance
-        run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      # Detect whether the package name is scoped (@owner/name). GitHub
+      # Packages only accepts scoped names, so an unscoped "openbridge"
+      # publishes to npmjs.com only and the GitHub Packages step below
+      # is skipped cleanly instead of failing the release.
+      - name: Detect scoped package name
+        id: scope
+        run: |
+          node -e "const n=JSON.parse(require('fs').readFileSync('package.json','utf8')).name;require('fs').appendFileSync(process.env.GITHUB_OUTPUT,'scoped='+n.startsWith('@')+'\n')"
 
-      - name: Create GitHub Release
+      # Build the tarball first so it can be attached to the GitHub
+      # Release regardless of registry credentials.
+      - name: Pack tarball
+        run: npm pack --pack-destination dist
+
+      - name: Create GitHub Release with tarball
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          fail_on_unmatched_files: false
+          fail_on_unmatched_files: true
+          files: dist/*.tgz
+
+      - name: Warn when NPM_TOKEN is not configured
+        if: ${{ env.HAS_NPM_TOKEN != 'true' }}
+        run: |
+          echo "::warning::NPM_TOKEN secret is not configured — the GitHub Release (with tarball) was created, but the npmjs.com publish was skipped."
+          echo "Add an npm automation token as the NPM_TOKEN repository secret, then re-run this workflow to publish to npm."
+
+      - name: Publish to npmjs.com with provenance
+        if: ${{ env.HAS_NPM_TOKEN == 'true' }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public
+
+      # GitHub Packages (npm.pkg.github.com): only for scoped names.
+      # Skipped for the current unscoped "openbridge" name.
+      - name: Set up Node.js (GitHub Packages registry)
+        if: ${{ steps.scope.outputs.scoped == 'true' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://npm.pkg.github.com
+          scope: ${{ github.repository_owner }}
+
+      - name: Publish to GitHub Packages
+        if: ${{ steps.scope.outputs.scoped == 'true' }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npm publish --registry https://npm.pkg.github.com --access restricted

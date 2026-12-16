@@ -35,3 +35,6 @@ docs/verification.md
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Local AI-agent memory log — maintained on disk, never committed
+changelog.md

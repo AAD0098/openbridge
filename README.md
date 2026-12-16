@@ -16,7 +16,7 @@ Zero config. Zero runtime dependencies. Zero keys to paste.
 [![License: MIT](https://img.shields.io/badge/license-MIT-0066ff.svg)](LICENSE)
 [![Runtime dependencies](https://img.shields.io/badge/runtime%20deps-0-d97757.svg)](#design-constraints)
 
-[Website](https://d-kavinraja.github.io/openbridge/) · [Architecture](docs/architecture.md) · [Troubleshooting](docs/troubleshooting.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+[Website](https://d-kavinraja.github.io/openbridge/) · [Installation](docs/installation.md) · [Architecture](docs/architecture.md) · [Troubleshooting](docs/troubleshooting.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 </div>
 
@@ -46,37 +46,56 @@ Requires **Node.js 20+**, an OpenCode CLI that is signed in, and the Claude Code
 # 1. one-time: connect at least one provider
 opencode auth login
 
-# 2. run Claude Code through OpenBridge
-npx openbridge claude
+# 2. run Claude Code through OpenBridge — no installation needed
+npx openbridge@latest claude
 ```
 
 Then type `/model` inside Claude Code to switch providers mid-conversation.
 
-<details>
-<summary>Other install methods</summary>
+### Install lifecycle: check, update, uninstall
 
-<br>
+The full guide — including the local-clone workflow — lives in
+[docs/installation.md](docs/installation.md). The short version:
 
-**Global install**
+**Try without installing (`npx`)**
 
 ```bash
-npm i -g openbridge
-openbridge claude
+npx openbridge@latest claude      # run the latest release, nothing installed
+npx openbridge@latest --list      # list providers/models without installing
+npx --yes openbridge@latest --version   # force-refresh a stale npx cache
 ```
 
-**From source**
+**Install globally (`npm`)**
+
+```bash
+npm install -g openbridge         # install
+openbridge claude                 # start bridged Claude Code from anywhere
+openbridge --version              # check the CLI version you run
+npm list -g openbridge            # check the globally installed package
+npm view openbridge version       # check the latest version on the registry
+npm install -g openbridge@latest  # update (or: npm update -g openbridge)
+npm uninstall -g openbridge       # uninstall cleanly
+```
+
+**Run from a local clone (source setup)**
 
 ```bash
 git clone https://github.com/d-kavinraja/openbridge.git
 cd openbridge
 npm install
-npm link        # puts `openbridge` on your PATH
+npm link                          # puts `openbridge` on your PATH
+openbridge --version              # verify the source install
 openbridge --list
+openbridge claude
 ```
 
-`npm link` may need `sudo` on macOS/Linux and an elevated shell on Windows.
-
-</details>
+Update the clone with `git pull origin main && npm install && npm link`;
+remove it with `npm unlink -g openbridge` and deleting the folder.
+`npm link` may need `sudo` on macOS/Linux and an elevated shell on
+Windows; if a previous global install blocks the link, `npm link --force`
+replaces it. To also clear saved per-session model history, delete
+`~/.cache/openbridge` (respects `XDG_CACHE_HOME`; on Windows,
+`%USERPROFILE%\.cache\openbridge`).
 
 ### Prerequisites
 

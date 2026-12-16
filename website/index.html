@@ -56,6 +56,7 @@
         <a href="#capabilities">Capabilities</a>
         <a href="#failover">Failover</a>
         <a href="#cli">CLI</a>
+        <a href="#lifecycle">Install</a>
         <a href="#troubleshooting">Troubleshooting</a>
         <a class="nav-github" href="https://github.com/d-kavinraja/openbridge" target="_blank" rel="noreferrer">
           <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="currentColor"><path d="M12 .5C5.73.5.5 5.73.5 12a11.5 11.5 0 0 0 7.86 10.92c.58.1.79-.25.79-.56v-2.1c-3.2.7-3.88-1.37-3.88-1.37-.53-1.34-1.29-1.7-1.29-1.7-1.05-.72.08-.7.08-.7 1.16.08 1.78 1.2 1.78 1.2 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.23-1.28-5.23-5.7 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11 11 0 0 1 5.79 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.43-2.69 5.4-5.25 5.69.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 23.5 12C23.5 5.73 18.27.5 12 .5Z"/></svg>
@@ -99,19 +100,19 @@
             </div>
             <div class="install-panels">
               <div class="install-panel is-active" role="tabpanel" id="panel-npx" aria-labelledby="tab-npx" data-panel="npx">
-                <code>npx openbridge claude</code>
-                <button class="copy-btn" type="button" data-copy="npx openbridge claude" aria-label="Copy npx command">Copy</button>
+                <code>npx openbridge@latest claude</code>
+                <button class="copy-btn" type="button" data-copy="npx openbridge@latest claude" aria-label="Copy npx command">Copy</button>
               </div>
               <div class="install-panel" role="tabpanel" id="panel-npm" aria-labelledby="tab-npm" data-panel="npm" hidden>
-                <code>npm i -g openbridge &amp;&amp; openbridge claude</code>
-                <button class="copy-btn" type="button" data-copy="npm i -g openbridge && openbridge claude" aria-label="Copy npm commands">Copy</button>
+                <code>npm install -g openbridge &amp;&amp; openbridge claude</code>
+                <button class="copy-btn" type="button" data-copy="npm install -g openbridge && openbridge claude" aria-label="Copy npm commands">Copy</button>
               </div>
               <div class="install-panel" role="tabpanel" id="panel-clone" aria-labelledby="tab-clone" data-panel="clone" hidden>
-                <code>git clone https://github.com/d-kavinraja/openbridge.git &amp;&amp; cd openbridge &amp;&amp; npm link</code>
-                <button class="copy-btn" type="button" data-copy="git clone https://github.com/d-kavinraja/openbridge.git && cd openbridge && npm link" aria-label="Copy clone commands">Copy</button>
+                <code>git clone https://github.com/d-kavinraja/openbridge.git &amp;&amp; cd openbridge &amp;&amp; npm install &amp;&amp; npm link</code>
+                <button class="copy-btn" type="button" data-copy="git clone https://github.com/d-kavinraja/openbridge.git && cd openbridge && npm install && npm link" aria-label="Copy clone commands">Copy</button>
               </div>
             </div>
-            <p class="install-note">Node 20+ · OpenCode signed in · Claude Code installed</p>
+            <p class="install-note">Node 20+ · OpenCode signed in · Claude Code installed · <a href="#lifecycle">Check, update &amp; uninstall guide</a></p>
           </div>
 
           <ul class="stats" aria-label="Project facts">
@@ -400,6 +401,44 @@
       </div>
     </section>
 
+    <!-- Version & upgrade lifecycle -->
+    <section class="section section-alt" id="lifecycle">
+      <div class="container">
+        <div class="section-head reveal">
+          <p class="kicker">Install lifecycle</p>
+          <h2>Check, update, remove — whichever way you installed it.</h2>
+          <p class="section-lede">The same commands work whether OpenBridge arrived via <code>npx</code>, a global npm install, or a local clone. Every command is copyable. The long-form guide lives in <a href="https://github.com/d-kavinraja/openbridge/blob/main/docs/installation.md" target="_blank" rel="noreferrer">docs/installation.md</a>.</p>
+        </div>
+
+        <div class="lifecycle-grid">
+          <article class="lifecycle-card reveal">
+            <h3>Check your version</h3>
+            <p>Three angles on the same answer: what you run, what is installed, what is latest.</p>
+            <div class="cmd-row"><code>openbridge --version</code><button class="copy-btn" type="button" data-copy="openbridge --version" aria-label="Copy version check command">Copy</button></div>
+            <div class="cmd-row"><code>npm list -g openbridge</code><button class="copy-btn" type="button" data-copy="npm list -g openbridge" aria-label="Copy global install check command">Copy</button></div>
+            <div class="cmd-row"><code>npm view openbridge version</code><button class="copy-btn" type="button" data-copy="npm view openbridge version" aria-label="Copy registry version check command">Copy</button></div>
+          </article>
+
+          <article class="lifecycle-card reveal">
+            <h3>Update</h3>
+            <p>Global installs upgrade in place; <code>npx</code> re-resolves <code>@latest</code>; clones pull and re-link.</p>
+            <div class="cmd-row"><code>npm install -g openbridge@latest</code><button class="copy-btn" type="button" data-copy="npm install -g openbridge@latest" aria-label="Copy upgrade command">Copy</button></div>
+            <div class="cmd-row"><code>npm update -g openbridge</code><button class="copy-btn" type="button" data-copy="npm update -g openbridge" aria-label="Copy npm update command">Copy</button></div>
+            <div class="cmd-row"><code>npx --yes openbridge@latest --version</code><button class="copy-btn" type="button" data-copy="npx --yes openbridge@latest --version" aria-label="Copy npx cache refresh command">Copy</button></div>
+            <div class="cmd-row"><code>git pull origin main &amp;&amp; npm install &amp;&amp; npm link</code><button class="copy-btn" type="button" data-copy="git pull origin main && npm install && npm link" aria-label="Copy clone update commands">Copy</button></div>
+          </article>
+
+          <article class="lifecycle-card reveal">
+            <h3>Uninstall cleanly</h3>
+            <p>Remove the package; for clones, unlink first. Session history is optional extra cleanup.</p>
+            <div class="cmd-row"><code>npm uninstall -g openbridge</code><button class="copy-btn" type="button" data-copy="npm uninstall -g openbridge" aria-label="Copy uninstall command">Copy</button></div>
+            <div class="cmd-row"><code>npm unlink -g openbridge</code><button class="copy-btn" type="button" data-copy="npm unlink -g openbridge" aria-label="Copy unlink command">Copy</button></div>
+            <p class="lifecycle-note">Also clear saved per-session model history: delete <code>~/.cache/openbridge</code> (respects <code>XDG_CACHE_HOME</code>; on Windows, <code>%USERPROFILE%\.cache\openbridge</code>). It is recreated on the next run.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
     <!-- Troubleshooting -->
     <section class="section" id="troubleshooting">
       <div class="container narrow">
@@ -474,9 +513,11 @@
         <a href="#capabilities">Capabilities</a>
         <a href="#failover">Failover</a>
         <a href="#cli">CLI explorer</a>
+        <a href="#lifecycle">Install &amp; updates</a>
       </div>
       <div class="footer-col">
         <h3>Resources</h3>
+        <a href="https://github.com/d-kavinraja/openbridge/blob/main/docs/installation.md" target="_blank" rel="noreferrer">Installation guide</a>
         <a href="https://github.com/d-kavinraja/openbridge/blob/main/docs/architecture.md" target="_blank" rel="noreferrer">Architecture</a>
         <a href="https://github.com/d-kavinraja/openbridge/blob/main/docs/troubleshooting.md" target="_blank" rel="noreferrer">Troubleshooting</a>
         <a href="https://github.com/d-kavinraja/openbridge/blob/main/CONTRIBUTING.md" target="_blank" rel="noreferrer">Contributing</a>
