@@ -157,8 +157,13 @@ def icon_svg(font=None):
 
 
 def icon_png(size=512, supersample=2):
-    """Rasterise the circular icon with Pillow (for apple-touch-icon)."""
+    """Rasterise the circular icon with Pillow.
+
+    Drawn on a ``size * supersample`` canvas, then downsampled to ``size``.
+    Geometry is authored on a 512x512 grid and scaled to the canvas.
+    """
     s = size * supersample
+    k = s / 512.0
     img = Image.new('RGBA', (s, s), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
 
@@ -168,15 +173,15 @@ def icon_png(size=512, supersample=2):
             t = i / n
             x = (1 - t) ** 2 * p0[0] + 2 * (1 - t) * t * pc[0] + t ** 2 * p1[0]
             y = (1 - t) ** 2 * p0[1] + 2 * (1 - t) * t * pc[1] + t ** 2 * p1[1]
-            pts.append((x * supersample, y * supersample))
+            pts.append((x * k, y * k))
         return pts
 
-    d.ellipse([6 * supersample, 6 * supersample, 506 * supersample, 506 * supersample],
+    d.ellipse([6 * k, 6 * k, 506 * k, 506 * k],
               fill=(255, 255, 255, 255))
     # Navy ring: outer disc minus inner disc.
-    d.ellipse([144 * supersample, 86 * supersample, 368 * supersample, 310 * supersample],
+    d.ellipse([144 * k, 86 * k, 368 * k, 310 * k],
               fill=NAVY_RGB + (255,))
-    d.ellipse([203 * supersample, 145 * supersample, 309 * supersample, 251 * supersample],
+    d.ellipse([203 * k, 145 * k, 309 * k, 251 * k],
               fill=(255, 255, 255, 255))
     # Navy lens arch.
     lens = quad((82, 372), (256, 282), (430, 372)) + quad((430, 372), (256, 342), (82, 372))
@@ -185,6 +190,13 @@ def icon_png(size=512, supersample=2):
     band = quad((128, 410), (256, 338), (384, 410)) + quad((384, 452), (256, 380), (128, 452))
     d.polygon(band, fill=BLUE_RGB + (255,))
     return img.resize((size, size), Image.LANCZOS)
+
+
+def icon_png_opaque(size=180, supersample=4):
+    """Same circular icon composited on opaque white (iOS fills alpha with black)."""
+    img = icon_png(size, supersample)
+    bg = Image.new('RGBA', img.size, (255, 255, 255, 255))
+    return Image.alpha_composite(bg, img).convert('RGB')
 
 
 def lockup_png(text_rgb, bg_rgb=None, scale2=2):
@@ -257,6 +269,14 @@ def main():
     buf = io.BytesIO()
     icon_png().save(buf, format='PNG', optimize=True)
     write_outputs('icon.png', buf.getvalue())
+
+    buf = io.BytesIO()
+    icon_png(32, supersample=8).save(buf, format='PNG', optimize=True)
+    write_outputs('favicon-32x32.png', buf.getvalue())
+
+    buf = io.BytesIO()
+    icon_png_opaque(180, supersample=4).save(buf, format='PNG', optimize=True)
+    write_outputs('apple-touch-icon.png', buf.getvalue())
 
 
     for name, text_rgb, bg_rgb in (

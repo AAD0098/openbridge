@@ -38,3 +38,10 @@ desktop.ini
 
 # Local AI-agent memory log — maintained on disk, never committed
 changelog.md
+
+# Website (Vite) dependencies and build output
+website/node_modules/
+website/dist/
+
+# Local animation audit plans (kept on disk, not committed)
+plans/

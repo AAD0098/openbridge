@@ -33,12 +33,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Sync brand assets
-        run: |
-          mkdir -p website/assets
-          cp assets/logo-dark.svg assets/logo-light.svg assets/logo-white.svg \
-             assets/logo-dark.png assets/logo-light.png assets/logo-white.png \
-             assets/icon.svg assets/icon.png assets/demo.gif assets/social-preview.png website/assets/
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+
+      - name: Install website dependencies
+        working-directory: website
+        run: npm ci
+
+      - name: Build website
+        working-directory: website
+        run: npm run build
 
       - name: Configure Pages
         uses: actions/configure-pages@v5
@@ -46,7 +54,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: website
+          path: website/dist
 
       - name: Deploy
         id: deployment
