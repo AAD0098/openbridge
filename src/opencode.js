@@ -5,7 +5,7 @@
 // { homedir, env, platform } so tests can point discovery at mock files.
 
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir as osHomedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { resolveExecutablePath, spawnSafe, spawnSyncSafe } from './spawn.js';
@@ -167,12 +167,25 @@ export function candidateDirs({ homedir = osHomedir(), env = process.env, platfo
 // JSON / JSONC readers
 // ---------------------------------------------------------------------------
 
+const SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms) {
+  Atomics.wait(SLEEP_ARRAY, 0, 0, ms);
+}
+
 export function readJsonFile(path) {
-  try {
-    return JSON.parse(readFileSync(path, 'utf8'));
-  } catch {
-    return null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return JSON.parse(readFileSync(path, 'utf8'));
+    } catch (err) {
+      if (err && (err.code === 'EPERM' || err.code === 'EBUSY') && attempt < 2) {
+        sleepSync(3);
+        continue;
+      }
+      return null;
+    }
   }
+  return null;
 }
 
 /** Minimal JSONC stripper that never touches string literals. */
@@ -2079,14 +2092,85 @@ export function readOpenbridgeState({ homedir, env = process.env, platform = pro
   return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
 }
 
-export function writeOpenbridgeState(state, { homedir, env = process.env, platform = process.platform } = {}) {
-  const file = openbridgeStatePath({ homedir, env, platform });
+function withStateLock(file, fn) {
+  const lockFile = `${file}.lock`;
   try {
     mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, JSON.stringify(state, null, 2) + String.fromCharCode(10));
-    return true;
+  } catch {
+    return false;
+  }
+  const deadline = Date.now() + 1000;
+  let acquired = false;
+  while (Date.now() < deadline) {
+    try {
+      const fd = openSync(lockFile, 'wx');
+      try {
+        writeFileSync(fd, `${process.pid}\n`);
+      } finally {
+        closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err && err.code === 'EEXIST') {
+        try {
+          const st = statSync(lockFile);
+          if (Date.now() - st.mtimeMs > 5000) {
+            unlinkSync(lockFile);
+            continue;
+          }
+        } catch {
+          /* lock released or unreadable; retry */
+        }
+        sleepSync(5);
+        continue;
+      }
+      if (err && (err.code === 'EACCES' || err.code === 'EROFS' || err.code === 'EPERM')) {
+        return false;
+      }
+      break;
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    if (acquired) {
+      try {
+        unlinkSync(lockFile);
+      } catch {
+        /* already removed */
+      }
+    }
+  }
+}
+
+export function writeOpenbridgeState(state, { homedir, env = process.env, platform = process.platform } = {}) {
+  const file = openbridgeStatePath({ homedir, env, platform });
+  const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(tmp, JSON.stringify(state, null, 2) + String.fromCharCode(10));
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        renameSync(tmp, file);
+        return true;
+      } catch (err) {
+        if (err && (err.code === 'EPERM' || err.code === 'EBUSY') && attempt < 4) {
+          sleepSync(5);
+          continue;
+        }
+        throw err;
+      }
+    }
+    return false;
   } catch {
     return false; // a read-only cache dir must never break a session
+  } finally {
+    try {
+      if (existsSync(tmp)) unlinkSync(tmp);
+    } catch {
+      /* best effort */
+    }
   }
 }
 
@@ -2156,9 +2240,12 @@ export function rememberSessionModel({ sessionId, provider = null, modelId = nul
   if (!sid) return false;
   const served = model ? normalizeServedModel(model) : normalizeServedModel(null, provider, modelId);
   if (!served) return false;
-  const previous = readSessionModels(opts);
-  const sessions = { ...previous, [sid]: { model: served, updatedAt: new Date(now).toISOString() } };
-  return writeOpenbridgeState({ sessions: prunedSessions(sessions) }, opts);
+  const file = openbridgeStatePath(opts);
+  return withStateLock(file, () => {
+    const previous = readSessionModels(opts);
+    const sessions = { ...previous, [sid]: { model: served, updatedAt: new Date(now).toISOString() } };
+    return writeOpenbridgeState({ sessions: prunedSessions(sessions) }, opts);
+  });
 }
 
 /** Alias kept for callers that prefer the explicit "selection" name. */

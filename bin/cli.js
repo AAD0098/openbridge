@@ -190,6 +190,15 @@ async function opencodeModelList(install, log = () => {}, { refresh = false } = 
   return res;
 }
 
+function resolveHaikuRoute({ models, config, providerIds, allProviderIds, haikuOverride, fallback }) {
+  if (haikuOverride) {
+    const scope = allProviderIds && splitModelRef(haikuOverride, new Set(allProviderIds)) ? allProviderIds : providerIds;
+    const picked = selectInitialModel({ models, config: {}, providerIds: scope, modelOverride: haikuOverride });
+    if (picked) return { provider: picked.provider, modelId: picked.modelId };
+  }
+  return selectSmallModel({ models, config, providerIds, fallback }) || fallback;
+}
+
 async function doList(flags) {
   const install = detectInstallation({ env: process.env });
   if (!install.installed) {
@@ -214,11 +223,13 @@ async function doList(flags) {
     cliModels: cli ? cli.models : null,
   });
   const routableIds = connected.filter((p) => p.routable).map((p) => p.id);
+  const envModel = (process.env.OPENBRIDGE_MODEL || '').trim() || null;
+  const envHaiku = (process.env.OPENBRIDGE_HAIKU_MODEL || '').trim() || null;
   const initial = selectInitialModel({
     models: sync.models,
     config: install.discovery.config,
     providerIds: flags.provider ? [flags.provider] : routableIds,
-    modelOverride: flags.model,
+    modelOverride: flags.model || envModel,
   });
 
   const lines = [];
@@ -241,14 +252,16 @@ async function doList(flags) {
       (skippedCount > 0 ? `, ${skippedCount} not routable here` : ''),
   );
   if (initial) {
-    const small = selectSmallModel({
+    const small = resolveHaikuRoute({
       models: sync.models,
       config: install.discovery.config,
-      providerIds: [initial.provider],
+      providerIds: flags.provider ? [flags.provider] : routableIds,
+      allProviderIds: routableIds,
+      haikuOverride: flags.haikuModel || envHaiku,
       fallback: { provider: initial.provider, modelId: initial.modelId },
     });
     lines.push(`Default route: ${servedModelId(initial.provider, initial.modelId)} (${initial.source})`);
-    lines.push(`Haiku/background route: ${servedModelId(initial.provider, small.modelId)}`);
+    lines.push(`Haiku/background route: ${servedModelId(small.provider || initial.provider, small.modelId)}`);
   } else {
     lines.push('Default route: (none resolved) — pass --model <provider>/<model>');
   }
@@ -382,12 +395,14 @@ async function main() {
   const freeCount = sync.models.filter((m) => m.free).length;
 
   // ---- Resolve the initial default route (flags / config) ----------------
-  let modelFlag = flags.model;
+  const rawModelOverride = flags.model || (process.env.OPENBRIDGE_MODEL || '').trim() || null;
+  const rawHaikuOverride = flags.haikuModel || (process.env.OPENBRIDGE_HAIKU_MODEL || '').trim() || null;
+  let modelFlag = rawModelOverride;
   let providerFlag = flags.provider;
   if (modelFlag) {
     const ref = splitModelRef(modelFlag, new Set(connected.map((p) => p.id)));
     if (ref) {
-      providerFlag = ref.provider;
+      if (!providerFlag) providerFlag = ref.provider;
       modelFlag = ref.modelId;
     }
   }
@@ -405,16 +420,18 @@ async function main() {
     models: sync.models,
     config: install.discovery.config,
     providerIds: providerFlag ? [providerFlag] : routableIds,
-    modelOverride: flags.model,
+    modelOverride: rawModelOverride,
   });
   let upstream;
   try {
     if (initial) {
       const entry = connected.find((p) => p.id === initial.provider) || {};
-      const small = selectSmallModel({
+      const small = resolveHaikuRoute({
         models: sync.models,
         config: install.discovery.config,
-        providerIds: [initial.provider],
+        providerIds: providerFlag ? [providerFlag] : routableIds,
+        allProviderIds: routableIds,
+        haikuOverride: rawHaikuOverride,
         fallback: { provider: initial.provider, modelId: initial.modelId },
       });
       upstream = {
@@ -427,6 +444,7 @@ async function main() {
         tokenSource: entry.tokenSource,
         model: initial.modelId,
         modelSource: initial.source,
+        haikuProvider: small.provider || initial.provider,
         haikuModel: small.modelId,
         family: modelFamily(initial.modelId),
         anthropicNative: entry.nativeAnthropic === true,
@@ -508,6 +526,8 @@ async function main() {
     catalogModels = upstream.models.map((m) => ({ ...m, provider: upstream.providerId, modelId: m.id, id: `${upstream.providerId}/${m.id}` }));
   }
 
+  const explicitModel = Boolean(flags.model);
+  const haikuProvider = upstream.haikuProvider || upstream.providerId;
   const stepProxy = ui.beginStep('Starting translation proxy');
   let proxy;
   try {
@@ -517,11 +537,13 @@ async function main() {
       // `opencode serve` fallback; that needs the discovered binary.
       opencodeBinary: install.binary,
       defaultRoute: { provider: upstream.providerId, modelId: upstream.model },
-      haikuRoute: { provider: upstream.providerId, modelId: upstream.haikuModel },
+      haikuRoute: { provider: haikuProvider, modelId: upstream.haikuModel },
       models: catalogModels,
       logger: log,
       warn,
       resumeSessionId: resumeSessionId || null,
+      resumeMode,
+      lockModel: explicitModel,
     });
   } catch (err) {
     stepProxy.fail(err.message);
@@ -531,7 +553,7 @@ async function main() {
     return;
   }
   const servedDefault = servedModelId(upstream.providerId, upstream.model);
-  const servedHaiku = servedModelId(upstream.providerId, upstream.haikuModel);
+  const servedHaiku = servedModelId(haikuProvider, upstream.haikuModel);
   stepProxy.succeed(`127.0.0.1:${proxy.port} · /model: ${catalogModels.length} models`);
 
   const providerCounts = new Map();
@@ -553,7 +575,8 @@ async function main() {
       modelCount: count,
     };
   });
-  const sessionModel = resumeMode ? restoredSession?.model || servedDefault : servedDefault;
+  const hasRestoredRoute = Boolean(resumeMode && !explicitModel && restoredSession?.model);
+  const sessionModel = hasRestoredRoute ? restoredSession.model : servedDefault;
   ui.summary({
     installation: {
       installed: true,
@@ -597,11 +620,14 @@ async function main() {
   // would block /model mid-session); instead they get ANTHROPIC_DEFAULT_*
   // env vars plus an isolated --settings file. Resumed sessions seed that
   // isolated settings file with the session's saved model.
-  const explicitModel = Boolean(flags.model);
   let forwardArgs = withInitialModel(claudeArgs, servedDefault, {
     force: explicitModel,
   });
-  const initialSettingsModel = resumeMode && restoredSession?.model ? restoredSession.model : servedDefault;
+  const initialSettingsModel = explicitModel
+    ? servedDefault
+    : resumeMode
+      ? (hasRestoredRoute ? restoredSession.model : null)
+      : servedDefault;
   let launchSettings = null;
   let settingsGuard = null;
   const cleanupLaunchFiles = () => {
@@ -620,7 +646,11 @@ async function main() {
     // Snapshot ~/.claude/settings.json and keep any gateway model leak out of
     // it, both before launch and on exit.
     settingsGuard = createClaudeSettingsGuard({ env: process.env });
-    launchSettings = createLaunchSettings({ model: initialSettingsModel, env: process.env });
+    launchSettings = createLaunchSettings({
+      model: initialSettingsModel,
+      allowEmpty: resumeMode && !explicitModel && !hasRestoredRoute,
+      env: process.env,
+    });
     if (launchSettings) forwardArgs = withSettingsFile(forwardArgs, launchSettings.path);
   } catch (err) {
     note(`could not create isolated Claude settings: ${err.message}`);
@@ -637,8 +667,8 @@ async function main() {
     port: proxy.port,
     token: 'openbridge-local',
     lockModel: explicitModel,
-    model: servedDefault,
-    haikuModel: servedHaiku,
+    model: sessionModel,
+    haikuModel: hasRestoredRoute ? restoredSession.model : servedHaiku,
     interactive,
   });
 
