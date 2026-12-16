@@ -1173,14 +1173,14 @@ const CSS =
   ".ob-ptext{display:grid;gap:16px;justify-items:start}" +
   ".ob-kicker{color:var(--ob-cobalt);text-transform:uppercase;letter-spacing:.08em}" +
   ".ob-credit{color:var(--ob-cobalt);padding-top:12px;border-top:1px solid var(--ob-line);min-width:min(100%,24ch)}" +
-  ".ob-spec{position:relative;display:grid;place-items:center;aspect-ratio:7/5;border-radius:clamp(18px,2vw,28px);background-color:var(--ob-cobalt);background-image:radial-gradient(circle,rgba(122,139,246,.42) 0 3px,transparent 3.6px);background-size:27px 27px;background-position:center;padding:clamp(20px,4vw,56px);overflow:hidden}" +
-  ".ob-spec-card{aspect-ratio:auto;align-content:center;grid-template-columns:minmax(0,1fr)}" +
+  ".ob-spec{position:relative;display:flex;align-items:center;justify-content:center;aspect-ratio:7/5;border-radius:clamp(18px,2vw,28px);background-color:var(--ob-cobalt);background-image:radial-gradient(circle,rgba(122,139,246,.42) 0 3px,transparent 3.6px);background-size:27px 27px;background-position:center;padding:clamp(24px,3.5vw,36px);box-sizing:border-box;width:100%;overflow:hidden}" +
+  ".ob-spec-card{aspect-ratio:auto}" +
   ".ob-root [data-ob-reveal]{opacity:0;translate:0 24px;transition:opacity 1s var(--ob-ease),translate 1s var(--ob-ease)}" +
   ".ob-root [data-ob-reveal].is-in{opacity:1;translate:0 0}" +
   ".ob-project .ob-spec{opacity:0;translate:0 32px;transition:opacity 1s var(--ob-ease) .18s,translate 1s var(--ob-ease) .18s}" +
   ".ob-project.is-in .ob-spec{opacity:1;translate:0 0}" +
   /* specimens: floating white card on the dotted cobalt field */
-  ".ob-card{position:relative;width:min(100%,400px);max-width:100%;min-width:0;display:grid;gap:12px;padding:20px;border-radius:18px;background:var(--ob-white);color:var(--ob-ink);box-shadow:0 1px 0 rgba(255,255,255,.4) inset,0 24px 48px -20px rgba(6,10,60,.55)}" +
+  ".ob-card{position:relative;width:100%;height:100%;max-width:100%;margin:0;min-width:0;display:flex;flex-direction:column;justify-content:space-between;gap:12px;padding:20px;border-radius:16px;box-sizing:border-box;background:var(--ob-white);color:var(--ob-ink);box-shadow:0 1px 0 rgba(255,255,255,.4) inset,0 24px 48px -20px rgba(6,10,60,.55)}" +
   ".ob-card-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:2px 10px;color:var(--ob-soft)}" +
   ".ob-card-head span{min-width:0;overflow-wrap:anywhere}" +
   ".ob-live{color:var(--ob-cobalt);font-weight:500;white-space:nowrap}" +
