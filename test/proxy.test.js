@@ -322,8 +322,11 @@ test('candidateDirs: windows APPDATA/LOCALAPPDATA layout', () => {
     env: { APPDATA: 'C:\\Users\\T\\AppData\\Roaming', LOCALAPPDATA: 'C:\\Users\\T\\AppData\\Local' },
     platform: 'win32',
   });
-  assert.ok(dirs.config.some((p) => p.includes(join('AppData', 'Roaming', 'opencode'))));
-  assert.ok(dirs.data.some((p) => p.includes(join('AppData', 'Local', 'opencode'))));
+  // The fixture uses Windows separators but join() follows the host platform,
+  // so normalise both sides before comparing (the suite also runs on POSIX CI).
+  const norm = (p) => p.replace(/\\/g, '/');
+  assert.ok(dirs.config.some((p) => norm(p).includes('AppData/Roaming/opencode')));
+  assert.ok(dirs.data.some((p) => norm(p).includes('AppData/Local/opencode')));
 });
 
 // ---------------------------------------------------------------------------
