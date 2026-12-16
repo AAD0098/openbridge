@@ -33,8 +33,12 @@ behind. It reads the setup you already have.
 <br>
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/d-kavinraja/openbridge/main/assets/demo.gif" alt="OpenBridge starting Claude Code, running a preflight, switching models with /model, and restoring that model with openbridge claude --resume" width="860">
+  <img src="assets\demo.gif" alt="OpenBridge white-theme launch demo: installing openbridge globally, discovering connected OpenCode providers with openbridge --list, launching Claude Code, switching models live with /model, and streaming a routed reply through the local zero-config gateway" width="860">
 </div>
+
+<p align="center">
+  <a href="assets/openbridge-launch-demo.mp4"><b>▶ Watch the narrated 1080p launch demo (MP4, 18s)</b></a>
+</p>
 
 <br>
 
