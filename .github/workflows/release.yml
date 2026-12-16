@@ -49,7 +49,9 @@ jobs:
       # Build the tarball first so it can be attached to the GitHub
       # Release regardless of registry credentials.
       - name: Pack tarball
-        run: npm pack --pack-destination dist
+        run: |
+          mkdir -p dist
+          npm pack --pack-destination dist
 
       - name: Create GitHub Release with tarball
         uses: softprops/action-gh-release@v2
