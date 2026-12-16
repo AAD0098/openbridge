@@ -36,8 +36,9 @@ jobs:
       - name: Sync brand assets
         run: |
           mkdir -p website/assets
-          cp assets/logo-dark.svg assets/logo-light.svg assets/icon.svg \
-             assets/demo.gif assets/social-preview.png website/assets/
+          cp assets/logo-dark.svg assets/logo-light.svg assets/logo-white.svg \
+             assets/logo-dark.png assets/logo-light.png assets/logo-white.png \
+             assets/icon.svg assets/demo.gif assets/social-preview.png website/assets/
 
       - name: Configure Pages
         uses: actions/configure-pages@v5

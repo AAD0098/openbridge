@@ -250,20 +250,35 @@ code {
 .brand {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
   color: var(--text);
-  font-size: 1.18rem;
-  font-weight: 800;
-  letter-spacing: -0.035em;
 }
 
 .brand:hover {
   color: var(--text);
 }
 
-.brand img {
-  border-radius: 9px;
-  box-shadow: 0 4px 14px -6px rgba(16, 185, 129, 0.7);
+/* Brand lockup (wordmark + blue arch). The light variant is shown only in
+   the light theme; the transparent white variant on dark surfaces. */
+.brand-logo {
+  display: block;
+  height: 34px;
+  width: auto;
+}
+
+.brand-logo-lg {
+  height: 46px;
+}
+
+.logo-for-light {
+  display: none;
+}
+
+[data-theme="light"] .logo-for-dark {
+  display: none;
+}
+
+[data-theme="light"] .logo-for-light {
+  display: block;
 }
 
 .nav-links {

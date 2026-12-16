@@ -10,10 +10,10 @@
 
 Zero config. Zero runtime dependencies. Zero keys to paste.
 
-[![npm version](https://img.shields.io/npm/v/openbridge?color=10b981&label=npm)](https://www.npmjs.com/package/openbridge)
+[![npm version](https://img.shields.io/npm/v/openbridge?color=0066ff&label=npm)](https://www.npmjs.com/package/openbridge)
 [![CI](https://github.com/d-kavinraja/openbridge/actions/workflows/ci.yml/badge.svg)](https://github.com/d-kavinraja/openbridge/actions/workflows/ci.yml)
-[![Node.js](https://img.shields.io/badge/node-%E2%89%A520-0f172a?logo=node.js&logoColor=10b981)](https://nodejs.org)
-[![License: MIT](https://img.shields.io/badge/license-MIT-38bdf8.svg)](LICENSE)
+[![Node.js](https://img.shields.io/badge/node-%E2%89%A520-0f172a?logo=node.js&logoColor=0066ff)](https://nodejs.org)
+[![License: MIT](https://img.shields.io/badge/license-MIT-0066ff.svg)](LICENSE)
 [![Runtime dependencies](https://img.shields.io/badge/runtime%20deps-0-d97757.svg)](#design-constraints)
 
 [Website](https://d-kavinraja.github.io/openbridge/) · [Architecture](docs/architecture.md) · [Troubleshooting](docs/troubleshooting.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
