@@ -120,7 +120,9 @@ export function parseCli(argv) {
   let command = null;
 
   const needValue = (name) => {
-    throw new Error(`Flag ${name} requires a value`);
+    const err = new Error(`Flag ${name} requires a value`);
+    err.usageError = true;
+    throw err;
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -154,9 +156,9 @@ export function parseCli(argv) {
     if (a === '--model' || a === '-m') { flags.model = argv[++i] || needValue(a); continue; }
     if (a === '--haiku-model') { flags.haikuModel = argv[++i] || needValue(a); continue; }
     if (a === '--provider' || a === '-p') { flags.provider = argv[++i] || needValue(a); continue; }
-    if (a.startsWith('--model=')) { flags.model = a.slice('--model='.length); continue; }
-    if (a.startsWith('--haiku-model=')) { flags.haikuModel = a.slice('--haiku-model='.length); continue; }
-    if (a.startsWith('--provider=')) { flags.provider = a.slice('--provider='.length); continue; }
+    if (a.startsWith('--model=')) { flags.model = a.slice('--model='.length) || needValue('--model'); continue; }
+    if (a.startsWith('--haiku-model=')) { flags.haikuModel = a.slice('--haiku-model='.length) || needValue('--haiku-model'); continue; }
+    if (a.startsWith('--provider=')) { flags.provider = a.slice('--provider='.length) || needValue('--provider'); continue; }
     if (a.startsWith('-')) {
       const err = new Error(`Unknown openbridge flag: ${a}\n\n${HELP}`);
       err.usageError = true;

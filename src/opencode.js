@@ -240,11 +240,38 @@ export function stripJsoncComments(text) {
   return out;
 }
 
+function stripJsoncTrailingCommas(text) {
+  let out = '';
+  let quote = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      out += ch;
+      if (ch === '\\' && i + 1 < text.length) {
+        out += text[++i];
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < text.length && /\s/.test(text[j])) j++;
+      if (text[j] === '}' || text[j] === ']') continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
 export function readJsoncFile(path) {
   try {
-    const text = stripJsoncComments(readFileSync(path, 'utf8'))
-      // JSONC also allows trailing commas, which JSON.parse rejects.
-      .replace(/,(\s*[}\]])\s*(?=(?:(?:[^"'\\]|\\.|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')*$))/g, '$1');
+    const text = stripJsoncTrailingCommas(stripJsoncComments(readFileSync(path, 'utf8')));
     return JSON.parse(text);
   } catch {
     return null;
@@ -282,7 +309,9 @@ export function findConfigPaths({ homedir = osHomedir(), env = process.env, plat
       /* unreadable path: ignore */
     }
   };
-  for (const d of dirs.config) {
+  // candidateDirs().config is ordered highest-precedence first; reverse so
+  // lower-precedence global dirs load first and higher-precedence ones override.
+  for (const d of [...dirs.config].reverse()) {
     push(join(d, 'opencode.json'));
     push(join(d, 'opencode.jsonc'));
   }
@@ -1841,10 +1870,16 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
 
     let buffer = '';
     let settled = false;
+    const detach = () => {
+      child.stdout?.removeListener('data', onData);
+      child.stderr?.removeListener('data', onData);
+      buffer = '';
+    };
     const finish = (fn, value) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      detach();
       fn(value);
     };
     const onData = (chunk) => {
@@ -1879,7 +1914,8 @@ function killProcessTree(child, platform) {
   try {
     if (!child || child.exitCode !== null) return;
     if (platform === 'win32') {
-      spawnSafe('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }, { platform });
+      const killer = spawnSafe('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }, { platform });
+      killer?.on?.('error', () => {});
     } else {
       child.kill('SIGTERM');
     }
@@ -2037,7 +2073,11 @@ export async function serveChat({
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, pollMs));
       const listed = await call('GET', `/api/session/${sessionId}/message`);
-      const items = Array.isArray(listed.json?.data) ? listed.json.data : [];
+      const items = Array.isArray(listed.json?.data)
+        ? listed.json.data
+        : Array.isArray(listed.json)
+          ? listed.json
+          : [];
       // Only the LAST assistant message can be the final answer: earlier
       // assistant steps may already be complete while the run continues.
       let lastAssistant = null;
