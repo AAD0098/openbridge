@@ -15,26 +15,58 @@
 // and structured output are never corrupted.
 
 import { VERSION } from './version.js';
+import {
+  ANSI,
+  ARCH_ROWS,
+  BANNER_ANIMATION_MS,
+  BANNER_REVEAL_MS,
+  BANNER_SUBTITLE,
+  BANNER_TAGLINE,
+  BANNER_WIDTH,
+  BRIDGE_ARCH_ROWS,
+  BRIDGE_BAR,
+  COMPACT_MIN_COLUMNS,
+  LOGO_COLORS,
+  LOGO_ROWS,
+  UI_VERSION,
+  WORDMARK_ROWS,
+  WORDMARK_WIDTH,
+  animateBanner,
+  banner,
+  buildWordmarkRows,
+  isCI,
+  isColorDisabled,
+  layoutFor,
+  metadataLine,
+  renderBanner,
+  visibleWidth,
+} from './banner.js';
 
-export const UI_VERSION = VERSION;
-
-export const ANSI = {
-  reset: '\x1b[0m',
-  bold: '\x1b[1m',
-  dim: '\x1b[2m',
-  red: '\x1b[31m',
-  green: '\x1b[32m',
-  yellow: '\x1b[33m',
-  blue: '\x1b[34m',
-  magenta: '\x1b[35m',
-  cyan: '\x1b[36m',
-  white: '\x1b[37m',
-  brightCyan: '\x1b[96m',
-  brightGreen: '\x1b[92m',
-  brightWhite: '\x1b[97m',
-  clearLine: '\r\x1b[2K',
-  hideCursor: '\x1b[?25l',
-  showCursor: '\x1b[?25h',
+export {
+  ANSI,
+  ARCH_ROWS,
+  BANNER_ANIMATION_MS,
+  BANNER_REVEAL_MS,
+  BANNER_SUBTITLE,
+  BANNER_TAGLINE,
+  BANNER_WIDTH,
+  BRIDGE_ARCH_ROWS,
+  BRIDGE_BAR,
+  COMPACT_MIN_COLUMNS,
+  LOGO_COLORS,
+  LOGO_ROWS,
+  UI_VERSION,
+  WORDMARK_ROWS,
+  WORDMARK_WIDTH,
+  animateBanner,
+  banner,
+  buildWordmarkRows,
+  isCI,
+  isColorDisabled,
+  layoutFor,
+  metadataLine,
+  renderBanner,
+  visibleWidth,
 };
 
 /** Braille spinner frames (10-step smooth rotation). */
@@ -186,131 +218,10 @@ export function ansiBg(rgb, depth = 24) {
   return `\x1b[${nearest16(rgb)[1]}m`;
 }
 
-// ---------------------------------------------------------------------------
-// Crisp 5-line Unicode half-block OPENBRIDGE wordmark (width 59 ≤ 68 cols)
-// ---------------------------------------------------------------------------
-
-const WORDMARK_HEIGHT = 5;
-const WORDMARK_GLYPHS = {
-  O: ['▄███▄', '█   █', '█   █', '█   █', '▀███▀'],
-  P: ['████▄', '█   █', '████▀', '█    ', '█    '],
-  E: ['█████', '█    ', '████▀', '█    ', '█████'],
-  N: ['█   █', '██  █', '█ █ █', '█  ██', '█   █'],
-  B: ['████▄', '█   █', '████▀', '█   █', '████▀'],
-  R: ['████▄', '█   █', '████▀', '█  █ ', '█   █'],
-  I: ['█████', '  █  ', '  █  ', '  █  ', '█████'],
-  D: ['████▄', '█   █', '█   █', '█   █', '████▀'],
-  G: ['▄███▄', '█    ', '█  ██', '█   █', '▀███▀'],
-};
-
-function buildWordmarkRows(word = 'OPENBRIDGE') {
-  const letters = [...word].map((ch) => WORDMARK_GLYPHS[ch] || WORDMARK_GLYPHS.O);
-  const rows = [];
-  for (let r = 0; r < WORDMARK_HEIGHT; r++) {
-    let line = '';
-    for (let i = 0; i < letters.length; i++) {
-      line += letters[i][r] + (i < letters.length - 1 ? ' ' : '');
-    }
-    rows.push(line.replace(/\s+$/, ''));
-  }
-  return rows;
-}
-
-/** Plain 5-line half-block wordmark, max width 59 columns. */
-export const WORDMARK_ROWS = buildWordmarkRows();
-export const WORDMARK_WIDTH = Math.max(...WORDMARK_ROWS.map((r) => [...r].length));
-export const BANNER_WIDTH = Math.max(59, WORDMARK_WIDTH);
-
-export const BANNER_SUBTITLE = 'Zero-Config Multi-Provider Gateway for Claude Code';
-export const BRIDGE_BAR = 'opencode  ╰──────────────◈──────────────╯  claude code';
-
-/** Visible width helper (strips ANSI SGR/CSI sequences). */
-export function visibleWidth(text) {
-  return String(text || '').replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').length;
-}
-
-function colorByColumn(text, totalWidth, { depth, shimmerColumn = null, shimmerRadius = 5 } = {}) {
-  const chars = [...String(text || '')];
-  const lastCol = Math.max(1, totalWidth - 1);
-  return chars
-    .map((ch, i) => {
-      if (ch === ' ') return ' ';
-      const t = clamp01(i / lastCol);
-      // Snap the nearest column to each palette stop so the exact OpenCode
-      // cyan / bridge silver-sand / Claude coral stops are present on screen.
-      const stop = GRADIENT_STOPS.find((s) => Math.round(s.at * lastCol) === i);
-      let rgb = stop ? stop.rgb.slice() : gradientRgb(t);
-      if (shimmerColumn !== null) {
-        const dist = Math.abs(i - shimmerColumn);
-        const strength = Math.max(0, 1 - dist / Math.max(1, shimmerRadius));
-        if (strength >= 0.999) {
-          rgb = shimmerRgb(t);
-        } else if (strength > 0) {
-          rgb = mixRgb(rgb, shimmerRgb(t), strength * 0.95);
-        }
-      }
-      return `${ansiFg(rgb, depth)}\x1b[1m${ch}\x1b[0m`;
-    })
-    .join('');
-}
-
-function renderSubtitleBar({ depth, version }) {
-  const badge = `openbridge v${version}`;
-  const beforeBadge = ` ${BANNER_SUBTITLE}  ·  `;
-  const badgeText = `${badge} `;
-  const fullLen = [...beforeBadge].length + [...badgeText].length;
-  const barLen = Math.max(59, fullLen);
-  const padLeft = Math.max(0, Math.floor((barLen - fullLen) / 2));
-  const padRight = Math.max(0, barLen - padLeft - fullLen);
-  const barRgb = mixRgb(gradientRgb(0.35), [2, 6, 23], 0.7);
-  const badgeBg = ansiBg(THEME.claudeCoral, depth);
-  const badgeFg = ansiFg([255, 255, 255], depth);
-  const barBg = ansiBg(barRgb, depth);
-  const barFg = ansiFg([226, 232, 240], depth);
-  // Keep text runs contiguous (no per-character escapes) while still
-  // rendering a glowing full-width subtitle bar with a terracotta badge.
-  return (
-    `  ${barBg}${' '.repeat(padLeft)}` +
-    `${barFg}\x1b[1m${beforeBadge}` +
-    `${badgeBg}${badgeFg}\x1b[1m${badgeText}` +
-    `${barBg}${' '.repeat(padRight)}\x1b[0m`
-  );
-}
-
-/**
- * Render the banner. Plain when color=false; otherwise the horizontal
- * OpenCode → Claude Code TrueColor gradient with automatic 256/16-color
- * fallback and optional shimmer highlight column.
- */
-export function renderBanner({
-  color = false,
-  depth = 24,
-  shimmerColumn = null,
-  shimmerRadius = 5,
-  version = UI_VERSION,
-  title = null,
-} = {}) {
-  const rows = title ? buildWordmarkRows(title) : WORDMARK_ROWS;
-  if (!color) {
-    return [...rows, BRIDGE_BAR, `  ${BANNER_SUBTITLE}  ·  openbridge v${version}`].join('\n');
-  }
-  const opts = { depth, shimmerColumn, shimmerRadius };
-  const art = rows.map((row) => colorByColumn(row, BANNER_WIDTH, opts));
-  const bridge = colorByColumn(BRIDGE_BAR, BANNER_WIDTH, opts);
-  const subtitle = renderSubtitleBar({ depth, version });
-  return [...art, bridge, subtitle].join('\n');
-}
-
-/** Plain banner text (wordmark + bridge bar + subtitle). */
-export function banner() {
-  return renderBanner({ color: false });
-}
-
 export function supportsAnsi(stream = process.stderr, env = process.env) {
   if (!stream || !stream.isTTY) return false;
-  if (env?.TERM === 'dumb') return false;
-  if (env?.NO_COLOR) return false;
-  if (env?.OPENBRIDGE_NO_UI === '1') return false;
+  if (isCI(env)) return false;
+  if (isColorDisabled(env)) return false;
   return true;
 }
 
@@ -479,12 +390,18 @@ function buildSummaryItems(info = {}) {
 export function createPreflight(options = {}) {
   const env = options.env || process.env;
   const stream = options.stream || process.stderr;
+  const bannerStream = options.bannerStream || stream;
   const enabled =
     typeof options.enabled === 'boolean' ? options.enabled : supportsAnsi(stream, env);
-  const animate = enabled && options.animate !== false;
   const depth = options.depth || detectColorDepth(env);
-  const shimmerMs = Number.isFinite(options.shimmerMs) ? options.shimmerMs : 450;
-  const fps = Number.isFinite(options.fps) && options.fps > 0 ? options.fps : 15;
+  const bannerDurationMs = Number.isFinite(options.durationMs)
+    ? options.durationMs
+    : Number.isFinite(options.logoMs)
+      ? options.logoMs
+      : Number.isFinite(options.shimmerMs)
+        ? options.shimmerMs
+        : BANNER_ANIMATION_MS;
+  const fps = Number.isFinite(options.fps) && options.fps > 0 ? options.fps : 60;
   const version = options.version || UI_VERSION;
 
   let spinner = null;
@@ -519,81 +436,22 @@ export function createPreflight(options = {}) {
   const ui = {
     enabled,
     depth,
-    /** Render the banner (animated shimmer on interactive TTYs). */
+    /** Render the banner (immediate wordmark + arch draw/pulse on TTYs). */
     banner() {
-      if (!enabled) {
-        write('[openbridge] preflight\n');
-        return Promise.resolve();
-      }
-      const render = (shimmerColumn = null) =>
-        renderBanner({ color: true, depth, shimmerColumn, version });
-      const linesOf = (rendered) => rendered.split('\n');
-      const drawFresh = (rendered) => {
-        const lines = linesOf(rendered);
-        for (const line of lines) write(`${line}\n`);
-        return lines.length;
-      };
-      const redrawInPlace = (rendered, lineCount) => {
-        const lines = linesOf(rendered);
-        write(`\x1b[${lineCount}A\r`);
-        for (const line of lines) write(`\x1b[2K${line}\n`);
-      };
-      if (!animate || shimmerMs <= 0) {
-        write('\n');
-        drawFresh(render(null));
-        write('\n');
-        return Promise.resolve();
-      }
-      const radius = 5;
-      const interval = Math.max(16, Math.round(1000 / fps));
-      const started = Date.now();
-      hideCursor();
-      // Start at the OpenCode (left) edge so the first visible frame carries the
-      // bright mint glow, then sweep right and settle on the static gradient.
-      let lineCount = drawFresh(render(0));
-      return new Promise((resolve) => {
-        let settled = false;
-        let sawEndGlow = false;
-        let timer = null;
-        let guardTimer = null;
-        const finish = ({ redraw = true } = {}) => {
-          if (settled) return;
-          settled = true;
-          if (timer) {
-            clearInterval(timer);
-            timer = null;
-          }
-          if (guardTimer) {
-            clearTimeout(guardTimer);
-            guardTimer = null;
-          }
-          bannerCancel = null;
-          if (redraw) {
-            if (!sawEndGlow && Date.now() - started >= shimmerMs) {
-              sawEndGlow = true;
-              redrawInPlace(render(BANNER_WIDTH - 1), lineCount);
-            }
-            redrawInPlace(render(null), lineCount);
-            write('\n');
-          }
-          showCursor();
-          resolve();
-        };
-        bannerCancel = (opts) => finish({ redraw: opts?.redraw !== false });
-        const tick = () => {
-          const progress = Math.min(1, (Date.now() - started) / Math.max(1, shimmerMs));
-          if (progress >= 1) {
-            finish({ redraw: true });
-            return;
-          }
-          const col = -radius + progress * (BANNER_WIDTH + radius * 2);
-          redrawInPlace(render(col), lineCount);
-        };
-        // Keep both timers referenced while the banner is animating: the CLI
-        // awaits this promise before doing any other work, so unref'ing them
-        // would let Node exit before the shimmer completes.
-        timer = setInterval(tick, interval);
-        guardTimer = setTimeout(() => finish({ redraw: true }), shimmerMs + 120);
+      const player = animateBanner({
+        stream: bannerStream,
+        env,
+        version,
+        columns: bannerStream.columns,
+        depth,
+        animate: options.animate !== false && options.bannerAnimate !== false,
+        durationMs: bannerDurationMs,
+        fps,
+      });
+      const cancel = (opts) => player.cancel(opts);
+      bannerCancel = cancel;
+      return player.promise.finally(() => {
+        if (bannerCancel === cancel) bannerCancel = null;
       });
     },
 

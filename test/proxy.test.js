@@ -79,20 +79,27 @@ import {
 import { spawnSafe, spawnSyncSafe } from '../src/spawn.js';
 import {
   ANSI,
+  ARCH_ROWS,
+  BANNER_SUBTITLE,
   BANNER_WIDTH,
   BRIDGE_BAR,
+  LOGO_COLORS,
   SPINNER_FRAMES,
   THEME,
   UI_VERSION,
   WORDMARK_ROWS,
   WORDMARK_WIDTH,
+  animateBanner,
   banner,
   createPreflight,
   gradientRgb,
+  isCI,
   isPrintMode,
+  metadataLine,
   renderBanner,
   shimmerRgb,
   supportsAnsi,
+  visibleWidth,
 } from '../src/ui.js';
 import { parseCli } from '../bin/cli.js';
 
@@ -1569,63 +1576,97 @@ test('splitModelRef: provider prefixes and served discovery ids', () => {
   assert.equal(splitModelRef('mystery/x', ids), null);
 });
 
-test('ui: 5-line half-block banner, OpenCode→Claude palette, relative shimmer, spinners, summary + cursor restore', async () => {
+test('ui: lowercase openbridge wordmark, royal-blue arch, immediate draw/pulse animation, guards, spinners, summary + cursor restore', async () => {
   // --- Version is read dynamically from package.json ------------------------
   assert.equal(UI_VERSION, '0.1.0');
 
-  // --- Banner structure: 5-line half-block wordmark, bridge, subtitle -------
-  assert.equal(WORDMARK_ROWS.length, 5, 'crisp 5-line wordmark');
-  assert.ok(WORDMARK_WIDTH <= 68, `wordmark width ${WORDMARK_WIDTH} never wraps in 80 cols`);
-  assert.ok(BANNER_WIDTH <= 68, `banner width ${BANNER_WIDTH} <= 68`);
+  // --- Banner structure: lowercase 6-row wordmark, curved arch, metadata ----
+  assert.equal(WORDMARK_ROWS.length, 6, '6-row lowercase wordmark with ascenders/descenders');
+  assert.ok(WORDMARK_WIDTH <= 64, `wordmark width ${WORDMARK_WIDTH} never wraps in 64+ cols`);
+  assert.ok(BANNER_WIDTH <= 64, `banner width ${BANNER_WIDTH} <= 64`);
   const plain = renderBanner({ color: false });
   const lines = plain.split('\n');
-  assert.equal(lines.length, 7, '5 wordmark rows + bridge bar + subtitle bar');
-  assert.deepEqual(lines.slice(0, 5), WORDMARK_ROWS);
-  for (const row of lines.slice(0, 5)) assert.match(row, /[█▀▄]/, 'every line uses Unicode block/half-block art');
-  assert.ok(lines.slice(0, 5).join('').includes('█') && lines.slice(0, 5).join('').includes('▀') && lines.slice(0, 5).join('').includes('▄'));
-  assert.equal(lines[5], BRIDGE_BAR, 'bridge bar directly beneath wordmark');
-  assert.equal(BRIDGE_BAR, 'opencode  ╰──────────────◈──────────────╯  claude code');
-  assert.match(plain, /Zero-Config Multi-Provider Gateway for Claude Code/);
-  assert.match(plain, /v0\.1\.0/);
-  assert.ok(!plain.includes('0.5.0'));
-  assert.match(banner(), /openbridge/i);
+  assert.equal(lines.length, 10, '6 wordmark rows + 3 arch rows + metadata line');
+  assert.deepEqual(lines.slice(0, 6), WORDMARK_ROWS);
+  for (const row of lines.slice(0, 6)) assert.match(row, /[█▀▄]/, 'every wordmark line uses Unicode block/half-block art');
+  const wordRows = lines.slice(0, 6).join('');
+  assert.ok(wordRows.includes('█') && wordRows.includes('▀') && wordRows.includes('▄'));
+  assert.equal(ARCH_ROWS.length, 3, 'curved bridge arch has 3 half-block rows');
+  assert.deepEqual(lines.slice(6, 9), ARCH_ROWS.map((r) => r.replace(/\s+$/, '')));
+  assert.ok(ARCH_ROWS.join('').includes('█') && ARCH_ROWS.join('').includes('▀') && ARCH_ROWS.join('').includes('▄'));
+  const topRowAt = (col) => ARCH_ROWS.findIndex((row) => ([...row][col] || ' ').trim() !== '');
+  assert.ok(topRowAt(Math.floor(WORDMARK_WIDTH / 2)) < topRowAt(0), 'arch rises in the center and spans under the wordmark');
+  const expectedMeta = 'Zero-Config Gateway for Claude Code  ·  openbridge v0.1.0';
+  assert.equal(lines[9], expectedMeta);
+  assert.equal(BANNER_SUBTITLE, 'Zero-Config Gateway for Claude Code');
+  assert.equal(metadataLine(), expectedMeta);
+  assert.equal(BRIDGE_BAR, ARCH_ROWS[1], 'legacy bridge bar export points at the arch');
+  assert.ok(!plain.includes('Multi-Provider'), 'old uppercase banner tagline removed');
+  assert.ok(!plain.includes('\x1b['), 'plain banner has zero ANSI escapes');
+  assert.match(banner(), /openbridge/);
+  assert.ok(!plain.includes('OPEnBRIDGE') && !plain.includes('OPENBRIDGE'), 'no old uppercase block banner');
 
-  // --- OpenCode → Claude Code TrueColor gradient + 256/16 fallbacks ---------
+  // Narrow terminals (< 64 cols) automatically use the compact header.
+  for (const cols of [63, 50, 40, 30, 20]) {
+    const compact = renderBanner({ color: false, columns: cols });
+    const compactLines = compact.split('\n');
+    assert.equal(compactLines.length, 4, `compact header for ${cols} cols has label + 2 arch rows + metadata`);
+    assert.ok(compact.includes('openbridge'));
+    for (const line of compactLines) {
+      assert.ok(visibleWidth(line) <= cols, `compact line fits ${cols} cols: ${JSON.stringify(line)}`);
+    }
+    assert.match(compactLines.slice(1, 3).join(''), /[█▀▄]/, 'compact arch uses block art');
+  }
+  assert.equal(renderBanner({ color: false, columns: 64 }).split('\n').length, 10, '64 cols uses full logo');
+
+  // --- White wordmark + royal-blue arch + cyan spark/pulse, no bg boxes -----
+  assert.deepEqual(LOGO_COLORS.royalBlue, [0, 102, 255]);
+  assert.deepEqual(LOGO_COLORS.spark, [56, 189, 248]);
+  // Palette helpers remain for the preflight summary border/spinner.
   assert.deepEqual(gradientRgb(0), THEME.opencodeMint);
   assert.deepEqual(gradientRgb(1), THEME.claudeCoral);
   assert.deepEqual(shimmerRgb(0), THEME.shimmerMint);
   assert.deepEqual(shimmerRgb(1), THEME.shimmerCoral);
   const settled = renderBanner({ color: true, depth: 24 });
-  const shimmerLeft = renderBanner({ color: true, depth: 24, shimmerColumn: 0 });
-  const shimmerRight = renderBanner({ color: true, depth: 24, shimmerColumn: BANNER_WIDTH - 1 });
-  const shimmerMid = renderBanner({ color: true, depth: 24, shimmerColumn: 29 });
-  const shimmerFrame = renderBanner({ color: true, depth: 24, shimmerColumn: 12 });
-  assert.match(settled, /\x1b\[38;2;\d+;\d+;\d+m/, '24-bit TrueColor foreground');
-  assert.match(settled, /\x1b\[48;2;\d+;\d+;\d+m/, '24-bit TrueColor subtitle/badge');
-  assert.match(settled, /38;2;16;185;129m/, 'OpenCode mint present on the left');
-  assert.match(settled, /38;2;56;189;248m/, 'OpenCode cyan present');
-  assert.match(settled, /38;2;217;119;87m/, 'Claude terracotta coral present on the right/badge');
-  assert.ok(shimmerLeft.includes('38;2;167;243;208m'), 'left shimmer uses bright mint #A7F3D0');
-  assert.ok(shimmerRight.includes('38;2;253;186;116m'), 'right shimmer uses warm coral #FDBA74');
-  assert.ok(shimmerMid.includes('38;2;245;208;197m'), 'mid shimmer uses warm sand-coral #F5D0C5');
-  assert.notEqual(shimmerFrame, settled, 'shimmer highlight changes the rendered frame');
+  assert.match(settled, /\x1b\[1;97m/, 'wordmark uses bright bold white SGR');
+  assert.ok(settled.includes('38;2;255;255;255'), 'wordmark uses #FFFFFF TrueColor');
+  assert.ok(settled.includes('\x1b[38;2;0;102;255m'), 'arch uses royal blue #0066FF');
+  assert.ok(settled.includes(expectedMeta), 'metadata under the arch');
+  assert.ok(!settled.includes('\x1b[48;'), 'no loud solid background boxes');
+  assert.ok(!settled.includes('38;2;16;185;129') && !settled.includes('38;2;217;119;87'), 'old multicolor banner palette removed');
+  assert.ok(!settled.includes('\x1b[?25l') && !settled.includes('\x1b[?25h'), 'static frame has no cursor controls');
+
+  const settledNoSub = renderBanner({ color: true, depth: 24, showSubtitle: false });
+  const revealHalf = renderBanner({ color: true, depth: 24, reveal: 0.5, showSubtitle: false });
+  assert.notEqual(revealHalf, settledNoSub, 'arch reveal changes the frame');
+  assert.ok(revealHalf.includes('\x1b[1;97m'), 'wordmark visible immediately while arch draws');
+  assert.ok(revealHalf.includes('38;2;56;189;248'), 'bright cyan leading spark #38BDF8 traces the arch');
+  const pulseMid = renderBanner({ color: true, depth: 24, pulsePosition: 0.5, showSubtitle: false });
+  assert.notEqual(pulseMid, settledNoSub, 'bridge pulse changes the frame');
+  assert.ok(pulseMid.includes('38;2;0;102;255'), 'completed arch stays royal blue behind pulse');
+  assert.ok(pulseMid.includes('38;2;56;189;248'), 'luminous pulse uses #38BDF8');
   const c256 = renderBanner({ color: true, depth: 8 });
-  assert.match(c256, /\x1b\[38;5;\d+m/);
-  assert.match(c256, /\x1b\[48;5;\d+m/);
+  assert.ok(c256.includes('\x1b[38;5;27m'), 'royal blue 256-color fallback is 27');
   assert.ok(!c256.includes('\x1b[38;2;'), '256-color path has no TrueColor escapes');
   const c16 = renderBanner({ color: true, depth: 4 });
-  assert.match(c16, /\x1b\[(3[0-7]|9[0-7])m/);
-  assert.match(c16, /\x1b\[(4[0-7]|10[0-7])m/);
+  assert.ok(c16.includes('\x1b[34m'), '16-color fallback is blue');
+  assert.ok(!c16.includes('\x1b[38;2;'), '16-color path has no TrueColor escapes');
 
-  // --- Interactive TTY: relative shimmer, Braille spinners, summary box -----
+  // --- Interactive TTY: immediate animation, spinners, summary box -----------
   const chunks = [];
   const stream = { isTTY: true, columns: 120, write: (s) => chunks.push(s) };
   const env = { TERM: 'xterm-256color', COLORTERM: 'truecolor' };
   assert.equal(supportsAnsi(stream, env), true);
-  const ui = createPreflight({ stream, env, version: UI_VERSION, shimmerMs: 100, fps: 30 });
+  const ui = createPreflight({ stream, env, version: UI_VERSION, durationMs: 120, fps: 60 });
   assert.equal(ui.enabled, true);
   assert.equal(ui.depth, 24);
-  await ui.banner();
+  const bannerPromise = ui.banner();
+  // First frame is drawn synchronously (zero pre-delay) before any timer fires.
+  const immediate = chunks.join('');
+  assert.ok(immediate.includes('\x1b[?25l'), 'cursor hidden before first frame');
+  assert.ok(immediate.includes('\x1b[1;97m'), 'white wordmark rendered immediately');
+  assert.ok(immediate.includes('38;2;56;189;248'), 'leading cyan spark rendered immediately');
+  await bannerPromise;
   const step = ui.beginStep('Checking OpenCode installation');
   step.update('scanning');
   step.succeed('OpenCode v1.2.3');
@@ -1669,11 +1710,12 @@ test('ui: 5-line half-block banner, OpenCode→Claude palette, relative shimmer,
 
   // Cursor safety + Windows-safe relative animation sequences.
   const bannerLines = renderBanner({ color: true, depth: 24 }).split('\n').length;
-  assert.equal(bannerLines, 7);
+  assert.equal(bannerLines, 10);
   assert.ok(out.includes('\x1b[?25l'), 'cursor hidden during animation');
   assert.ok(out.includes('\x1b[?25h'), 'cursor restored after animation');
-  assert.ok(out.includes(`\x1b[${bannerLines}A\r`), 'shimmer moves up relatively before redrawing');
+  assert.ok(out.includes(`\x1b[${bannerLines}A\r`), 'animation frames move up relatively before redrawing');
   assert.ok(out.includes('\x1b[2K'), 'each banner line is cleared before rewriting');
+  assert.ok(out.includes(expectedMeta), 'final settled frame includes metadata subtitle');
   assert.ok(!out.includes('\x1b[s') && !out.includes('\x1b[u'), 'never uses absolute cursor save/restore (ConPTY-safe)');
   assert.equal(ANSI.saveCursor, undefined);
   assert.equal(ANSI.restoreCursor, undefined);
@@ -1721,14 +1763,15 @@ test('ui: 5-line half-block banner, OpenCode→Claude palette, relative shimmer,
 
   // Cleanup during an in-flight animation always restores the cursor.
   const cancelChunks = [];
-  const cancelStream = { isTTY: true, write: (s) => cancelChunks.push(s) };
-  const cancelUi = createPreflight({ stream: cancelStream, env, shimmerMs: 5000, fps: 15 });
+  const cancelStream = { isTTY: true, columns: 100, write: (s) => cancelChunks.push(s) };
+  const cancelUi = createPreflight({ stream: cancelStream, env, durationMs: 5000, fps: 15 });
   const pending = cancelUi.banner();
   cancelUi.cleanup();
   await pending;
   const cancelOut = cancelChunks.join('');
   assert.ok(cancelOut.includes('\x1b[?25l'));
-  assert.ok(cancelOut.includes('\x1b[?25h'), 'cursor restored when cleanup interrupts the shimmer');
+  assert.ok(cancelOut.includes('\x1b[?25h'), 'cursor restored when cleanup interrupts the animation');
+  assert.ok(cancelOut.includes(expectedMeta), 'cancel settles cleanly on the final frame');
   assert.ok(!cancelOut.includes('\x1b[s') && !cancelOut.includes('\x1b[u'));
 });
 
@@ -2129,6 +2172,8 @@ test('ui: non-TTY / -p plain fallback has no ANSI or CR and keeps details', asyn
   assert.ok(out.includes('[openbridge]'));
   assert.ok(!out.includes('\x1b['), 'no ANSI escapes when disabled');
   assert.ok(!out.includes('\r'), 'no carriage returns when disabled');
+  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.1.0'), 'plain settled banner frame printed once');
+  assert.ok(out.includes(ARCH_ROWS[1].trimEnd()), 'plain banner includes the bridge arch');
   for (const expected of [
     '/bin/opencode',
     '/cfg/opencode',
@@ -2147,12 +2192,88 @@ test('ui: non-TTY / -p plain fallback has no ANSI or CR and keeps details', asyn
   assert.equal(supportsAnsi({ isTTY: true }, { NO_COLOR: '1' }), false);
   assert.equal(supportsAnsi({ isTTY: true }, { OPENBRIDGE_NO_UI: '1' }), false);
   assert.equal(supportsAnsi({ isTTY: true }, { TERM: 'dumb' }), false);
+  assert.equal(supportsAnsi({ isTTY: true }, { CI: 'true' }), false);
+  assert.equal(isCI({ CI: 'true' }), true);
+  assert.equal(isCI({ CI: 'false' }), false);
   assert.equal(createPreflight({ stream: { isTTY: true, write() {} }, env: { NO_COLOR: '1' } }).enabled, false);
   assert.ok(isPrintMode(['-p', 'hi']));
   assert.ok(isPrintMode(['--print']));
   assert.ok(isPrintMode(['--output-format', 'json']));
   assert.ok(isPrintMode(['--output-format=stream-json']));
   assert.ok(!isPrintMode(['--continue']));
+});
+
+test('banner guards: CI/NO_COLOR/TERM=dumb static frames, narrow TTY animation, ~550ms default timing + cursor restore', async () => {
+  const colorEnv = { TERM: 'xterm-256color', COLORTERM: 'truecolor' };
+  const makeStream = ({ isTTY = true, columns = 96 } = {}) => {
+    const chunks = [];
+    return { isTTY, columns, chunks, write: (s) => chunks.push(s) };
+  };
+
+  // CI=true on a TTY: final settled frame once, zero ANSI/cursor escapes.
+  let stream = makeStream();
+  let ui = createPreflight({ stream, env: { ...colorEnv, CI: 'true' } });
+  assert.equal(ui.enabled, false);
+  await ui.banner();
+  let out = stream.chunks.join('');
+  assert.ok(!out.includes('\x1b['), 'CI frame has no ANSI/cursor controls');
+  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.1.0'));
+  assert.equal((out.match(/openbridge v0\.1\.0/g) || []).length, 1, 'CI prints the settled frame once');
+  assert.ok(out.includes(ARCH_ROWS[1].trimEnd()));
+
+  // NO_COLOR on a TTY: clean uncolored fallback, no ANSI escapes.
+  stream = makeStream();
+  ui = createPreflight({ stream, env: { ...colorEnv, NO_COLOR: '1' } });
+  await ui.banner();
+  out = stream.chunks.join('');
+  assert.ok(!out.includes('\x1b['), 'NO_COLOR fallback has no ANSI codes');
+  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.1.0'));
+
+  // TERM=dumb on a TTY: clean uncolored fallback.
+  stream = makeStream();
+  ui = createPreflight({ stream, env: { TERM: 'dumb' } });
+  await ui.banner();
+  out = stream.chunks.join('');
+  assert.ok(!out.includes('\x1b['), 'TERM=dumb fallback has no ANSI codes');
+  assert.ok(out.includes(ARCH_ROWS[1].trimEnd()));
+
+  // animate:false on a color TTY: settled colored frame, no cursor controls.
+  stream = makeStream();
+  ui = createPreflight({ stream, env: colorEnv, animate: false });
+  await ui.banner();
+  out = stream.chunks.join('');
+  assert.ok(out.includes('38;2;0;102;255'));
+  assert.ok(!out.includes('\x1b[?25l') && !out.includes('\x1b[?25h'));
+
+  // Narrow TTY (< 64 cols): compact 4-line in-place animation never wraps.
+  stream = makeStream({ columns: 40 });
+  ui = createPreflight({ stream, env: colorEnv, durationMs: 90, fps: 60 });
+  await ui.banner();
+  out = stream.chunks.join('');
+  assert.ok(out.includes('\x1b[?25l') && out.includes('\x1b[?25h'));
+  assert.ok(out.includes('\x1b[4A\r'), 'compact animation redraws 4 lines in place');
+  assert.ok(out.includes('openbridge'));
+  const plainFrames = out.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+  for (const line of plainFrames.split('\n')) {
+    if (!line.trim()) continue;
+    assert.ok([...line].length <= 40, `compact TTY line never exceeds 40 cols: ${JSON.stringify(line)}`);
+  }
+
+  // Immediate first frame + default animation completes quickly (~550ms).
+  stream = makeStream({ columns: 100 });
+  const started = Date.now();
+  const player = animateBanner({ stream, env: colorEnv, version: UI_VERSION, depth: 24 });
+  const first = stream.chunks.join('');
+  assert.ok(first.includes('\x1b[?25l'), 'cursor hidden immediately');
+  assert.ok(first.includes('\x1b[1;97m'), 'white wordmark drawn immediately (zero pre-delay)');
+  assert.ok(first.includes('38;2;56;189;248'), 'leading spark drawn immediately');
+  await player.promise;
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= 450 && elapsed <= 700, `default animation completes quickly, took ${elapsed}ms`);
+  out = stream.chunks.join('');
+  assert.ok(out.includes('\x1b[?25h'), 'cursor restored on completion');
+  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.1.0'), 'settled metadata line shown');
+  assert.ok(!out.includes('\x1b[s') && !out.includes('\x1b[u'), 'no absolute cursor save/restore');
 });
 
 test('cli: OpenCode installed but zero providers exits 1 with auth-login guidance', async (t) => {

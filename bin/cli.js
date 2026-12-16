@@ -318,9 +318,18 @@ async function main() {
   };
 
   // Animated preflight only on a real TTY and never in claude -p/print mode,
-  // so piped stdout/JSON is never corrupted.
-  const interactive = supportsAnsi(process.stderr, process.env) && !isPrintMode(claudeArgs);
-  const ui = createPreflight({ enabled: interactive, version: VERSION });
+  // so piped stdout/JSON is never corrupted. The banner writes to stdout in
+  // normal launches (keeping --verbose stderr logs clean); print mode keeps
+  // stdout pristine and falls back to a clean non-animated frame on stderr.
+  const printMode = isPrintMode(claudeArgs);
+  const interactive = supportsAnsi(process.stderr, process.env) && !printMode;
+  const ui = createPreflight({
+    enabled: interactive,
+    version: VERSION,
+    env: process.env,
+    bannerStream: printMode ? process.stderr : process.stdout,
+    bannerAnimate: !printMode,
+  });
   let uiCleaned = false;
   const onSigInt = () => onSignal('SIGINT');
   const onSigTerm = () => onSignal('SIGTERM');
