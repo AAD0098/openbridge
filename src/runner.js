@@ -80,6 +80,7 @@ export function hasResumeFlag(args = []) {
       a === '-c' ||
       a === '--continue' ||
       a.startsWith('--resume=') ||
+      a.startsWith('-r=') ||
       a.startsWith('--continue='),
   );
 }
@@ -344,7 +345,8 @@ export function runClaude({ execPath, args, env, proxyClose, logger = () => {}, 
         if (platform === 'win32') {
           // Ctrl+C already reaches the shared console group; for TERM/HUP kill
           // the whole tree (the cmd shim would otherwise survive).
-          spawnSafe('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' }, { platform, env });
+          const killer = spawnSafe('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' }, { platform, env });
+          killer?.on?.('error', () => {});
         } else {
           child.kill(sig);
         }

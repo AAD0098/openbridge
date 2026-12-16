@@ -485,8 +485,10 @@ function convertMessage(msg, out, { targetModel = '' } = {}) {
   }
 
   const main = assembleOpenaiContent(textParts, imageParts);
-  if (main !== null) out.push({ role: 'user', content: main });
+  // OpenAI Chat Completions requires `tool` responses to immediately follow the
+  // preceding `assistant` tool_calls message before any subsequent `user` turn.
   for (const t of toolMessages) out.push(t);
+  if (main !== null) out.push({ role: 'user', content: main });
 }
 
 /**
@@ -1243,7 +1245,13 @@ async function handleRequest(req, res, opts, log) {
     return;
   }
   if (req.method === 'GET' && url.pathname.startsWith('/v1/models/')) {
-    const raw = decodeURIComponent(url.pathname.slice('/v1/models/'.length));
+    let raw;
+    try {
+      raw = decodeURIComponent(url.pathname.slice('/v1/models/'.length));
+    } catch {
+      sendAnthropicError(res, 400, 'invalid_request_error', 'OpenBridge: malformed model identifier');
+      return;
+    }
     const id = normalizeModelId(raw);
     const route =
       (catalog.aliasMap && (catalog.aliasMap.get(raw) || catalog.aliasMap.get(id))) || null;
@@ -1282,7 +1290,9 @@ async function handleRequest(req, res, opts, log) {
     await handleMessages(req, res, opts, log);
   } catch (err) {
     log(`[openbridge] /v1/messages failed: ${err.stack || err.message}`);
-    sendAnthropicError(res, 502, 'api_error', `OpenBridge translation failed: ${err.message}`);
+    const status = err.statusCode || 502;
+    const type = status === 413 ? 'invalid_request_error' : 'api_error';
+    sendAnthropicError(res, status, type, `OpenBridge translation failed: ${err.message}`);
   }
 }
 
@@ -1308,19 +1318,38 @@ export function mergeOpencodeCoreTools(tools) {
 export function collectSseToOpenai(rawText) {
   let model = 'unknown';
   let content = '';
+  let reasoning = '';
   let finish = null;
   let usage = null;
   const toolCalls = new Map();
   for (const ev of parseSseEvents(rawText)) {
     const d = ev.data;
     if (!d || typeof d !== 'object') continue;
+    if (d.error) throw new Error(d.error.message || 'upstream stream error');
     if (typeof d.model === 'string') model = d.model;
     if (d.usage) usage = d.usage;
     for (const choice of d.choices || []) {
       if (choice.finish_reason) finish = choice.finish_reason;
       const delta = choice.delta || {};
-      if (typeof delta.content === 'string') content += delta.content;
-      for (const tc of delta.tool_calls || []) {
+      const chunkText =
+        typeof delta.content === 'string'
+          ? delta.content
+          : typeof choice.message?.content === 'string'
+            ? choice.message.content
+            : '';
+      if (chunkText) content += chunkText;
+      const chunkReasoning =
+        typeof delta.reasoning === 'string'
+          ? delta.reasoning
+          : typeof delta.reasoning_content === 'string'
+            ? delta.reasoning_content
+            : typeof choice.message?.reasoning === 'string'
+              ? choice.message.reasoning
+              : typeof choice.message?.reasoning_content === 'string'
+                ? choice.message.reasoning_content
+                : '';
+      if (chunkReasoning) reasoning += chunkReasoning;
+      for (const tc of delta.tool_calls || choice.message?.tool_calls || []) {
         const idx = typeof tc.index === 'number' ? tc.index : 0;
         const cur = toolCalls.get(idx) || { id: null, type: 'function', function: { name: '', arguments: '' } };
         if (tc.id) cur.id = tc.id;
@@ -1330,7 +1359,7 @@ export function collectSseToOpenai(rawText) {
       }
     }
   }
-  const message = { role: 'assistant', content: content || null };
+  const message = { role: 'assistant', content: content || reasoning || null };
   if (toolCalls.size) {
     message.tool_calls = [...toolCalls.entries()]
       .sort((a, b) => a[0] - b[0])
@@ -1945,10 +1974,18 @@ async function writeLaneResponse({ res, up, requestedModel, writeEvent, log, wan
     // Background helpers get the whole answer at once, never a prefix.
     const raw = await up.text();
     if (isSse && !sseSawTerminal(raw)) return { truncated: true, buffered: true };
-    let json = isSse ? collectSseToOpenai(raw) : safeParseJson(raw);
+    let json = null;
+    let streamErr = null;
+    try {
+      json = isSse ? collectSseToOpenai(raw) : safeParseJson(raw);
+    } catch (err) {
+      streamErr = err;
+    }
     if (json && sanitizeThink) json = sanitizeOpenaiLike(json);
     res.writeHead(200, SSE_HDR);
-    if (json) {
+    if (streamErr) {
+      writeSseError(writeEvent, `Upstream stream error: ${streamErr.message}`);
+    } else if (json) {
       bridgeNonStreamIntoSse(json, requestedModel, writeEvent);
     } else {
       writeEvent('error', { type: 'error', error: { type: 'api_error', message: 'OpenBridge: background lane returned a non-JSON response' } });
@@ -1987,7 +2024,13 @@ async function writeLaneResponse({ res, up, requestedModel, writeEvent, log, wan
 
   // Claude Code asked for JSON but the lane always streams: buffer and convert.
   const raw = await up.text();
-  let json = isSse ? collectSseToOpenai(raw) : safeParseJson(raw);
+  let json;
+  try {
+    json = isSse ? collectSseToOpenai(raw) : safeParseJson(raw);
+  } catch (err) {
+    sendAnthropicError(res, 502, 'api_error', `Upstream stream error: ${err.message}`);
+    return { truncated: false };
+  }
   if (json && sanitizeThink) json = sanitizeOpenaiLike(json);
   if (!json) {
     sendAnthropicError(res, 502, 'api_error', 'OpenBridge: free lane returned a non-JSON response');

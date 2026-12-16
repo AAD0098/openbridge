@@ -27,6 +27,7 @@ import {
   modelIdsFromCache,
   noProvidersGuide,
   parseOpencodeModelsOutput,
+  readJsoncFile,
   readRememberedModel,
   readSessionModel,
   readSessionModels,
@@ -41,6 +42,7 @@ import {
   serveChat,
   setupInstructions,
   splitModelRef,
+  startOpencodeServer,
   stripJsoncComments,
   syncAllCatalogs,
   OpenBridgeError,
@@ -48,6 +50,7 @@ import {
 import {
   anthropicToOpenai,
   buildModelCatalog,
+  collectSseToOpenai,
   estimateTokens,
   extractClaudeSessionId,
   mergeOpencodeCoreTools,
@@ -68,6 +71,7 @@ import {
   createClaudeSettingsGuard,
   createLaunchSettings,
   extractResumeSessionId,
+  hasResumeFlag,
   runClaude,
   withInitialModel,
   withSettingsFile,
@@ -3434,4 +3438,178 @@ test('truncated foreground stream recovers through opencode serve before surfaci
   assert.ok(secondEvents.some((e) => e.event === 'error'), 'truncation is surfaced as an error when recovery fails');
   assert.equal(secondEvents.filter((e) => e.event === 'message_delta').length, 0, 'no end_turn is claimed for a truncated answer');
   assert.equal(secondEvents.at(-1).event, 'message_stop');
+});
+
+test('anthropicToOpenai: mixed tool_result and text in a user turn places tool messages before user message', () => {
+  const out = anthropicToOpenai(
+    {
+      model: 'claude-sonnet-4-5',
+      messages: [
+        { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'read', input: { path: 'a.txt' } }] },
+        {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'toolu_1', content: 'file body' },
+            { type: 'text', text: '<system-reminder>continue</system-reminder>' },
+          ],
+        },
+      ],
+    },
+    { model: 'zen-main', haikuModel: 'zen-haiku' },
+  );
+  assert.equal(out.messages.length, 3);
+  assert.equal(out.messages[0].role, 'assistant');
+  assert.equal(out.messages[1].role, 'tool');
+  assert.equal(out.messages[1].tool_call_id, 'toolu_1');
+  assert.equal(out.messages[1].content, 'file body');
+  assert.equal(out.messages[2].role, 'user');
+  assert.equal(out.messages[2].content, '<system-reminder>continue</system-reminder>');
+});
+
+test('config precedence & JSONC: XDG_CONFIG_HOME overrides ~/.config and trailing commas preserve string literals', async (t) => {
+  const home = await makeHome(t, {
+    config: { model: 'opencode/lower-precedence', small_model: 'opencode/small-low' },
+  });
+  const xdg = await mkdtemp(join(tmpdir(), 'ob-xdg-cfg-'));
+  t.after(() => rm(xdg, { recursive: true, force: true }));
+  const xdgConfigDir = join(xdg, 'config');
+  await mkdir(join(xdgConfigDir, 'opencode'), { recursive: true });
+  const jsoncPath = join(xdgConfigDir, 'opencode', 'opencode.jsonc');
+  await writeFile(
+    jsoncPath,
+    [
+      '{',
+      '  // XDG config must win over ~/.config',
+      '  "model": "google/gemini-2.5-pro",',
+      '  "provider": {',
+      '    "custom": {',
+      '      "name": "Bob\'s,}",',
+      '    },',
+      '  },',
+      '}',
+    ].join('\n'),
+  );
+
+  const parsed = readJsoncFile(jsoncPath);
+  assert.equal(parsed.model, 'google/gemini-2.5-pro');
+  assert.equal(parsed.provider.custom.name, "Bob's,}", 'trailing comma inside string literal stays intact');
+
+  const d = findOpenCode({
+    homedir: home,
+    env: { XDG_CONFIG_HOME: xdgConfigDir },
+    platform: 'linux',
+    cwd: home,
+  });
+  assert.equal(d.config.model, 'google/gemini-2.5-pro', 'XDG_CONFIG_HOME overrides ~/.config');
+  assert.equal(d.config.small_model, 'opencode/small-low', 'lower-precedence keys not overridden still merge');
+  assert.equal(d.configPath, jsoncPath, 'configPath points to the highest-precedence config file');
+});
+
+test('cli & runner: -r=<id> sets resume mode, missing/empty flag values emit clean usage errors, malformed model URI returns 400', async (t) => {
+  assert.equal(hasResumeFlag(['-r=11111111-1111-4111-8111-111111111111']), true);
+  assert.equal(hasResumeFlag(['--resume=abc']), true);
+  assert.equal(hasResumeFlag(['-p', 'hi']), false);
+
+  assert.throws(() => parseCli(['--provider']), (err) => err.usageError === true && /requires a value/.test(err.message));
+  assert.throws(() => parseCli(['--model=']), (err) => err.usageError === true && /requires a value/.test(err.message));
+  assert.throws(() => parseCli(['--provider=']), (err) => err.usageError === true && /requires a value/.test(err.message));
+
+  const cli = join(PROJECT_ROOT, 'bin', 'cli.js');
+  const missingVal = spawnSync(process.execPath, [cli, '--provider'], { encoding: 'utf8' });
+  assert.equal(missingVal.status, 1);
+  assert.match(missingVal.stderr, /Flag --provider requires a value/);
+  assert.doesNotMatch(missingVal.stderr, /unexpected error|node:internal/);
+
+  const upstream = await startServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{}');
+  });
+  t.after(() => upstream.close());
+  const proxy = await startProxy({ baseUrl: `http://127.0.0.1:${portOf(upstream)}`, token: 'tok', model: 'm' });
+  t.after(() => proxy.close());
+  const badUri = await request(proxy.port, { method: 'GET', path: '/v1/models/%E0%A4%A', body: undefined });
+  assert.equal(badUri.status, 400);
+  assert.equal(badUri.json().error.type, 'invalid_request_error');
+});
+
+test('collectSseToOpenai & serve lifecycle: supports message.content, reasoning fallback, error frames, and detaches startup listeners', async (t) => {
+  const fromMsg = collectSseToOpenai(
+    sse({ model: 'm1', choices: [{ index: 0, delta: { content: 'Hello ' }, finish_reason: null }] }) +
+      sse({ model: 'm1', choices: [{ index: 0, message: { role: 'assistant', content: 'world' }, finish_reason: 'stop' }] }) +
+      'data: [DONE]\n\n',
+  );
+  assert.equal(fromMsg.choices[0].message.content, 'Hello world');
+
+  const fromReasoning = collectSseToOpenai(
+    sse({ model: 'r1', choices: [{ index: 0, delta: { reasoning_content: 'thought answer' }, finish_reason: 'stop' }] }) +
+      'data: [DONE]\n\n',
+  );
+  assert.equal(fromReasoning.choices[0].message.content, 'thought answer');
+
+  assert.throws(
+    () => collectSseToOpenai(sse({ error: { message: 'lane boom' } }) + 'data: [DONE]\n\n'),
+    /lane boom/,
+  );
+
+  // Buffered non-stream lane returns structured 502 on mid-stream SSE error instead of empty 200.
+  const errLane = await startServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(sse({ error: { message: 'upstream choked' } }) + 'data: [DONE]\n\n');
+    });
+  });
+  t.after(() => errLane.close());
+  const proxy = await startProxy({
+    providers: new Map([['opencode', { baseUrl: `http://127.0.0.1:${portOf(errLane)}`, token: 'oc_sk_x', compat: 'openai' }]]),
+    defaultRoute: { provider: 'opencode', modelId: 'big-pickle' },
+    models: [{ id: 'opencode/big-pickle', provider: 'opencode', modelId: 'big-pickle', free: true }],
+    freeLaneBases: [`http://127.0.0.1:${portOf(errLane)}/v1`],
+  });
+  t.after(() => proxy.close());
+  const nonStreamErr = await request(proxy.port, {
+    body: { model: 'claude-code/opencode/big-pickle', stream: false, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.equal(nonStreamErr.status, 502);
+  assert.match(nonStreamErr.json().error.message, /upstream choked/);
+
+  // startOpencodeServer detaches stdout/stderr listeners once ready.
+  const fakeChild = new EventEmitter();
+  fakeChild.stdout = new EventEmitter();
+  fakeChild.stderr = new EventEmitter();
+  fakeChild.pid = 99999;
+  fakeChild.exitCode = 0;
+  const serverPromise = startOpencodeServer({
+    binary: 'opencode',
+    spawnImpl: () => {
+      queueMicrotask(() => {
+        fakeChild.stdout.emit('data', Buffer.from('server listening on http://127.0.0.1:41234\nserver password secret\n'));
+      });
+      return fakeChild;
+    },
+  });
+  const srv = await serverPromise;
+  assert.equal(srv.url, 'http://127.0.0.1:41234');
+  assert.equal(fakeChild.stdout.listenerCount('data'), 0);
+  assert.equal(fakeChild.stderr.listenerCount('data'), 0);
+
+  // serveChat accepts bare-array /message responses too.
+  const json = (payload, status = 200) => new Response(JSON.stringify(payload), { status, headers: { 'content-type': 'application/json' } });
+  const answer = await serveChat({
+    server: { url: 'http://serve.test', password: 'pw' },
+    modelId: 'big-pickle',
+    body: { messages: [{ role: 'user', content: 'hi' }] },
+    pollMs: 1,
+    timeoutMs: 2000,
+    fetchImpl: async (url, init = {}) => {
+      const p = new URL(url).pathname;
+      const m = init.method || 'GET';
+      if (p === '/api/session' && m === 'POST') return json({ id: 'ses_arr' });
+      if (p.endsWith('/message') && m === 'GET') {
+        return json([{ type: 'assistant', time: { created: 1, completed: 2 }, content: [{ type: 'text', text: 'array ok' }] }]);
+      }
+      return json({});
+    },
+  });
+  assert.equal(answer.text, 'array ok');
 });
