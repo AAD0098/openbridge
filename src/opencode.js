@@ -174,15 +174,19 @@ function sleepSync(ms) {
 }
 
 export function readJsonFile(path) {
-  for (let attempt = 0; attempt < 3; attempt++) {
+  // Windows briefly locks a file while it is being written/replaced, and a
+  // reader may catch a partial write; retry a few times before giving up.
+  let lastErr = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
     try {
       return JSON.parse(readFileSync(path, 'utf8'));
     } catch (err) {
-      if (err && (err.code === 'EPERM' || err.code === 'EBUSY') && attempt < 2) {
-        sleepSync(3);
+      lastErr = err;
+      if (err && err.code === 'ENOENT') return null;
+      if (attempt < 4) {
+        sleepSync(5 + attempt * 5);
         continue;
       }
-      return null;
     }
   }
   return null;
@@ -2132,6 +2136,30 @@ export function readOpenbridgeState({ homedir, env = process.env, platform = pro
   return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
 }
 
+const STATE_LOCK_TIMEOUT_MS = 15000;
+const STATE_LOCK_STALE_MS = 10000;
+
+function pidAlive(pid) {
+  if (!pid || !Number.isFinite(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return !!(err && err.code === 'EPERM');
+  }
+}
+
+function readLockPid(lockFile) {
+  try {
+    const raw = readFileSync(lockFile, 'utf8').trim();
+    if (!raw) return null;
+    const pid = Number.parseInt(raw.split(/\s+/)[0], 10);
+    return Number.isFinite(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
 function withStateLock(file, fn) {
   const lockFile = `${file}.lock`;
   try {
@@ -2139,13 +2167,14 @@ function withStateLock(file, fn) {
   } catch {
     return false;
   }
-  const deadline = Date.now() + 1000;
+  const deadline = Date.now() + STATE_LOCK_TIMEOUT_MS;
   let acquired = false;
   while (Date.now() < deadline) {
     try {
       const fd = openSync(lockFile, 'wx');
       try {
-        writeFileSync(fd, `${process.pid}\n`);
+        // Include a unique token so we only release the lock we owned.
+        writeFileSync(fd, `${process.pid} ${randomUUID()}\n`);
       } finally {
         closeSync(fd);
       }
@@ -2155,14 +2184,21 @@ function withStateLock(file, fn) {
       if (err && err.code === 'EEXIST') {
         try {
           const st = statSync(lockFile);
-          if (Date.now() - st.mtimeMs > 5000) {
-            unlinkSync(lockFile);
+          const pid = readLockPid(lockFile);
+          const stale = Date.now() - st.mtimeMs > STATE_LOCK_STALE_MS;
+          const ownerGone = pid !== null && !pidAlive(pid);
+          if (stale || ownerGone) {
+            try {
+              unlinkSync(lockFile);
+            } catch {
+              /* someone else broke it first */
+            }
             continue;
           }
         } catch {
           /* lock released or unreadable; retry */
         }
-        sleepSync(5);
+        sleepSync(10);
         continue;
       }
       if (err && (err.code === 'EACCES' || err.code === 'EROFS' || err.code === 'EPERM')) {
@@ -2171,17 +2207,19 @@ function withStateLock(file, fn) {
       break;
     }
   }
+  if (!acquired) return false;
+  let result;
   try {
-    return fn();
+    result = fn();
   } finally {
-    if (acquired) {
-      try {
-        unlinkSync(lockFile);
-      } catch {
-        /* already removed */
-      }
+    try {
+      const raw = readFileSync(lockFile, 'utf8');
+      if (raw.startsWith(`${process.pid} `)) unlinkSync(lockFile);
+    } catch {
+      /* already removed */
     }
   }
+  return result;
 }
 
 export function writeOpenbridgeState(state, { homedir, env = process.env, platform = process.platform } = {}) {
@@ -2190,13 +2228,15 @@ export function writeOpenbridgeState(state, { homedir, env = process.env, platfo
   try {
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(tmp, JSON.stringify(state, null, 2) + String.fromCharCode(10));
-    for (let attempt = 0; attempt < 5; attempt++) {
+    for (let attempt = 0; attempt < 25; attempt++) {
       try {
         renameSync(tmp, file);
         return true;
       } catch (err) {
-        if (err && (err.code === 'EPERM' || err.code === 'EBUSY') && attempt < 4) {
-          sleepSync(5);
+        // Windows: a concurrent reader/writer briefly locks the target, so the
+        // atomic replace can fail with EPERM/EBUSY/EACCES. Back off and retry.
+        if (err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES') && attempt < 24) {
+          sleepSync(5 + Math.min(40, attempt * 3));
           continue;
         }
         throw err;
