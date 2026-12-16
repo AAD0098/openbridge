@@ -109,8 +109,8 @@ Node 18 is end-of-life and is not supported. Upgrade with your package manager,
   coming from that wrapper, not from `bin/cli.js` or `src/spawn.js`.
 - If `openbridge` is not recognized, the global npm bin directory is not on
   `PATH`. Run `npm config get prefix` and add its `bin`/root directory to `PATH`.
-- `npm link` may require an elevated shell on Windows; `npx openbridge claude`
-  avoids the global install entirely.
+- `npm link --force` may require an elevated shell on Windows;
+  `npx github:d-kavinraja/openbridge claude` avoids the global install entirely.
 
 ## Resume does not restore the model
 

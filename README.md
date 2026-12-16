@@ -10,7 +10,7 @@
 
 Zero config. Zero runtime dependencies. Zero keys to paste.
 
-[![npm version](https://img.shields.io/npm/v/openbridge?color=0066ff&label=npm)](https://www.npmjs.com/package/openbridge)
+[![Release](https://img.shields.io/github/v/release/d-kavinraja/openbridge?color=0066ff&label=release)](https://github.com/d-kavinraja/openbridge/releases)
 [![CI](https://github.com/d-kavinraja/openbridge/actions/workflows/ci.yml/badge.svg)](https://github.com/d-kavinraja/openbridge/actions/workflows/ci.yml)
 [![Node.js](https://img.shields.io/badge/node-%E2%89%A520-0f172a?logo=node.js&logoColor=0066ff)](https://nodejs.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-0066ff.svg)](LICENSE)
@@ -47,8 +47,12 @@ Requires **Node.js 20+**, an OpenCode CLI that is signed in, and the Claude Code
 opencode auth login
 
 # 2. run Claude Code through OpenBridge — no installation needed
-npx openbridge@latest claude
+npx github:d-kavinraja/openbridge claude
 ```
+
+OpenBridge is distributed via GitHub only — it is not published to the npm
+registry, so always use the `github:` spec above instead of a bare
+`openbridge` package name.
 
 Then type `/model` inside Claude Code to switch providers mid-conversation.
 
@@ -60,21 +64,20 @@ The full guide — including the local-clone workflow — lives in
 **Try without installing (`npx`)**
 
 ```bash
-npx openbridge@latest claude      # run the latest release, nothing installed
-npx openbridge@latest --list      # list providers/models without installing
-npx --yes openbridge@latest --version   # force-refresh a stale npx cache
+npx github:d-kavinraja/openbridge claude      # run the latest GitHub version, nothing installed
+npx github:d-kavinraja/openbridge --list      # list providers/models without installing
+npx github:d-kavinraja/openbridge --version   # check the version npx would run
 ```
 
-**Install globally (`npm`)**
+**Install globally (`npm`, from GitHub)**
 
 ```bash
-npm install -g openbridge         # install
-openbridge claude                 # start bridged Claude Code from anywhere
-openbridge --version              # check the CLI version you run
-npm list -g openbridge            # check the globally installed package
-npm view openbridge version       # check the latest version on the registry
-npm install -g openbridge@latest  # update (or: npm update -g openbridge)
-npm uninstall -g openbridge       # uninstall cleanly
+npm install -g github:d-kavinraja/openbridge  # install
+openbridge claude                             # start bridged Claude Code from anywhere
+openbridge --version                          # check the CLI version you run
+npm list -g openbridge                        # check the globally installed package
+npm install -g github:d-kavinraja/openbridge  # update (reinstalls the latest GitHub version)
+npm uninstall -g openbridge                   # uninstall cleanly
 ```
 
 **Run from a local clone (source setup)**
@@ -83,17 +86,16 @@ npm uninstall -g openbridge       # uninstall cleanly
 git clone https://github.com/d-kavinraja/openbridge.git
 cd openbridge
 npm install
-npm link                          # puts `openbridge` on your PATH
+npm link --force                  # puts `openbridge` on your PATH
 openbridge --version              # verify the source install
 openbridge --list
 openbridge claude
 ```
 
-Update the clone with `git pull origin main && npm install && npm link`;
+Update the clone with `git pull origin main && npm install && npm link --force`;
 remove it with `npm unlink -g openbridge` and deleting the folder.
-`npm link` may need `sudo` on macOS/Linux and an elevated shell on
-Windows; if a previous global install blocks the link, `npm link --force`
-replaces it. To also clear saved per-session model history, delete
+`npm link --force` may need `sudo` on macOS/Linux and an elevated shell on
+Windows. To also clear saved per-session model history, delete
 `~/.cache/openbridge` (respects `XDG_CACHE_HOME`; on Windows,
 `%USERPROFILE%\.cache\openbridge`).
 
@@ -260,7 +262,7 @@ The full guide, including Windows shims, free-model behaviour and ANSI issues:
 ```bash
 npm run lint:syntax       # node --check on every shipped file
 npm test                  # node:test suite, no network or credentials
-npm run pack:check        # exactly what would be published
+npm run pack:check        # exactly what the release tarball contains
 ```
 
 ```
@@ -275,7 +277,8 @@ docs/               architecture and troubleshooting
 website/            GitHub Pages site
 ```
 
-Only `bin/`, `src/`, `README.md` and `LICENSE` are published to npm. See
+Only `bin/`, `src/`, `README.md` and `LICENSE` ship in the tarball attached
+to GitHub Releases — the package is not published to the npm registry. See
 [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
 
 ## License

@@ -12,7 +12,8 @@ Variants:
   logo-dark.svg/.png   white wordmark on a black rounded card (README dark)
   logo-light.svg/.png  navy wordmark on transparency (README light)
   logo-white.svg/.png  white wordmark on transparency (dark surfaces)
-  icon.svg             square app icon: white "o" over the blue arch
+  icon.svg/.png        circular mark: navy ring over navy + blue arches
+                       on a white disc (favicon / app icon)
 
 The static Baloo 2 ExtraBold font is fetched from Google Fonts into the
 system temp dir on first run (override with BALOO2_FONT=/path/to/font.ttf).
@@ -136,29 +137,54 @@ def lockup_svg(font, text_fill, bg=None, title='openbridge', desc=''):
     )
 
 
-def icon_svg(font):
-    """Square icon: bold white 'o' above the blue arch, on a black card."""
-    glyph_set = font.getGlyphSet()
-    cmap = font.getBestCmap()
-    pen = SVGPathPen(glyph_set)
-    glyph_set[cmap[ord('o')]].draw(pen)
-    d = pen.getCommands()
-    bounds = glyph_bounds(font, cmap[ord('o')])
-    adv = font['hmtx'][cmap[ord('o')]][0]
-    # 'o' visual width ~238 units; scale up to ~250px wide in the 512 canvas.
-    scale = 250 / (bounds[2] - bounds[0])
-    pen_x = 256 - (adv * scale) / 2
-    baseline = 326
+NAVY = '#0A1E33'
+NAVY_RGB = (10, 30, 51)
+
+
+def icon_svg(font=None):
+    """Circular mark: navy ring over navy + blue arches, on a white disc."""
     return (
         '<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" '
         'role="img" aria-labelledby="ob-icon-title ob-icon-desc">\n'
         '  <title id="ob-icon-title">openbridge icon</title>\n'
-        '  <desc id="ob-icon-desc">A white lowercase o above a bright blue arch, on a black rounded square.</desc>\n'
-        '  <rect width="512" height="512" rx="112" fill="#000000"/>\n'
-        f'  <path d="{arch_path(110, 402, 374, 334, 44)}" fill="{BLUE}"/>\n'
-        f'  <path transform="translate({pen_x:.2f} {baseline}) scale({scale:.5f} {-scale:.5f})" d="{d}" fill="#FFFFFF"/>\n'
+        '  <desc id="ob-icon-desc">A navy ring above a navy arch and a bright blue arch, on a white circle.</desc>\n'
+        '  <circle cx="256" cy="256" r="250" fill="#FFFFFF"/>\n'
+        f'  <circle cx="256" cy="198" r="82.5" fill="none" stroke="{NAVY}" stroke-width="59"/>\n'
+        f'  <path d="M82 372 Q256 282 430 372 Q256 342 82 372 Z" fill="{NAVY}"/>\n'
+        f'  <path d="{arch_path(128, 384, 410, 338, 42)}" fill="{BLUE}"/>\n'
         '</svg>\n'
     )
+
+
+def icon_png(size=512, supersample=2):
+    """Rasterise the circular icon with Pillow (for apple-touch-icon)."""
+    s = size * supersample
+    img = Image.new('RGBA', (s, s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+
+    def quad(p0, pc, p1, n=64):
+        pts = []
+        for i in range(n + 1):
+            t = i / n
+            x = (1 - t) ** 2 * p0[0] + 2 * (1 - t) * t * pc[0] + t ** 2 * p1[0]
+            y = (1 - t) ** 2 * p0[1] + 2 * (1 - t) * t * pc[1] + t ** 2 * p1[1]
+            pts.append((x * supersample, y * supersample))
+        return pts
+
+    d.ellipse([6 * supersample, 6 * supersample, 506 * supersample, 506 * supersample],
+              fill=(255, 255, 255, 255))
+    # Navy ring: outer disc minus inner disc.
+    d.ellipse([144 * supersample, 86 * supersample, 368 * supersample, 310 * supersample],
+              fill=NAVY_RGB + (255,))
+    d.ellipse([203 * supersample, 145 * supersample, 309 * supersample, 251 * supersample],
+              fill=(255, 255, 255, 255))
+    # Navy lens arch.
+    lens = quad((82, 372), (256, 282), (430, 372)) + quad((430, 372), (256, 342), (82, 372))
+    d.polygon(lens, fill=NAVY_RGB + (255,))
+    # Blue arch band.
+    band = quad((128, 410), (256, 338), (384, 410)) + quad((384, 452), (256, 380), (128, 452))
+    d.polygon(band, fill=BLUE_RGB + (255,))
+    return img.resize((size, size), Image.LANCZOS)
 
 
 def lockup_png(text_rgb, bg_rgb=None, scale2=2):
@@ -228,6 +254,11 @@ def main():
     write_outputs('icon.svg', icon_svg(font))
 
     import io
+    buf = io.BytesIO()
+    icon_png().save(buf, format='PNG', optimize=True)
+    write_outputs('icon.png', buf.getvalue())
+
+
     for name, text_rgb, bg_rgb in (
         ('logo-dark.png', (255, 255, 255), (0, 0, 0)),
         ('logo-light.png', (15, 23, 42), None),

@@ -94,7 +94,7 @@ In scope:
 - command injection through arguments, model ids, paths, or config values
 - local proxy authentication/authorization bypass
 - denial of service that survives the child process
-- dependency or supply-chain issues in published artifacts
+- dependency or supply-chain issues in released artifacts
 
 Out of scope:
 
@@ -105,6 +105,8 @@ Out of scope:
 
 ## Release integrity
 
-Published packages are built from tagged commits by the release workflow and
-published with npm provenance. The npm tarball contains only `bin/`, `src/`,
-`README.md`, and `LICENSE`; verify with `npm run pack:check`.
+Release tarballs are built from tagged commits by the release workflow and
+attached to GitHub Releases. The package is not published to the npm
+registry (the workflow's provenance publish step stays dormant unless an
+`NPM_TOKEN` secret is configured). The tarball contains only `bin/`,
+`src/`, `README.md`, and `LICENSE`; verify with `npm run pack:check`.

@@ -11,41 +11,39 @@ upgrade it, and remove it cleanly. All of them need the same prerequisites:
 | --- | --- | --- |
 | `npx` | Trying it out, one-off runs | No — downloads to npm's cache |
 | `npm install -g` | Everyday use | Yes — a global `openbridge` command |
-| Local clone + `npm link` | Developing on OpenBridge itself | A symlink to your clone |
+| Local clone + `npm link --force` | Developing on OpenBridge itself | A symlink to your clone |
 
 ---
 
-## Method 1 — `npx` (no installation)
+## Method 1 — `npx` via GitHub (no installation)
 
-Run the latest published version directly, without installing anything:
-
-```bash
-npx openbridge@latest claude
-```
-
-List your connected providers and models the same way:
+OpenBridge is distributed via GitHub only — it is **not** published to the
+npm registry, so `npx openbridge` / `npm install -g openbridge` (bare name)
+fail with an E404. Always use the `github:` spec. Run the latest GitHub
+version directly, without installing anything:
 
 ```bash
-npx openbridge@latest --list
+npx github:d-kavinraja/openbridge claude
 ```
 
-`npx` caches the package it downloads. When a new release drops, force a
-fresh resolve of the `latest` tag:
+List your connected providers and models the same way, and check which
+version npx would run:
 
 ```bash
-npx --yes openbridge@latest --version
+npx github:d-kavinraja/openbridge --list
+npx github:d-kavinraja/openbridge --version
 ```
 
-If that still prints an old version, npx is serving its cache — delete the
-`_npx` cache folder (`~/.npm/_npx`, or `%LOCALAPPDATA%\npm-cache\_npx` on
-Windows) and run the command again.
+`npx` caches git fetches by commit. If a run still shows an old version,
+npx is serving its cache — delete the `_npx` cache folder (`~/.npm/_npx`,
+or `%LOCALAPPDATA%\npm-cache\_npx` on Windows) and run the command again.
 
 ## Method 2 — Global install with `npm`
 
 Install once, then start Claude Code through OpenBridge from anywhere:
 
 ```bash
-npm install -g openbridge
+npm install -g github:d-kavinraja/openbridge
 openbridge claude
 ```
 
@@ -54,15 +52,18 @@ openbridge claude
 ```bash
 openbridge --version          # the CLI you actually run
 npm list -g openbridge        # the globally installed package
-npm view openbridge version   # the latest version on the npm registry
 ```
+
+For the latest released version, see the
+[GitHub Releases page](https://github.com/d-kavinraja/openbridge/releases).
 
 ### Update to a newer version
 
+Re-run the install — npm replaces the global copy with the current GitHub
+version:
+
 ```bash
-npm install -g openbridge@latest   # install the newest release
-# or
-npm update -g openbridge           # upgrade within the installed range
+npm install -g github:d-kavinraja/openbridge
 openbridge --version               # verify the upgrade
 ```
 
@@ -96,15 +97,14 @@ For developing on OpenBridge, or running an unreleased checkout:
 git clone https://github.com/d-kavinraja/openbridge.git
 cd openbridge
 npm install
-npm link
+npm link --force
 ```
 
-`npm link` puts this checkout's `openbridge` command on your `PATH`
-(globally, via a symlink/junction). On macOS/Linux it may need `sudo`; on
-Windows use an elevated shell. If a previous global install of
-`openbridge` blocks the link, `npm link --force` replaces it — note that
-npm warns that `--force` disables its safety protections, so only use it
-in a clone you trust (your own).
+`npm link --force` puts this checkout's `openbridge` command on your
+`PATH` (globally, via a symlink/junction), replacing any previous global
+install. On macOS/Linux it may need `sudo`; on Windows use an elevated
+shell. Note that npm warns `--force` disables its safety protections, so
+only use it in a clone you trust (your own).
 
 Verify and run:
 
@@ -120,7 +120,7 @@ openbridge claude
 cd openbridge
 git pull origin main
 npm install
-npm link
+npm link --force
 ```
 
 ### Remove the local-clone install
@@ -130,17 +130,17 @@ npm unlink -g openbridge
 ```
 
 Then delete the cloned `openbridge` folder if you no longer need it. The
-rollback is symmetric: re-run the clone commands above and `npm link`
+rollback is symmetric: re-run the clone commands above and `npm link --force`
 restores the source install.
 
 ---
 
 ## Which method should I pick?
 
-- **Just want to try it?** `npx openbridge@latest claude` — nothing installed.
-- **Use it every day?** `npm install -g openbridge`, then update with
-  `npm install -g openbridge@latest` whenever a release lands.
-- **Contributing or debugging?** Clone + `npm link`, update with
+- **Just want to try it?** `npx github:d-kavinraja/openbridge claude` — nothing installed.
+- **Use it every day?** `npm install -g github:d-kavinraja/openbridge`, then
+  update by re-running the same command whenever a release lands.
+- **Contributing or debugging?** Clone + `npm link --force`, update with
   `git pull origin main`, and remove with `npm unlink -g openbridge`.
 
 Something failed along the way? See [Troubleshooting](troubleshooting.md)

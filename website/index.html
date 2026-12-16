@@ -9,6 +9,7 @@
   <meta name="theme-color" content="#0B0F19">
   <link rel="canonical" href="https://d-kavinraja.github.io/openbridge/">
   <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="assets/icon.png">
 
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="openbridge">
@@ -43,8 +44,8 @@
   <header class="nav" id="nav">
     <div class="container nav-inner">
       <a class="brand" href="#top" aria-label="openbridge home">
-        <img class="brand-logo logo-for-dark" src="assets/logo-white.svg" alt="openbridge" width="120" height="36">
-        <img class="brand-logo logo-for-light" src="assets/logo-light.svg" alt="openbridge" width="120" height="36">
+        <img class="brand-icon" src="assets/icon.svg" alt="" width="34" height="34">
+        <span class="brand-text">openbridge</span>
       </a>
 
       <button class="nav-toggle" id="nav-toggle" aria-expanded="false" aria-controls="nav-links" aria-label="Open menu">
@@ -100,16 +101,16 @@
             </div>
             <div class="install-panels">
               <div class="install-panel is-active" role="tabpanel" id="panel-npx" aria-labelledby="tab-npx" data-panel="npx">
-                <code>npx openbridge@latest claude</code>
-                <button class="copy-btn" type="button" data-copy="npx openbridge@latest claude" aria-label="Copy npx command">Copy</button>
+                <code>npx github:d-kavinraja/openbridge claude</code>
+                <button class="copy-btn" type="button" data-copy="npx github:d-kavinraja/openbridge claude" aria-label="Copy npx command">Copy</button>
               </div>
               <div class="install-panel" role="tabpanel" id="panel-npm" aria-labelledby="tab-npm" data-panel="npm" hidden>
-                <code>npm install -g openbridge &amp;&amp; openbridge claude</code>
-                <button class="copy-btn" type="button" data-copy="npm install -g openbridge && openbridge claude" aria-label="Copy npm commands">Copy</button>
+                <code>npm install -g github:d-kavinraja/openbridge &amp;&amp; openbridge claude</code>
+                <button class="copy-btn" type="button" data-copy="npm install -g github:d-kavinraja/openbridge && openbridge claude" aria-label="Copy npm commands">Copy</button>
               </div>
               <div class="install-panel" role="tabpanel" id="panel-clone" aria-labelledby="tab-clone" data-panel="clone" hidden>
-                <code>git clone https://github.com/d-kavinraja/openbridge.git &amp;&amp; cd openbridge &amp;&amp; npm install &amp;&amp; npm link</code>
-                <button class="copy-btn" type="button" data-copy="git clone https://github.com/d-kavinraja/openbridge.git && cd openbridge && npm install && npm link" aria-label="Copy clone commands">Copy</button>
+                <code>git clone https://github.com/d-kavinraja/openbridge.git &amp;&amp; cd openbridge &amp;&amp; npm install &amp;&amp; npm link --force</code>
+                <button class="copy-btn" type="button" data-copy="git clone https://github.com/d-kavinraja/openbridge.git && cd openbridge && npm install && npm link --force" aria-label="Copy clone commands">Copy</button>
               </div>
             </div>
             <p class="install-note">Node 20+ · OpenCode signed in · Claude Code installed · <a href="#lifecycle">Check, update &amp; uninstall guide</a></p>
@@ -413,19 +414,17 @@
         <div class="lifecycle-grid">
           <article class="lifecycle-card reveal">
             <h3>Check your version</h3>
-            <p>Three angles on the same answer: what you run, what is installed, what is latest.</p>
+            <p>What you run versus what is installed. For the latest release, see GitHub Releases.</p>
             <div class="cmd-row"><code>openbridge --version</code><button class="copy-btn" type="button" data-copy="openbridge --version" aria-label="Copy version check command">Copy</button></div>
             <div class="cmd-row"><code>npm list -g openbridge</code><button class="copy-btn" type="button" data-copy="npm list -g openbridge" aria-label="Copy global install check command">Copy</button></div>
-            <div class="cmd-row"><code>npm view openbridge version</code><button class="copy-btn" type="button" data-copy="npm view openbridge version" aria-label="Copy registry version check command">Copy</button></div>
           </article>
 
           <article class="lifecycle-card reveal">
             <h3>Update</h3>
-            <p>Global installs upgrade in place; <code>npx</code> re-resolves <code>@latest</code>; clones pull and re-link.</p>
-            <div class="cmd-row"><code>npm install -g openbridge@latest</code><button class="copy-btn" type="button" data-copy="npm install -g openbridge@latest" aria-label="Copy upgrade command">Copy</button></div>
-            <div class="cmd-row"><code>npm update -g openbridge</code><button class="copy-btn" type="button" data-copy="npm update -g openbridge" aria-label="Copy npm update command">Copy</button></div>
-            <div class="cmd-row"><code>npx --yes openbridge@latest --version</code><button class="copy-btn" type="button" data-copy="npx --yes openbridge@latest --version" aria-label="Copy npx cache refresh command">Copy</button></div>
-            <div class="cmd-row"><code>git pull origin main &amp;&amp; npm install &amp;&amp; npm link</code><button class="copy-btn" type="button" data-copy="git pull origin main && npm install && npm link" aria-label="Copy clone update commands">Copy</button></div>
+            <p>Global installs upgrade by reinstalling from GitHub; <code>npx</code> always runs the current GitHub version; clones pull and re-link.</p>
+            <div class="cmd-row"><code>npm install -g github:d-kavinraja/openbridge</code><button class="copy-btn" type="button" data-copy="npm install -g github:d-kavinraja/openbridge" aria-label="Copy upgrade command">Copy</button></div>
+            <div class="cmd-row"><code>npx github:d-kavinraja/openbridge --version</code><button class="copy-btn" type="button" data-copy="npx github:d-kavinraja/openbridge --version" aria-label="Copy npx version check command">Copy</button></div>
+            <div class="cmd-row"><code>git pull origin main &amp;&amp; npm install &amp;&amp; npm link --force</code><button class="copy-btn" type="button" data-copy="git pull origin main && npm install && npm link --force" aria-label="Copy clone update commands">Copy</button></div>
           </article>
 
           <article class="lifecycle-card reveal">
@@ -486,8 +485,8 @@
           <p>Point Claude Code at them in one command. No keys, no config file, no daemon.</p>
           <div class="cta-actions">
             <div class="cta-command">
-              <code>npx openbridge claude</code>
-              <button class="copy-btn" type="button" data-copy="npx openbridge claude" aria-label="Copy npx command">Copy</button>
+              <code>npx github:d-kavinraja/openbridge claude</code>
+              <button class="copy-btn" type="button" data-copy="npx github:d-kavinraja/openbridge claude" aria-label="Copy npx command">Copy</button>
             </div>
             <a class="btn btn-primary" href="https://github.com/d-kavinraja/openbridge" target="_blank" rel="noreferrer">Star on GitHub</a>
             <a class="btn btn-ghost" href="https://github.com/d-kavinraja/openbridge/blob/main/docs/architecture.md" target="_blank" rel="noreferrer">Read the architecture</a>
@@ -501,8 +500,8 @@
     <div class="container footer-grid">
       <div class="footer-brand">
         <a class="brand" href="#top" aria-label="openbridge home">
-          <img class="brand-logo brand-logo-lg logo-for-dark" src="assets/logo-white.svg" alt="openbridge" width="160" height="48">
-          <img class="brand-logo brand-logo-lg logo-for-light" src="assets/logo-light.svg" alt="openbridge" width="160" height="48">
+          <img class="brand-icon brand-icon-lg" src="assets/icon.svg" alt="" width="44" height="44">
+          <span class="brand-text">openbridge</span>
         </a>
         <p>Zero-Config Multi-Provider Gateway for Claude Code.</p>
         <p class="footer-note">Independent open-source project. Not affiliated with Anthropic or OpenCode.</p>
@@ -527,7 +526,7 @@
         <h3>Community</h3>
         <a href="https://github.com/d-kavinraja/openbridge" target="_blank" rel="noreferrer">GitHub</a>
         <a href="https://github.com/d-kavinraja/openbridge/issues" target="_blank" rel="noreferrer">Issues</a>
-        <a href="https://www.npmjs.com/package/openbridge" target="_blank" rel="noreferrer">npm</a>
+        <a href="https://github.com/d-kavinraja/openbridge/releases" target="_blank" rel="noreferrer">Releases</a>
         <a href="https://github.com/d-kavinraja/openbridge/blob/main/LICENSE" target="_blank" rel="noreferrer">MIT License</a>
       </div>
     </div>

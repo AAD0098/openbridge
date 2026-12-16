@@ -250,35 +250,33 @@ code {
 .brand {
   display: inline-flex;
   align-items: center;
+  gap: 10px;
   color: var(--text);
+  font-size: 1.18rem;
+  font-weight: 800;
+  letter-spacing: -0.035em;
 }
 
 .brand:hover {
   color: var(--text);
 }
 
-/* Brand lockup (wordmark + blue arch). The light variant is shown only in
-   the light theme; the transparent white variant on dark surfaces. */
-.brand-logo {
+/* Circular brand mark (white disc, navy ring + arches, blue arch) with
+   the HTML wordmark beside it; the disc reads on both themes. */
+.brand-icon {
   display: block;
   height: 34px;
-  width: auto;
+  width: 34px;
+  flex: none;
 }
 
-.brand-logo-lg {
-  height: 46px;
+.brand-icon-lg {
+  height: 44px;
+  width: 44px;
 }
 
-.logo-for-light {
-  display: none;
-}
-
-[data-theme="light"] .logo-for-dark {
-  display: none;
-}
-
-[data-theme="light"] .logo-for-light {
-  display: block;
+.brand-text {
+  line-height: 1;
 }
 
 .nav-links {

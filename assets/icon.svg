@@ -1,7 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="ob-icon-title ob-icon-desc">
   <title id="ob-icon-title">openbridge icon</title>
-  <desc id="ob-icon-desc">A white lowercase o above a bright blue arch, on a black rounded square.</desc>
-  <rect width="512" height="512" rx="112" fill="#000000"/>
-  <path d="M110 374 Q256.0 334 402 374 L402 418 Q256.0 378 110 418 Z" fill="#0066FF"/>
-  <path transform="translate(116.21 326) scale(0.47710 -0.47710)" d="M555 243Q555 163 522.5 105.0Q490 47 431.5 15.5Q373 -16 293 -16Q214 -16 155.0 15.0Q96 46 63.5 104.0Q31 162 31 243Q31 322 64.0 380.0Q97 438 156.0 469.5Q215 501 293 501Q372 501 430.5 469.0Q489 437 522.0 379.0Q555 321 555 243ZM293 368Q252 368 228.5 335.5Q205 303 205 243Q205 181 228.0 149.0Q251 117 293 117Q335 117 358.0 149.5Q381 182 381 243Q381 302 357.5 335.0Q334 368 293 368Z" fill="#FFFFFF"/>
+  <desc id="ob-icon-desc">A navy ring above a navy arch and a bright blue arch, on a white circle.</desc>
+  <circle cx="256" cy="256" r="250" fill="#FFFFFF"/>
+  <circle cx="256" cy="198" r="82.5" fill="none" stroke="#0A1E33" stroke-width="59"/>
+  <path d="M82 372 Q256 282 430 372 Q256 342 82 372 Z" fill="#0A1E33"/>
+  <path d="M128 410 Q256.0 338 384 410 L384 452 Q256.0 380 128 452 Z" fill="#0066FF"/>
 </svg>

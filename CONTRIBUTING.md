@@ -40,8 +40,8 @@ linking.
 | `npm run lint:syntax` | `node --check` on every shipped JS file. |
 | `node bin/cli.js --list` | Manual catalog check against your real OpenCode setup. |
 | `node bin/cli.js --verbose claude` | Manual run with routing logs on stderr. |
-| `npm run pack:check` | Shows exactly what would be published. |
-| `npm run prepublishOnly` | Syntax check + full test suite (runs on publish). |
+| `npm run pack:check` | Shows exactly what the release tarball contains. |
+| `npm run prepublishOnly` | Syntax check + full test suite (runs before any publish). |
 
 Targeted test runs are faster while iterating:
 
@@ -63,11 +63,13 @@ test/proxy.test.js  dependency-free node:test suite
 docs/               architecture and troubleshooting
 website/            GitHub Pages site (static HTML/CSS/JS)
 assets/             logos and the demo GIF
-scripts/            asset generation (not published to npm)
+scripts/            asset generation (not shipped in the tarball)
 ```
 
-Only `bin/`, `src/`, `README.md`, and `LICENSE` are published to npm. Anything
-under `assets/`, `docs/`, `scripts/`, `test/`, or `website/` stays in the repo.
+Only `bin/`, `src/`, `README.md`, and `LICENSE` ship in the tarball attached
+to GitHub Releases — the package is not published to the npm registry.
+Anything under `assets/`, `docs/`, `scripts/`, `test/`, or `website/` stays
+in the repo.
 
 ## Coding style
 
