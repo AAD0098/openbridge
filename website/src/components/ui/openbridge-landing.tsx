@@ -885,6 +885,41 @@ export default function OpenBridgeLanding({
   }, [])
   const onReady = React.useCallback(() => setReady(true), [])
 
+  // keep hero right card same height as left card on desktop row layout
+  useIso(() => {
+    const root = rootRef.current
+    if (!root) return
+    const h1 = root.querySelector(".ob-h1") as HTMLElement | null
+    const side = root.querySelector(".ob-side") as HTMLElement | null
+    const copy = root.querySelector(".ob-copy") as HTMLElement | null
+    if (!h1 || !side || !copy) return
+    const sync = () => {
+      side.style.height = ""
+      side.style.justifyContent = ""
+      side.style.gap = ""
+      if (getComputedStyle(copy).flexDirection !== "row") return
+      const h = h1.getBoundingClientRect().height
+      const natural = side.getBoundingClientRect().height
+      if (h <= 0) return
+      if (natural <= h + 8) {
+        side.style.height = h + "px"
+        side.style.justifyContent = "space-between"
+        side.style.gap = "0px"
+      }
+    }
+    const ro = new ResizeObserver(() => sync())
+    ro.observe(h1)
+    ro.observe(side)
+    window.addEventListener("resize", sync)
+    const fonts = (document as Document & { fonts?: { ready: Promise<unknown> } }).fonts
+    if (fonts) fonts.ready.then(() => sync())
+    sync()
+    return () => {
+      ro.disconnect()
+      window.removeEventListener("resize", sync)
+    }
+  }, [])
+
   // reveal sections as they arrive
   useIso(() => {
     const root = rootRef.current
@@ -981,8 +1016,7 @@ export default function OpenBridgeLanding({
           </h1>
           <div className="ob-side" data-quiet>
             <p className="ob-lede ob-in" style={{ "--d": "1.3s" } as React.CSSProperties}>
-              OpenBridge starts a short-lived local proxy, points Claude Code at it, and tears it down when Claude Code exits. Every provider connected in OpenCode shows up in <code>/model</code>, with strict per-session isolation.
-            </p>
+              OpenBridge starts a short-lived local proxy, points Claude Code at it, and tears it down when Claude Code exits. Every provider connected in OpenCode shows up in <code>/model</code>.            </p>
             <div className="ob-hero-actions ob-in" style={{ "--d": "1.5s" } as React.CSSProperties}>
               <a className="ob-cta" href="#install">
                 Get started
@@ -1149,10 +1183,10 @@ const CSS =
   ".ob-copy{grid-row:3;position:relative;display:flex;justify-content:space-between;align-items:flex-end;gap:24px clamp(24px,5vw,96px);cursor:default}" +
   ".ob-h1{flex:0 0 auto;font-family:var(--ob-display);font-weight:600;font-size:var(--ob-f3);line-height:1.04;letter-spacing:-.02em}" +
   ".ob-line{display:block;white-space:nowrap}" +
-  ".ob-side{flex:1 1 56ch;max-width:92ch;min-width:30ch;display:block}" +
-  ".ob-lede{display:inline;font-size:var(--ob-f2);line-height:1.45;color:var(--ob-white);text-wrap:pretty}" +
+  ".ob-side{flex:1 1 56ch;max-width:92ch;min-width:30ch;display:flex;flex-direction:column;align-items:flex-start;justify-content:flex-start;gap:12px}" +
+  ".ob-lede{font-size:var(--ob-f2);line-height:1.45;color:var(--ob-white);text-wrap:pretty}" +
   ".ob-lede code{background:rgba(13,16,48,.28);border-radius:5px;padding:.08em .34em}" +
-  ".ob-hero-actions{display:inline-flex;flex-wrap:wrap;align-items:center;gap:12px 20px;vertical-align:middle;margin-left:clamp(8px,1.2vw,18px)}" +
+  ".ob-hero-actions{display:flex;flex-wrap:wrap;align-items:center;gap:12px 20px}" +
   ".ob-ghost{font-family:var(--ob-mono);font-size:var(--ob-f1);padding:8px 0;background:linear-gradient(currentColor,currentColor) left calc(100% - 4px)/0 1px no-repeat;transition:background-size .35s var(--ob-ease)}" +
   ".ob-cta{display:inline-flex;align-items:center;justify-content:center;min-height:48px;padding:0 24px;border-radius:999px;background:var(--ob-white);color:var(--ob-ink);font-weight:500;font-size:var(--ob-f2);transition:transform .3s var(--ob-ease),background-color .3s}" +
   ".ob-cta:active{transform:scale(.97)}" +
