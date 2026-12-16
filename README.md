@@ -1,14 +1,84 @@
-# openbridge
+<div align="center">
 
-Connect the models you already have in **OpenCode** — including every provider
-connected in `auth.json` and the free OpenCode Zen tier — to **Claude Code**.
-Switch models live with `/model`, and every session remembers its own pick.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/d-kavinraja/openbridge/main/assets/logo-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/d-kavinraja/openbridge/main/assets/logo-light.svg">
+  <img src="https://raw.githubusercontent.com/d-kavinraja/openbridge/main/assets/logo-dark.svg" alt="openbridge — Zero-Config Multi-Provider Gateway for Claude Code" width="560">
+</picture>
 
-OpenBridge starts an ephemeral local translation proxy, points `claude` at it,
-and tears it down when Claude Code exits. Your normal `claude` runs are never
-touched, and there are no API keys to paste: it reads your local OpenCode setup.
+**Your OpenCode models. Inside Claude Code.**
 
-## Prerequisites
+Zero config. Zero runtime dependencies. Zero keys to paste.
+
+[![npm version](https://img.shields.io/npm/v/openbridge?color=10b981&label=npm)](https://www.npmjs.com/package/openbridge)
+[![CI](https://github.com/d-kavinraja/openbridge/actions/workflows/ci.yml/badge.svg)](https://github.com/d-kavinraja/openbridge/actions/workflows/ci.yml)
+[![Node.js](https://img.shields.io/badge/node-%E2%89%A520-0f172a?logo=node.js&logoColor=10b981)](https://nodejs.org)
+[![License: MIT](https://img.shields.io/badge/license-MIT-38bdf8.svg)](LICENSE)
+[![Runtime dependencies](https://img.shields.io/badge/runtime%20deps-0-d97757.svg)](#design-constraints)
+
+[Website](https://d-kavinraja.github.io/openbridge/) · [Architecture](docs/architecture.md) · [Troubleshooting](docs/troubleshooting.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+
+</div>
+
+---
+
+OpenBridge starts a small local proxy, points Claude Code at it, and tears it down
+when Claude Code exits. Every provider you already connected in **OpenCode** —
+including the free OpenCode Zen tier — shows up in `/model`, and each session
+remembers its own pick.
+
+There is no account, no key to paste, no second config file, and no daemon left
+behind. It reads the setup you already have.
+
+<br>
+
+<div align="center">
+  <img src="https://raw.githubusercontent.com/d-kavinraja/openbridge/main/assets/demo.gif" alt="OpenBridge starting Claude Code, running a preflight, switching models with /model, and restoring that model with openbridge claude --resume" width="860">
+</div>
+
+<br>
+
+## Quick start
+
+Requires **Node.js 20+**, an OpenCode CLI that is signed in, and the Claude Code CLI.
+
+```bash
+# 1. one-time: connect at least one provider
+opencode auth login
+
+# 2. run Claude Code through OpenBridge
+npx openbridge claude
+```
+
+Then type `/model` inside Claude Code to switch providers mid-conversation.
+
+<details>
+<summary>Other install methods</summary>
+
+<br>
+
+**Global install**
+
+```bash
+npm i -g openbridge
+openbridge claude
+```
+
+**From source**
+
+```bash
+git clone https://github.com/d-kavinraja/openbridge.git
+cd openbridge
+npm install
+npm link        # puts `openbridge` on your PATH
+openbridge --list
+```
+
+`npm link` may need `sudo` on macOS/Linux and an elevated shell on Windows.
+
+</details>
+
+### Prerequisites
 
 | Requirement | Check | Install |
 | --- | --- | --- |
@@ -16,28 +86,19 @@ touched, and there are no API keys to paste: it reads your local OpenCode setup.
 | OpenCode CLI, signed in | `opencode --version` | `npm i -g opencode-ai`, then `opencode auth login` |
 | Claude Code CLI | `claude --version` | `npm i -g @anthropic-ai/claude-code` |
 
-At least one provider must be connected in OpenCode (`opencode auth login`) or
+At least one provider must be connected in OpenCode (`opencode auth login`), or
 through a provider env var such as `OPENROUTER_API_KEY`.
 
-## Setup after cloning
+## What it gives you
 
-```bash
-git clone https://github.com/d-kavinraja/openbridge.git
-cd openbridge
-npm install
-npm link          # puts the `openbridge` command on your PATH
-```
-
-Verify the install:
-
-```bash
-openbridge --version
-openbridge --list          # providers + models OpenBridge can see
-openbridge --help
-```
-
-`npm link` may need `sudo` on macOS/Linux. Prefer no install at all?
-`npx openbridge claude` runs straight from npm.
+| Capability | What it means |
+| --- | --- |
+| **Zero-config start** | Reads your local `auth.json`, `opencode.json[c]` and model catalog. Nothing to paste. |
+| **Live `/model` switching** | The full chat-capable catalog is served to Claude Code, with free models badged `[free]`. |
+| **Per-session memory** | A fresh session starts on your default; resuming a bridged session restores its own last pick. |
+| **Silent failover** | A 401/403 marks that provider invalid for the process, reroutes, and heals the session pin. |
+| **Truncation recovery** | A foreground stream that dies mid-answer retries through a local `opencode serve` session. |
+| **Local by construction** | Binds `127.0.0.1` on an OS-assigned port and lives only as long as the child process. |
 
 ## Usage
 
@@ -48,22 +109,21 @@ openbridge claude --resume           # resume a bridged session and restore its 
 openbridge claude -r <session-id>    # resume a specific session
 ```
 
-Everything after `claude` is forwarded to the real `claude` binary untouched, so
-`-p`, `--continue`, `--output-format json` and friends behave normally.
+Everything after `claude` is forwarded to the real binary untouched, so `-p`,
+`--continue`, `--output-format json` and friends behave normally.
 
 Pick a starting model or provider:
 
 ```bash
 openbridge -m opencode/big-pickle claude        # explicit model
-openbridge --provider nvidia claude            # start on another connected provider
-openbridge --provider openrouter --list        # inspect that provider's models
+openbridge --provider nvidia claude             # start on another connected provider
+openbridge --provider openrouter --list         # inspect that provider's models
 ```
 
-### Switching models with `/model`
+### Switching models
 
-Inside a running session, type `/model`. OpenBridge serves your whole
-chat-capable catalog (free models badged `[free]`), not just three tier slots,
-using ids like:
+Inside a running session, type `/model`. OpenBridge serves the whole
+chat-capable catalog — not three tier slots — using ids like:
 
 ```
 claude-code/opencode/big-pickle
@@ -87,34 +147,51 @@ OpenRouter mid-conversation without restarting.
   in-session `/resume` uses a background daemon that cannot reach the local
   proxy, so it will not restore the model.
 
-## Flags
+## CLI
+
+Flags go **before** `claude` (or its alias `--claude`); anything after belongs to
+Claude Code.
 
 | Flag | Meaning |
 | --- | --- |
 | `-m, --model <id>` | Model to start with (`opencode/big-pickle`, `claude-code/…`, or a bare id) |
-| `-p, --provider <name>` | Provider for the initial default (e.g. `openrouter`, `google`, `nvidia`, `anthropic`) |
+| `-p, --provider <name>` | Provider for the initial default (`openrouter`, `google`, `nvidia`, `anthropic`, …) |
 | `--haiku-model <id>` | Model for Claude Code's lightweight/background calls |
 | `--list` | List chat-capable models, then exit |
+| `--refresh` | Refresh the catalog through `opencode models --refresh` |
 | `--verbose` | Log routing and translation to stderr (never stdout) |
 | `-h, --help` | Help |
 | `-v, --version` | Version |
 
-Flags go **before** `claude` (or its alias `--claude`); anything after is
-Claude Code's own.
-
 ## How it works
 
+```text
+  OpenCode providers                     Claude Code
+  auth.json · models.dev                 Anthropic /v1/messages
+           \                              /
+            \   127.0.0.1:<random port>  /
+             ┌──────────────────────────┐
+             │   openbridge gateway     │
+             │  translate · route · SSE │
+             └──────────────────────────┘
+```
+
 1. Detects your OpenCode installation, credentials and connected providers.
-2. Asks `opencode models` for the live catalog (so disabled/expired models
-   disappear and new ones appear immediately).
+2. Asks `opencode models` for the live catalog, so disabled or expired models
+   disappear and new ones appear immediately.
 3. Starts a local proxy on `127.0.0.1:<random port>` that translates Claude
-   Code's Anthropic `/v1/messages` traffic to each provider's wire protocol.
+   Code's Anthropic traffic to each provider's wire protocol.
 4. Launches `claude` with `ANTHROPIC_BASE_URL` pointing at that proxy, then
    cleans everything up on exit.
 
-Free OpenCode models first try the keyless public lane, then fall back to a
-local `opencode serve` session with the same model. Streamed tool arguments are
-buffered and repaired so Claude Code's tool loop never sees malformed JSON.
+The foreground request streams live. Background and alias calls are buffered, so
+a provider hiccup can never inject a partial sentence into the TUI. Free
+OpenCode models first try the keyless public lane, then fall back to a local
+`opencode serve` session with the same model. Streamed tool arguments are
+buffered and repaired before Claude Code's tool loop sees them.
+
+More detail, including the session state machine and truncation recovery:
+[docs/architecture.md](docs/architecture.md).
 
 ## Environment variables
 
@@ -129,6 +206,17 @@ buffered and repaired so Claude Code's tool loop never sees malformed JSON.
 | `OPENBRIDGE_NO_UI=1`, `NO_COLOR` | Disable the animated preflight / ANSI colors |
 | `CLAUDE_PATH` | Explicit path to the `claude` executable |
 
+## Design constraints
+
+OpenBridge is deliberately small:
+
+- **No runtime dependencies.** Node built-ins only.
+- **No telemetry.** No analytics, no phone-home, no credential upload.
+- **No global mutation.** Your `claude` config and OpenCode auth files are never
+  rewritten; the child gets an isolated settings file.
+- **No shell interpolation.** Model ids, paths and prompts are passed as argv,
+  never through `shell: true` with an args array.
+
 ## Troubleshooting
 
 - **"No connected providers"** — run `opencode auth login`, then
@@ -137,24 +225,44 @@ buffered and repaired so Claude Code's tool loop never sees malformed JSON.
   `opencode auth login`, or run on another provider:
   `openbridge --provider <name> claude`. A background failure fails over
   silently instead of corrupting the Claude Code screen.
-- **`/model` list is empty** — your session must be launched *through*
-  OpenBridge (check `ANTHROPIC_BASE_URL` is set by OpenBridge, not by hand).
+- **`/model` list is empty** — the session must be launched *through*
+  OpenBridge. If `ANTHROPIC_BASE_URL` was set by hand, the local proxy is not
+  there to serve the catalog.
 - **"Claude Code CLI not found"** — install it
   (`npm i -g @anthropic-ai/claude-code`) or set `CLAUDE_PATH`.
+- **Resume doesn't restore my model** — use `openbridge claude --resume` from
+  your terminal, not Claude Code's in-session `/resume`.
+
+The full guide, including Windows shims, free-model behaviour and ANSI issues:
+[docs/troubleshooting.md](docs/troubleshooting.md).
 
 ## Development
 
 ```bash
-npm test                  # node:test suite (no external services)
-node bin/cli.js --list
-node bin/cli.js --verbose claude
+npm run lint:syntax       # node --check on every shipped file
+npm test                  # node:test suite, no network or credentials
+npm run pack:check        # exactly what would be published
 ```
 
-Layout: `bin/cli.js` (CLI + preflight), `src/opencode.js` (discovery, catalog,
-credentials, session state), `src/proxy.js` (Anthropic ⇄ OpenAI translation,
-routing, SSE), `src/runner.js` (claude launch/env), `src/ui.js` (banner +
-summary), `test/proxy.test.js`.
+```
+bin/cli.js          CLI surface, preflight, proxy startup, child launch
+src/opencode.js     discovery, catalog, credentials, session state
+src/proxy.js        HTTP server, Anthropic ⇄ OpenAI translation, SSE, routing
+src/runner.js       claude discovery, env/settings, signal forwarding
+src/spawn.js        safe cross-platform spawning
+src/ui.js           banner, preflight, color/TTY degradation
+test/proxy.test.js  dependency-free node:test suite
+docs/               architecture and troubleshooting
+website/            GitHub Pages site
+```
+
+Only `bin/`, `src/`, `README.md` and `LICENSE` are published to npm. See
+[CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
 
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+<div align="center">
+<sub>Independent open-source project. Not affiliated with Anthropic or OpenCode.</sub>
+</div>

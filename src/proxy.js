@@ -705,6 +705,16 @@ export function createThinkStripper() {
   let carry = '';
   const TAGS = /<\/?(?:think|thinking|reasoning)(?::[^>]*)?>/gi;
   const BLOCKS = /<(?:think|thinking|reasoning)(?::[^>]*)?>[\s\S]*?<\/(?:think|thinking|reasoning)(?::[^>]*)?>/gi;
+  const TAG_WORDS = ['think', 'thinking', 'reasoning'];
+  // Could this trailing fragment still become a reasoning tag? Handles a chunk
+  // boundary in the middle of the keyword ("<thi") as well as in the suffix.
+  const looksLikePartialTag = (s) => {
+    const m = /^<(\/?)([a-z]*)(?::[^>]*)?$/i.exec(s);
+    if (!m) return false;
+    const word = m[2].toLowerCase();
+    if (!word) return true; // "<" or "</"
+    return TAG_WORDS.some((w) => w.startsWith(word));
+  };
   const strip = (text) => String(text).replace(BLOCKS, '').replace(TAGS, '');
   return {
     push(chunk) {
@@ -714,7 +724,7 @@ export function createThinkStripper() {
       // Hold a trailing partial tag ("</thi", "<think:ab") so it never splits
       // across two deltas.
       const partial = text.match(/<(?:[^>]{0,24})$/);
-      if (partial && /^<\/?(?:think|thinking|reasoning)\b/i.test(partial[0])) {
+      if (partial && looksLikePartialTag(partial[0])) {
         carry = partial[0];
         text = text.slice(0, partial.index);
       }
@@ -778,19 +788,60 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false } = {
     textBlockIndex = -1;
   };
 
+  /** Flush the think-stripper carry buffer into the open text block. */
+  const flushCarry = () => {
+    if (!stripper) return;
+    const tail = stripper.flush();
+    if (!tail) return;
+    if (textBlockIndex < 0) openText();
+    outTokens += Math.ceil(tail.length / 4);
+    writeEvent('content_block_delta', {
+      type: 'content_block_delta',
+      index: textBlockIndex,
+      delta: { type: 'text_delta', text: tail },
+    });
+  };
+
+  /** Emit every buffered tool block (complete input only, never mid-stream). */
+  const flushToolBlocks = () => {
+    for (const tb of toolBlocks.values()) {
+      if (!tb.started) {
+        tb.name = tb.name || 'unknown_tool';
+        writeEvent('content_block_start', {
+          type: 'content_block_start',
+          index: tb.block,
+          content_block: { type: 'tool_use', id: tb.id, name: tb.name, input: {} },
+        });
+      }
+      if (tb.rawArgs.length) {
+        const repaired = repairJson(tb.rawArgs);
+        writeEvent('content_block_delta', {
+          type: 'content_block_delta',
+          index: tb.block,
+          delta: { type: 'input_json_delta', partial_json: safeStringify(repaired) },
+        });
+      }
+      writeEvent('content_block_stop', { type: 'content_block_stop', index: tb.block });
+    }
+    toolBlocks.clear();
+  };
+
   return {
     handleDelta(chunk) {
       const choice = chunk?.choices?.[0];
       if (!choice) return;
       const delta = choice.delta || {};
-      const content = delta.content;
-      const toolCalls = delta.tool_calls;
-      // Always emit text content before recording finish_reason: some upstreams
-      // send the final text and `finish_reason: "stop"` in the very same frame.
+      // Some gateways put the last text in choices[0].message.content of a
+      // stream frame instead of delta.content; accept both.
+      const content =
+        typeof delta.content === 'string'
+          ? delta.content
+          : typeof choice.message?.content === 'string'
+            ? choice.message.content
+            : '';
+      const toolCalls = delta.tool_calls || choice.message?.tool_calls;
       if (content || toolCalls) {
-        const model = chunk.model || 'unknown';
-        ensureStarted(model);
-
+        ensureStarted(chunk.model || 'unknown');
         if (content) {
           const text = stripper ? stripper.push(content) : content;
           if (text) {
@@ -803,25 +854,19 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false } = {
             });
           }
         }
-
         if (toolCalls) {
+          // Tool calls are buffered and only emitted once complete: a stream
+          // truncated mid-call must never expose a half-built tool_use.
+          flushCarry();
           closeText();
           for (const tc of toolCalls) {
             const idx = typeof tc.index === 'number' ? tc.index : 0;
             let tb = toolBlocks.get(idx);
             if (!tb) {
-              tb = { block: blockIndex++, id: tc.id || `toolu_${randomUUID()}`, name: tc.function?.name || null, rawArgs: '', started: false };
+              tb = { block: blockIndex++, id: tc.id || `toolu_${randomUUID()}`, name: tc.function?.name || null, rawArgs: '' };
               toolBlocks.set(idx, tb);
             }
             if (!tb.name && tc.function?.name) tb.name = tc.function.name;
-            if (!tb.started && tb.name) {
-              tb.started = true;
-              writeEvent('content_block_start', {
-                type: 'content_block_start',
-                index: tb.block,
-                content_block: { type: 'tool_use', id: tb.id, name: tb.name, input: {} },
-              });
-            }
             if (tc.function?.arguments) {
               tb.rawArgs += tc.function.arguments;
               outTokens += Math.ceil(tc.function.arguments.length / 4);
@@ -832,51 +877,43 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false } = {
       if (choice.finish_reason) finishReason = choice.finish_reason;
     },
 
+    /** True once the upstream sent an explicit terminal finish reason. */
+    sawTerminal() {
+      return finishReason !== null;
+    },
+
+    /**
+     * Close the SSE document after an upstream truncation without claiming
+     * the turn completed: no message_delta/message_stop. The caller either
+     * appends the recovered answer and finishes, or emits an error.
+     */
+    finishPartial() {
+      if (!started) ensureStarted('unknown');
+      flushCarry();
+      if (textBlockIndex < 0 && blockIndex === 0) openText();
+      closeText();
+      const hadToolBlocks = toolBlocks.size > 0;
+      toolBlocks.clear(); // never expose an incomplete tool call
+      return { hadToolBlocks, nextIndex: blockIndex };
+    },
+
     finish() {
-      // Flush buffered (and repaired) tool arguments, then close every block.
-      for (const tb of toolBlocks.values()) {
-        if (!tb.started) {
-          tb.name = tb.name || 'unknown_tool';
-          writeEvent('content_block_start', {
-            type: 'content_block_start',
-            index: tb.block,
-            content_block: { type: 'tool_use', id: tb.id, name: tb.name, input: {} },
-          });
-        }
-        if (tb.rawArgs.length) {
-          const repaired = repairJson(tb.rawArgs);
-          writeEvent('content_block_delta', {
-            type: 'content_block_delta',
-            index: tb.block,
-            delta: { type: 'input_json_delta', partial_json: safeStringify(repaired) },
-          });
-        }
-        writeEvent('content_block_stop', { type: 'content_block_stop', index: tb.block });
-      }
+      flushCarry();
+      closeText();
+      const hadTools = toolBlocks.size > 0;
+      flushToolBlocks();
 
       if (!started) {
         ensureStarted('unknown');
         openText();
-      } else if (textBlockIndex < 0 && toolBlocks.size === 0) {
+      } else if (textBlockIndex < 0 && blockIndex === 0) {
         openText(); // guarantee a non-empty content array
-      }
-      if (stripper) {
-        const tail = stripper.flush();
-        if (tail) {
-          if (textBlockIndex < 0) openText();
-          outTokens += Math.ceil(tail.length / 4);
-          writeEvent('content_block_delta', {
-            type: 'content_block_delta',
-            index: textBlockIndex,
-            delta: { type: 'text_delta', text: tail },
-          });
-        }
       }
       closeText();
 
       writeEvent('message_delta', {
         type: 'message_delta',
-        delta: { stop_reason: mapFinishReason(finishReason, toolBlocks.size > 0), stop_sequence: null },
+        delta: { stop_reason: mapFinishReason(finishReason, hadTools), stop_sequence: null },
         usage: { input_tokens: 0, output_tokens: Math.max(1, outTokens) },
       });
       writeEvent('message_stop', { type: 'message_stop' });
@@ -885,10 +922,13 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false } = {
 }
 
 /** Consume an OpenAI SSE response body and emit Anthropic SSE events. */
-export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = () => {}, { sanitizeThink = false } = {}) {
+export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = () => {}, { sanitizeThink = false, requireFinish = false } = {}) {
   const sink = createAnthropicSseSink(writeEvent, { sanitizeThink });
   const reader = readable.getReader();
   const decoder = new TextDecoder();
+  const drain = async () => {
+    if (typeof writeEvent.drain === 'function') await writeEvent.drain();
+  };
   let lineBuf = '';
   let dataLines = [];
   let done = false;
@@ -938,12 +978,13 @@ export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = 
       if (readerDone) break;
       lineBuf += decoder.decode(value, { stream: true });
       consumeLines();
+      await drain();
     }
     // Flush the decoder and the final line even when the upstream omitted the
     // trailing newline / blank separator on its last SSE frame.
     lineBuf += decoder.decode();
     consumeLines();
-    if (!done && lineBuf.length) {
+    if (lineBuf.length) {
       handleLine(lineBuf);
       lineBuf = '';
     }
@@ -960,7 +1001,14 @@ export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = 
       reader.releaseLock();
     } catch { /* already released */ }
   }
+  await drain();
+
+  const complete = done || sink.sawTerminal();
+  if (requireFinish && !complete) {
+    return { complete: false, ...sink.finishPartial() };
+  }
   sink.finish();
+  return { complete: true, hadToolBlocks: false, nextIndex: null };
 }
 
 // ---------------------------------------------------------------------------
@@ -1048,6 +1096,7 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
 
   if (!up.ok) {
     const text = await up.text().catch(() => '');
+    timeout.settled();
     const parsed = safeParseJson(text);
     const message = parsed?.error?.message || parsed?.message || text.slice(0, 300) || up.statusText;
     return {
@@ -1515,6 +1564,7 @@ async function attemptRoute({
     }
     timeout.settled(); // response fully consumed — no pending timer at exit
     if (res.writableEnded) return { ok: true };
+    if (typeof writeEvent.drain === 'function') await writeEvent.drain();
     await endResponse(res);
     return { ok: true };
   }
@@ -1530,21 +1580,22 @@ async function attemptRoute({
   return { ok: true };
 }
 
-/** Resolve a fresh background/alias route that avoids expired/credential-failing providers. */
-function resolveSafeBackgroundRoute({ defaultRoute, haikuRoute, requestedRoute, providers, invalidProviders, alias }) {
-  const haikuIsInvalid = invalidProviders.has(haikuRoute.provider);
-  const haikuIsExpired = haikuRoute.provider === 'opencode-go' && invalidProviders.has(haikuRoute.provider);
-  const candidate = haikuRoute.provider === 'opencode-go' || haikuIsExpired || invalidProviders.has(requestedRoute.provider) ? defaultRoute : haikuRoute;
-  // If the configured haiku route is on an expired provider, or the active
-  // default provider is invalid, fall back to the session's active model.
-  if (invalidProviders.has(candidate.provider)) return defaultRoute;
-  if (alias && candidate.provider === 'opencode-go' && invalidProviders.size === 0) {
-    // The shared Go/Zen workspace key is known to expire; avoid routing
-    // background haiku calls to opencode-go when the active session uses a
-    // different working provider.
-    if (defaultRoute.provider !== 'opencode-go') return defaultRoute;
+/**
+ * Resolve the route for a background/alias (ANTHROPIC_DEFAULT_*) request.
+ * Preference order: the session's own active model, the requested tier, the
+ * configured haiku route, the launch default. Never prefers opencode-go when
+ * the active session runs on another usable provider, and never picks a
+ * provider whose credential already failed in this process.
+ */
+function resolveSafeBackgroundRoute({ defaultRoute, haikuRoute, requestedRoute, providers, invalidProviders, alias, preferredRoute = null }) {
+  const usable = (r) => Boolean(r && providers.has(r.provider) && !invalidProviders.has(r.provider));
+  const avoidGo = (r) =>
+    alias && r.provider === 'opencode-go' && defaultRoute.provider !== 'opencode-go' && usable(defaultRoute);
+  for (const candidate of [preferredRoute, requestedRoute, haikuRoute, defaultRoute]) {
+    if (!usable(candidate) || avoidGo(candidate)) continue;
+    return candidate;
   }
-  return candidate;
+  return defaultRoute;
 }
 
 /** Pick a provider/model failover target for a background/alias 401/403. */
@@ -1658,8 +1709,23 @@ async function handleOpencodeLane({ res, body, openaiBody, route, provider, opts
     }
 
     if (up.ok) {
-      await writeLaneResponse({ res, up, requestedModel, writeEvent, log, wantsStream, sanitizeThink: free });
+      const served = await writeLaneResponse({
+        res,
+        up,
+        requestedModel,
+        writeEvent,
+        log,
+        wantsStream,
+        sanitizeThink: free,
+        bufferForBackground: isBackground,
+      });
       timeout.settled();
+      if (served && served.truncated) {
+        if (served.buffered || isBackground) {
+          return await recoverTruncatedBuffered({ res, body, route, opts, log, requestedModel, writeEvent });
+        }
+        return await recoverTruncatedStream({ res, body, route, opts, log, writeEvent, nextIndex: served.nextIndex });
+      }
       return { ok: true };
     }
 
@@ -1721,10 +1787,11 @@ async function handleOpencodeLane({ res, body, openaiBody, route, provider, opts
   // by handleMessages (structured outcome); never write a raw 401 here for
   // free/background traffic.
   if (last && isCredentialRejected(last.status)) {
+    const status = free || isBackground ? 502 : 401;
     return {
       ok: false,
-      status: 401,
-      type: statusToErrorType(401),
+      status,
+      type: statusToErrorType(status),
       message: withFreeTierHint(`OpenCode rejected this request (${last.message}).`, ''),
       authFailure: true,
     };
@@ -1739,28 +1806,183 @@ async function handleOpencodeLane({ res, body, openaiBody, route, provider, opts
   };
 }
 
-/** Write an upstream lane response as Anthropic SSE or JSON. */
-async function writeLaneResponse({ res, up, requestedModel, writeEvent, log, wantsStream, sanitizeThink = false }) {
+/** Did a raw SSE document contain an explicit terminal marker? */
+function sseSawTerminal(raw) {
+  for (const ev of parseSseEvents(raw)) {
+    if (ev.data === '[DONE]') return true;
+    const choices = ev.data && ev.data.choices;
+    if (Array.isArray(choices) && choices.some((c) => c && c.finish_reason)) return true;
+  }
+  return false;
+}
+
+/** A structurally valid Anthropic SSE error document (message_start -> error -> stop). */
+function writeSseError(writeEvent, message) {
+  writeEvent('message_start', {
+    type: 'message_start',
+    message: {
+      id: `msg_${randomUUID().replace(/-/g, '').slice(0, 24)}`,
+      type: 'message',
+      role: 'assistant',
+      model: 'unknown',
+      content: [],
+      stop_reason: null,
+      stop_sequence: null,
+      usage: { input_tokens: 0, output_tokens: 0 },
+    },
+  });
+  writeEvent('error', { type: 'error', error: { type: 'api_error', message } });
+  writeEvent('message_stop', { type: 'message_stop' });
+}
+
+/**
+ * A buffered (background) lane answer turned out to be truncated before any
+ * bytes were written. Retry once through `opencode serve`; only if that fails
+ * emit an explicit error document (never a truncated "success").
+ */
+async function recoverTruncatedBuffered({ res, body, route, opts, log, requestedModel, writeEvent }) {
+  log('[openbridge] upstream stream ended before completion; retrying through opencode serve');
+  if (typeof opts.ensureServe === 'function') {
+    try {
+      const server = await opts.ensureServe();
+      const answer = await serveChat({
+        server,
+        providerID: route.provider,
+        modelId: route.modelId,
+        body,
+        fetchImpl: opts.fetchImpl,
+        log,
+      });
+      const synth = {
+        id: `chatcmpl-serve-${Date.now()}`,
+        model: route.modelId,
+        choices: [{ index: 0, message: { role: 'assistant', content: stripThinkTags(answer.text) }, finish_reason: 'stop' }],
+        usage: {},
+      };
+      res.writeHead(200, SSE_HDR);
+      bridgeNonStreamIntoSse(synth, requestedModel, writeEvent);
+      if (typeof writeEvent.drain === 'function') await writeEvent.drain();
+      await endResponse(res);
+      return { ok: true };
+    } catch (err) {
+      log(`[openbridge] opencode serve retry after truncation failed: ${err.message}`);
+    }
+  }
+  res.writeHead(200, SSE_HDR);
+  writeSseError(writeEvent, 'Upstream stream ended before completion and the local opencode retry failed.');
+  if (typeof writeEvent.drain === 'function') await writeEvent.drain();
+  await endResponse(res);
+  return { ok: true };
+}
+
+/**
+ * The upstream closed the SSE stream before a terminal frame. For foreground
+ * requests, retry once through `opencode serve` and append the complete answer
+ * instead of silently ending the turn mid-word. Only if that retry fails is a
+ * truncation error surfaced.
+ */
+async function recoverTruncatedStream({ res, body, route, opts, log, writeEvent, nextIndex }) {
+  log('[openbridge] upstream stream ended before completion; retrying through opencode serve');
+  if (typeof opts.ensureServe === 'function') {
+    try {
+      const server = await opts.ensureServe();
+      const answer = await serveChat({
+        server,
+        providerID: route.provider,
+        modelId: route.modelId,
+        body,
+        fetchImpl: opts.fetchImpl,
+        log,
+      });
+      const text = stripThinkTags(answer.text || '');
+      const index = typeof nextIndex === 'number' ? nextIndex : 1;
+      if (text) {
+        writeEvent('content_block_start', { type: 'content_block_start', index, content_block: { type: 'text', text: '' } });
+        writeEvent('content_block_delta', {
+          type: 'content_block_delta',
+          index,
+          delta: { type: 'text_delta', text: `\n\n${text}` },
+        });
+        writeEvent('content_block_stop', { type: 'content_block_stop', index });
+      }
+      writeEvent('message_delta', {
+        type: 'message_delta',
+        delta: { stop_reason: 'end_turn', stop_sequence: null },
+        usage: { output_tokens: 1 },
+      });
+      writeEvent('message_stop', { type: 'message_stop' });
+      if (typeof writeEvent.drain === 'function') await writeEvent.drain();
+      await endResponse(res);
+      return { ok: true };
+    } catch (err) {
+      log(`[openbridge] opencode serve retry after truncation failed: ${err.message}`);
+    }
+  }
+  writeEvent('error', {
+    type: 'error',
+    error: { type: 'api_error', message: 'Upstream stream ended before completion and the local opencode retry failed.' },
+  });
+  writeEvent('message_stop', { type: 'message_stop' });
+  if (typeof writeEvent.drain === 'function') await writeEvent.drain();
+  await endResponse(res);
+  return { ok: true };
+}
+
+/**
+ * Write an upstream lane response as Anthropic SSE or JSON.
+ * `bufferForBackground` folds a streamed answer into one complete message:
+ * background/alias helpers must never receive a truncated fragment.
+ * Returns `{ truncated, nextIndex }` when a foreground stream ended early.
+ */
+async function writeLaneResponse({ res, up, requestedModel, writeEvent, log, wantsStream, sanitizeThink = false, bufferForBackground = false }) {
   const ctype = (up.headers && typeof up.headers.get === 'function' ? up.headers.get('content-type') : '') || '';
   const isSse = ctype.includes('text/event-stream');
+  const drain = async () => {
+    if (typeof writeEvent.drain === 'function') await writeEvent.drain();
+  };
+
+  if (wantsStream && bufferForBackground) {
+    // Background helpers get the whole answer at once, never a prefix.
+    const raw = await up.text();
+    if (isSse && !sseSawTerminal(raw)) return { truncated: true, buffered: true };
+    let json = isSse ? collectSseToOpenai(raw) : safeParseJson(raw);
+    if (json && sanitizeThink) json = sanitizeOpenaiLike(json);
+    res.writeHead(200, SSE_HDR);
+    if (json) {
+      bridgeNonStreamIntoSse(json, requestedModel, writeEvent);
+    } else {
+      writeEvent('error', { type: 'error', error: { type: 'api_error', message: 'OpenBridge: background lane returned a non-JSON response' } });
+      writeEvent('message_stop', { type: 'message_stop' });
+    }
+    await drain();
+    await endResponse(res);
+    return { truncated: false };
+  }
 
   if (wantsStream) {
     res.writeHead(200, SSE_HDR);
     try {
       if (isSse && up.body) {
-        await bridgeOpenaiStreamToAnthropic(up.body, writeEvent, log, { sanitizeThink });
-      } else {
-        let json = safeParseJson(await up.text());
-        if (json && sanitizeThink) json = sanitizeOpenaiLike(json);
-        if (json) bridgeNonStreamIntoSse(json, requestedModel, writeEvent);
+        const bridged = await bridgeOpenaiStreamToAnthropic(up.body, writeEvent, log, { sanitizeThink, requireFinish: true });
+        if (bridged.complete === false) return { truncated: true, nextIndex: bridged.nextIndex };
+        await drain();
+        await endResponse(res);
+        return { truncated: false };
       }
+      let json = safeParseJson(await up.text());
+      if (json && sanitizeThink) json = sanitizeOpenaiLike(json);
+      if (json) bridgeNonStreamIntoSse(json, requestedModel, writeEvent);
+      await drain();
+      await endResponse(res);
+      return { truncated: false };
     } catch (err) {
       log(`[openbridge] free-lane stream bridge failed: ${err.message}`);
       writeEvent('error', { type: 'error', error: { type: 'api_error', message: `Upstream stream error: ${err.message}` } });
       writeEvent('message_stop', { type: 'message_stop' });
+      await drain();
+      await endResponse(res);
+      return { truncated: false };
     }
-    await endResponse(res);
-    return;
   }
 
   // Claude Code asked for JSON but the lane always streams: buffer and convert.
@@ -1769,10 +1991,11 @@ async function writeLaneResponse({ res, up, requestedModel, writeEvent, log, wan
   if (json && sanitizeThink) json = sanitizeOpenaiLike(json);
   if (!json) {
     sendAnthropicError(res, 502, 'api_error', 'OpenBridge: free lane returned a non-JSON response');
-    return;
+    return { truncated: false };
   }
   res.writeHead(200, JSON_HDR);
   res.end(JSON.stringify(openaiToAnthropic(json, requestedModel)));
+  return { truncated: false };
 }
 
 /** Wait for a response write to drain when backpressure is signaled. */
@@ -1842,7 +2065,14 @@ function saveSessionModelSelection(opts, payload) {
 }
 
 async function handleMessages(req, res, opts, log) {
-  const { providers, defaultRoute, haikuRoute, fetchImpl, warnAuthOnce = () => {}, catalog, forceTranslation = false } = opts;
+  const {
+    providers,
+    defaultRoute,
+    haikuRoute,
+    catalog,
+    warnAuthOnce = () => {},
+    invalidProviders = new Set(),
+  } = opts;
   const raw = await readBody(req);
   let body;
   try {
@@ -1869,25 +2099,45 @@ async function handleMessages(req, res, opts, log) {
       (typeof providers.has === 'function' ? providers.has(rawProvider) : Boolean(providers[rawProvider])),
   );
 
-  // Resumed sessions: generic aliases (sonnet/opus/haiku), Claude built-ins
-  // and unprefixed model ids fall back to the session's own saved model.
+  // Session restore: a resumed session's own /model pick wins for generic
+  // aliases. A pin whose provider already rejected credentials is ignored
+  // (and healed after failover) instead of replaying the 401 forever.
+  const storedRoute = storedSessionModel ? parseModelRef(storedSessionModel, parseOpts) : null;
+  const storedUsable = Boolean(
+    storedRoute && providers.has(storedRoute.provider) && !invalidProviders.has(storedRoute.provider),
+  );
   let route;
   let sessionEnforced = false;
-  if (storedSessionModel && (!rawModel || !looksServed)) {
-    route = parseModelRef(storedSessionModel, parseOpts);
+  if (storedSessionModel && (!rawModel || !looksServed) && storedUsable) {
+    route = storedRoute;
     sessionEnforced = true;
     log(`[openbridge] session ${sessionId}: restored model ${servedModelId(route.provider, route.modelId)}`);
   } else {
     route = parseModelRef(requestedModel, parseOpts);
   }
 
-  const provider = providers.get(route.provider);
-  if (!provider) {
+  // Background/alias (ANTHROPIC_DEFAULT_*) traffic follows the session's
+  // active model instead of a launch-time (possibly expired) haiku provider.
+  const explicitPick = looksServed || isKnownProviderModel;
+  const alias =
+    !explicitPick &&
+    !sessionEnforced &&
+    isAliasRequest(requestedModel, rawModel, servedModelId(route.provider, route.modelId), defaultRoute, haikuRoute);
+  if (alias) {
+    route = resolveSafeBackgroundRoute({
+      defaultRoute,
+      haikuRoute,
+      requestedRoute: route,
+      providers,
+      invalidProviders,
+      alias,
+    });
+  }
+
+  if (!providers.has(route.provider)) {
     sendAnthropicError(res, 400, 'invalid_request_error', `OpenBridge: unknown provider "${route.provider}" in model "${requestedModel}"`);
     return;
   }
-
-  const target = route.modelId;
 
   // Per-session /model persistence: remember the model selected inside this
   // Claude Code session without touching the default for future fresh
@@ -1916,161 +2166,108 @@ async function handleMessages(req, res, opts, log) {
       });
     }
   }
-  // Per-request protocol choice: Anthropic-native providers (and Zen's Claude
-  // ids) pass through; everything else is translated to chat-completions.
-  const nativeCapable = provider.nativeAnthropic === true || provider.compat === 'anthropic';
-  const useNative = nativeCapable && modelFamily(target) === 'anthropic' && !forceTranslation;
+  const isBackground = (targetsBackgroundRoute || alias) && !isConversationTurn;
 
-  // Log every route; the router state below makes provider switches visible.
-  const routeKey = `${route.provider}/${target}`;
-  if (routeKey !== opts.__lastRoute) {
-    opts.__lastRoute = routeKey;
-    log(`[openbridge] route: ${route.provider} -> ${target} (${useNative ? 'anthropic-native' : 'openai translation'})`);
-  } else {
-    log(`[openbridge] route: ${route.provider} -> ${target}`);
-  }
-
+  // Backpressure-aware Anthropic SSE writer shared by every route attempt.
+  let drainPromise = null;
   const writeEvent = (name, data) => {
-    if (res.destroyed || res.writableEnded) return;
-    res.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
-  };
-
-  if (useNative) {
-    await relayAnthropicNative({
-      body,
-      targetModel: target,
-      baseUrl: provider.baseUrl,
-      token: provider.token,
-      req,
-      res,
-      fetchImpl,
-      log,
-      authScheme: provider.authScheme || 'bearer',
-      warnAuthOnce: () => warnAuthOnce(route.provider),
-    });
-    return;
-  }
-
-  const openaiBody = anthropicToOpenai(body, { model: target, haikuModel: target });
-
-  // OpenCode's own provider takes the free-tier lane (keyless public path with
-  // a local `opencode serve` fallback) instead of the generic translation path.
-  // A custom/overridden base URL (tests, private gateways) keeps the plain path.
-  const onOpencodeHost = (() => {
-    try {
-      return /(^|\.)opencode\.ai$/i.test(new URL(provider.baseUrl).hostname);
-    } catch {
-      return false;
+    if (res.destroyed || res.writableEnded) return true;
+    const ok = res.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
+    if (ok === false && !drainPromise) {
+      drainPromise = waitForDrain(res).then(() => {
+        drainPromise = null;
+      });
     }
-  })();
-  const freeLaneEnabled = process.env.OPENBRIDGE_FREE_LANE !== '0';
-  const free = routeIsFreeOpencode(route.provider, route.modelId, provider);
-  const publicLane = usesPublicOpencodeLane(route.provider, provider, target, opts);
-  const laneEligible =
-    publicLane &&
-    freeLaneEnabled &&
-    (provider.freeLane === true || route.provider === 'opencode' || onOpencodeHost || free);
-  if (laneEligible && !useNative) {
-    await handleOpencodeLane({
+    return ok;
+  };
+  writeEvent.drain = () => drainPromise || Promise.resolve();
+
+  // Route attempts with credential failover: a 401/403 marks the provider
+  // invalid for this process and the request is retried on the session's
+  // active model, the default route, or the keyless OpenCode free lane instead
+  // of surfacing the error to Claude Code.
+  const tried = new Set();
+  let current = route;
+  let lastOutcome = null;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const provider = providers.get(current.provider);
+    if (!provider) break;
+    const key = `${current.provider}/${current.modelId}`;
+    if (tried.has(key)) break;
+    tried.add(key);
+
+    if (key !== opts.__lastRoute) opts.__lastRoute = key;
+    log(`[openbridge] route: ${current.provider} -> ${current.modelId}`);
+
+    const outcome = await attemptRoute({
       res,
       body,
-      openaiBody,
-      route,
+      req,
+      route: current,
       provider,
       opts,
       log,
       requestedModel,
       writeEvent,
-      free,
-      publicLane,
-      isBackground: targetsBackgroundRoute && !isConversationTurn,
+      isBackground,
     });
-    return;
-  }
+    if (outcome && outcome.ok) return;
 
-  const authScheme = provider.authScheme || 'bearer';
-  const upstreamAuthHeaders =
-    authScheme === 'x-api-key'
-      ? { 'x-api-key': provider.token, 'anthropic-version': '2023-06-01' }
-      : { authorization: `Bearer ${provider.token}` };
+    lastOutcome = outcome || { ok: false, status: 502, type: 'api_error', message: 'OpenBridge: no upstream response' };
+    const rejected = lastOutcome.authFailure === true || isCredentialRejected(lastOutcome.status);
+    if (!rejected) break;
 
-  // The OpenCode Go gateway requires the CLI's session headers to route
-  // requests; without x-opencode-session it rejects them with HTTP 400.
-  const gatewayHeaders =
-    route.provider === 'opencode-go'
-      ? opencodeCliHeaders({
-          version: detectOpencodeCliVersion({ binary: opts.opencodeBinary }),
-          sessionId: opts.__goSessionId || (opts.__goSessionId = newOpencodeSessionId()),
-          requestId: newOpencodeRequestId(),
-        })
-      : {};
-
-  const timeout = upstreamTimeout();
-  let up;
-  try {
-    up = await fetchImpl(`${provider.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        ...upstreamAuthHeaders,
-        'content-type': 'application/json',
-        accept: openaiBody.stream ? 'text/event-stream' : 'application/json',
-        'user-agent': userAgent(),
-        ...gatewayHeaders,
-      },
-      body: JSON.stringify(openaiBody),
-      signal: timeout.signal,
+    invalidProviders.add(current.provider);
+    warnAuthOnce(current.provider);
+    const next = selectFailoverRoute({
+      requestedRoute: current,
+      defaultRoute,
+      haikuRoute,
+      providers,
+      invalidProviders,
+      catalog,
+      sessionId,
+      opts,
+      log,
     });
-  } catch (err) {
-    timeout.settled();
-    log(`[openbridge] upstream fetch failed (${route.provider}): ${err.message}`);
-    sendAnthropicError(res, 502, 'api_error', `OpenBridge could not reach ${route.provider} (${provider.baseUrl}): ${err.message}`);
-    return;
-  }
-
-  if (!up.ok) {
-    const text = await up.text().catch(() => '');
-    const parsed = safeParseJson(text);
-    const message = parsed?.error?.message || parsed?.message || text.slice(0, 300) || up.statusText;
-    log(`[openbridge] ${route.provider} upstream ${up.status}: ${message}`);
-    if (up.status === 401 || up.status === 403) warnAuthOnce(route.provider);
-    sendAnthropicError(res, up.status, statusToErrorType(up.status), withFreeTierHint(message, text));
-    return;
-  }
-
-  if (openaiBody.stream) {
-    res.writeHead(200, SSE_HDR);
-    try {
-      if (!up.body) {
-        // Some compatible servers answer 200 without a body; treat as JSON.
-        const text = await up.text();
-        const json = safeParseJson(text);
-        if (json) bridgeNonStreamIntoSse(json, requestedModel, writeEvent);
-      } else {
-        await bridgeOpenaiStreamToAnthropic(up.body, writeEvent, log);
-      }
-    } catch (err) {
-      log(`[openbridge] stream bridge failed: ${err.message}`);
-      writeEvent('error', { type: 'error', error: { type: 'api_error', message: `Upstream stream error: ${err.message}` } });
-      writeEvent('message_stop', { type: 'message_stop' });
+    if (!next) break;
+    // Heal a stale per-session pin (e.g. an old opencode-go haiku entry) so
+    // resuming that session works immediately.
+    if (sessionId) {
+      saveSessionModelSelection(opts, {
+        sessionId,
+        provider: next.provider,
+        modelId: next.modelId,
+        model: servedModelId(next.provider, next.modelId),
+      });
     }
-    timeout.settled(); // response fully consumed — no pending timer at exit
+    current = next;
+  }
+
+  if (res.headersSent) {
     if (!res.writableEnded) res.end();
     return;
   }
-
-  let json;
-  if (up.body) {
-    json = await up.json().catch(() => null);
-  } else {
-    json = safeParseJson(await up.text().catch(() => ''));
-  }
-  timeout.settled();
-  if (!json) {
-    sendAnthropicError(res, 502, 'api_error', 'OpenBridge: upstream returned a non-JSON response');
+  const finalStatus = lastOutcome?.status || 502;
+  const freeTraffic =
+    routeIsFreeOpencode(current.provider, current.modelId, providers.get(current.provider)) ||
+    routeIsFreeOpencode(route.provider, route.modelId, providers.get(route.provider));
+  if ((isBackground || freeTraffic) && lastOutcome && (lastOutcome.authFailure || isCredentialRejected(lastOutcome.status))) {
+    // Never surface a raw 401 for free/background traffic.
+    sendAnthropicError(
+      res,
+      502,
+      'api_error',
+      withFreeTierHint(`OpenBridge: no working provider for this request (${lastOutcome.message || 'credentials rejected'}).`, ''),
+    );
     return;
   }
-  res.writeHead(200, JSON_HDR);
-  res.end(JSON.stringify(openaiToAnthropic(json, requestedModel)));
+  sendAnthropicError(
+    res,
+    finalStatus,
+    lastOutcome?.type || statusToErrorType(finalStatus),
+    lastOutcome?.message || 'OpenBridge: upstream request failed',
+  );
 }
 
 function shutdown(server, sockets) {
@@ -2157,9 +2354,14 @@ export function startProxy(opts) {
     throw new Error(`OpenBridge: default provider "${defaultRoute.provider}" is not in the provider registry`);
   }
 
-  // One clear stderr hint per provider on 401/403 — never spammy.
+  // One clear stderr hint per provider on 401/403 — never spammy, and never
+  // while Claude Code's TUI owns the terminal (setQuiet(true) at spawn time):
+  // a background auth failure must fail over silently instead of corrupting
+  // the input bar.
+  const quietState = { on: false };
   const warnedProviders = new Set();
   const warnAuthOnce = (pid) => {
+    if (quietState.on) return;
     const id = pid || defaultRoute.provider;
     if (warnedProviders.has(id)) return;
     warnedProviders.add(id);
@@ -2169,6 +2371,10 @@ export function startProxy(opts) {
         `or switch connections with \`openbridge --provider <name> claude\` (see \`openbridge --list\`).`,
     );
   };
+
+  // Providers whose credentials were rejected in THIS process. Process-scoped
+  // on purpose: a refreshed key works immediately on the next launch.
+  const invalidProviders = new Set();
 
   // Legacy single-provider callers pass bare model ids; tag them with the
   // synthesized provider so discovery ids and routing agree.
@@ -2227,6 +2433,7 @@ export function startProxy(opts) {
     rememberSessionModel: opts?.rememberSessionModel,
     readSessionModel: opts?.readSessionModel,
     resumeSessionId: opts?.resumeSessionId || opts?.sessionId || null,
+    invalidProviders,
   };
 
   const server = http.createServer((req, res) => {
@@ -2255,6 +2462,13 @@ export function startProxy(opts) {
       resolve({
         server,
         port,
+        /**
+         * Silence proxy-owned stderr output. bin/cli.js calls setQuiet(true)
+         * once an interactive claude TUI owns the terminal.
+         */
+        setQuiet(flag) {
+          quietState.on = Boolean(flag);
+        },
         close: async () => {
           closeServe();
           await shutdown(server, sockets);

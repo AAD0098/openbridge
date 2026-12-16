@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="ob-icon-title ob-icon-desc">
+  <title id="ob-icon-title">openbridge icon</title>
+  <desc id="ob-icon-desc">A rounded midnight square containing an emerald bridge arch, a white deck and a terracotta node at the apex.</desc>
+  <defs>
+    <linearGradient id="ob-icon-arch" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#10B981"/>
+      <stop offset="0.5" stop-color="#38BDF8"/>
+      <stop offset="1" stop-color="#10B981"/>
+    </linearGradient>
+    <radialGradient id="ob-icon-glow" cx="0.5" cy="0.42" r="0.62">
+      <stop offset="0" stop-color="#10B981" stop-opacity="0.3"/>
+      <stop offset="1" stop-color="#10B981" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect x="8" y="8" width="496" height="496" rx="112" fill="#0B0F19"/>
+  <rect x="9" y="9" width="494" height="494" rx="111" fill="none" stroke="#1E293B" stroke-width="2"/>
+  <ellipse cx="256" cy="250" rx="220" ry="190" fill="url(#ob-icon-glow)"/>
+
+  <path d="M104 344 Q256 132 408 344" fill="none" stroke="url(#ob-icon-arch)" stroke-width="30" stroke-linecap="round"/>
+  <path d="M70 352 H442" fill="none" stroke="#F8FAFC" stroke-width="16" stroke-linecap="round"/>
+  <path d="M104 344 V432 M408 344 V432" fill="none" stroke="#10B981" stroke-width="18" stroke-linecap="round"/>
+  <path d="M256 238 V352" fill="none" stroke="#38BDF8" stroke-width="4" stroke-linecap="round" opacity="0.45"/>
+
+  <circle cx="256" cy="238" r="18" fill="#D97757"/>
+  <circle cx="256" cy="238" r="30" fill="#D97757" opacity="0.18"/>
+  <circle cx="256" cy="352" r="9" fill="#38BDF8"/>
+</svg>

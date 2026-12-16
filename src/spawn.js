@@ -56,23 +56,33 @@ function splitMeta(options = {}, meta = {}) {
   return { env, platform };
 }
 
+/**
+ * Never let a caller re-enable `shell`: mixing an args array with shell:true is
+ * exactly what triggers Node's DEP0190 warning (and its injection hazard).
+ */
+function withoutShell(options = {}) {
+  const { shell: _shell, ...rest } = options;
+  return rest;
+}
+
 export function spawnSafe(binary, args = [], options = {}, meta = {}) {
   const { env, platform } = splitMeta(options, meta);
   const spawnImpl = meta.spawnImpl || spawn;
   const exe = resolveExecutablePath(binary, platform);
+  const base = withoutShell(options);
   if (platform === 'win32' && /\.(cmd|bat)$/i.test(String(exe))) {
     const invocation = buildCmdInvocation(exe, args, env);
     return spawnImpl(invocation.file, invocation.args, {
-      ...options,
+      ...base,
       shell: false,
       windowsVerbatimArguments: true,
-      windowsHide: options.windowsHide ?? true,
+      windowsHide: base.windowsHide ?? true,
     });
   }
   return spawnImpl(exe, args, {
-    ...options,
+    ...base,
     shell: false,
-    ...(platform === 'win32' ? { windowsHide: options.windowsHide ?? true } : {}),
+    ...(platform === 'win32' ? { windowsHide: base.windowsHide ?? true } : {}),
   });
 }
 
@@ -80,18 +90,19 @@ export function spawnSyncSafe(binary, args = [], options = {}, meta = {}) {
   const { env, platform } = splitMeta(options, meta);
   const spawnSyncImpl = meta.spawnSyncImpl || spawnSync;
   const exe = resolveExecutablePath(binary, platform);
+  const base = withoutShell(options);
   if (platform === 'win32' && /\.(cmd|bat)$/i.test(String(exe))) {
     const invocation = buildCmdInvocation(exe, args, env);
     return spawnSyncImpl(invocation.file, invocation.args, {
-      ...options,
+      ...base,
       shell: false,
       windowsVerbatimArguments: true,
-      windowsHide: options.windowsHide ?? true,
+      windowsHide: base.windowsHide ?? true,
     });
   }
   return spawnSyncImpl(exe, args, {
-    ...options,
+    ...base,
     shell: false,
-    ...(platform === 'win32' ? { windowsHide: options.windowsHide ?? true } : {}),
+    ...(platform === 'win32' ? { windowsHide: base.windowsHide ?? true } : {}),
   });
 }

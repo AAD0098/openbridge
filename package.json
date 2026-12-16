@@ -1,7 +1,7 @@
 {
   "name": "openbridge",
   "version": "0.1.0",
-  "description": "Zero-config bridge: run Claude Code on your local OpenCode models (including free OpenCode Zen models).",
+  "description": "Zero-config gateway that runs Claude Code on your local OpenCode models, with live /model switching, per-session memory and silent provider failover.",
   "type": "module",
   "bin": {
     "openbridge": "./bin/cli.js"
@@ -14,30 +14,45 @@
     "./proxy": "./src/proxy.js"
   },
   "files": [
-    "bin",
-    "src",
+    "bin/",
+    "src/",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
     "test": "node --test",
     "start": "node bin/cli.js claude",
-    "list": "node bin/cli.js --list"
+    "list": "node bin/cli.js --list",
+    "lint:syntax": "node --check bin/cli.js && node --check src/opencode.js && node --check src/proxy.js && node --check src/runner.js && node --check src/spawn.js && node --check src/ui.js && node --check src/version.js",
+    "pack:check": "npm pack --dry-run",
+    "prepublishOnly": "npm run lint:syntax && npm test"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=20.0.0"
   },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/d-kavinraja/openbridge.git"
+  },
+  "homepage": "https://d-kavinraja.github.io/openbridge/",
+  "bugs": {
+    "url": "https://github.com/d-kavinraja/openbridge/issues"
+  },
+  "author": "d-kavinraja (https://github.com/d-kavinraja)",
   "keywords": [
     "claude-code",
+    "claude",
+    "anthropic",
     "opencode",
     "opencode-zen",
-    "anthropic",
-    "openai",
+    "gateway",
     "proxy",
     "bridge",
-    "cli",
+    "openai-compatible",
     "llm",
-    "coding-agent"
+    "coding-agent",
+    "cli",
+    "developer-tools"
   ],
   "license": "MIT",
   "publishConfig": {

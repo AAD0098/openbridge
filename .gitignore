@@ -19,11 +19,17 @@ tmp/
 *.tmp
 *.temp
 coverage/
+*.tgz
 
 # Local openbridge debug captures (machine-specific paths/output)
 .ob-err.txt
 .tmp-paths.txt
 docs/verification.md
+
+# Editor junk
+.idea/
+*.swp
+*.swo
 
 # OS junk
 .DS_Store

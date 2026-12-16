@@ -1889,12 +1889,24 @@ export function anthropicPromptText(body) {
   const messages = Array.isArray(body?.messages) ? body.messages : [];
   const lastUser = [...messages].reverse().find((m) => m?.role === 'user');
   const blocks = Array.isArray(lastUser?.content) ? lastUser.content : null;
-  if (!blocks) return typeof lastUser?.content === 'string' ? lastUser.content : '';
-  return blocks
-    .map((b) => (b && b.type === 'text' ? b.text || '' : b && b.type === 'tool_result' ? '[tool result]' : ''))
-    .filter(Boolean)
-    .join('\n')
-    .trim();
+  const userText = !blocks
+    ? typeof lastUser?.content === 'string'
+      ? lastUser.content
+      : ''
+    : blocks
+        .map((b) => (b && b.type === 'text' ? b.text || '' : b && b.type === 'tool_result' ? '[tool result]' : ''))
+        .filter(Boolean)
+        .join('\n')
+        .trim();
+  const system = Array.isArray(body?.system)
+    ? body.system
+        .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+        .map((b) => b.text)
+        .join('\n\n')
+    : typeof body?.system === 'string'
+      ? body.system
+      : '';
+  return [system, userText].filter(Boolean).join('\n\n').trim();
 }
 
 /** Flatten an opencode serve message item into its text parts. */
@@ -1920,7 +1932,9 @@ export function serveMessageText(item) {
  * Has this assistant message actually finished streaming? `opencode serve`
  * appends the message as soon as the first token lands and keeps growing it,
  * so reading it too early yields a mid-word truncation. Only an explicit
- * completion marker (time.completed / finish reason / completed state) counts.
+ * completion marker (time.completed / finish reason / completed state) counts;
+ * a generic `status: "idle"` is not a message-level completion marker (the
+ * session-level idle check lives in serveChat).
  */
 export function serveMessageComplete(item) {
   if (!item) return false;
@@ -1931,14 +1945,15 @@ export function serveMessageComplete(item) {
     if (info[key]) return true;
   }
   const status = info.state?.status || info.status;
-  return status === 'completed' || status === 'complete' || status === 'idle';
+  return status === 'completed' || status === 'complete';
 }
 
 /**
  * Layer 2: drive the request through the local `opencode serve` session API.
  * Creates a temporary session, pins the model, asks, then polls until the
- * assistant message reports explicit completion (or the timeout expires) so
- * the bridged answer is never a truncated fragment.
+ * LAST assistant message reports explicit completion (time.completed / finish
+ * reason) AND the session itself is idle. A timeout throws: a partial
+ * fragment is never returned as if it were the answer.
  */
 export async function serveChat({
   server,
@@ -1979,6 +1994,17 @@ export async function serveChat({
     });
   }
 
+  const BUSY_STATUSES = new Set(['busy', 'running', 'working', 'pending', 'queued', 'streaming']);
+  // The status endpoint is optional: when a deployment does not expose it the
+  // message-level completion marker is authoritative.
+  const sessionBusy = async () => {
+    const info = await call('GET', `/api/session/${sessionId}`);
+    if (!info.ok || !info.json) return false;
+    const data = info.json.data || info.json;
+    const status = String(data?.status || data?.info?.status || data?.state?.status || '').toLowerCase();
+    return BUSY_STATUSES.has(status);
+  };
+
   try {
     // Model.Ref is { id, providerID }.
     const pinned = await call('POST', `/api/session/${sessionId}/model`, { model: { id: modelId, providerID } });
@@ -1994,29 +2020,33 @@ export async function serveChat({
     }
 
     const deadline = Date.now() + timeoutMs;
-    let best = null;
+    let lastText = '';
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, pollMs));
       const listed = await call('GET', `/api/session/${sessionId}/message`);
       const items = Array.isArray(listed.json?.data) ? listed.json.data : [];
+      // Only the LAST assistant message can be the final answer: earlier
+      // assistant steps may already be complete while the run continues.
+      let lastAssistant = null;
       for (let i = items.length - 1; i >= 0; i -= 1) {
         const item = items[i];
         const role = item?.role || item?.info?.role || item?.type;
         if (role !== 'assistant') continue;
-        const text = serveMessageText(item);
-        if (!text) break;
-        const resolved = { text, modelId: item.model?.id || item.info?.model?.id || modelId, sessionId };
-        best = resolved;
-        if (serveMessageComplete(item)) return resolved;
-        // Not finished: keep polling for the rest of the message.
+        lastAssistant = item;
         break;
       }
+      if (!lastAssistant) continue;
+      const textOut = serveMessageText(lastAssistant);
+      if (textOut) lastText = textOut;
+      if (!serveMessageComplete(lastAssistant)) continue;
+      if (await sessionBusy()) continue;
+      if (!textOut) continue; // completed tool-only step: the answer may still follow
+      return { text: textOut, modelId: lastAssistant.model?.id || lastAssistant.info?.model?.id || modelId, sessionId };
     }
-    if (best) {
-      log('[openbridge] opencode serve did not signal completion before the timeout; returning the last full message');
-      return best;
-    }
-    throw new OpenBridgeError('opencode serve did not answer before the timeout', { code: 'SERVE_TIMEOUT' });
+    throw new OpenBridgeError('opencode serve did not answer before the timeout', {
+      code: 'SERVE_TIMEOUT',
+      hint: lastText ? `last partial message: ${lastText.slice(0, 120)}` : undefined,
+    });
   } finally {
     // Best-effort cleanup of the temporary session.
     call('DELETE', `/api/session/${sessionId}`).catch(() => {});

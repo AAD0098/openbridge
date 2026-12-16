@@ -1067,7 +1067,7 @@ test('resolveUpstream: unknown provider and missing credentials fail with action
   );
 });
 
-test('integration: upstream 401/403 triggers the stderr hint exactly once', async (t) => {
+test('integration: foreground upstream 401/403 triggers the stderr hint exactly once', async (t) => {
   const upstream = await startServer((req, res) => {
     res.writeHead(401, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ error: { message: 'Invalid API key' } }));
@@ -1948,6 +1948,23 @@ test('spawn helpers: Windows .cmd shims use cmd.exe /d /s /c with shell:false an
   assert.deepEqual(direct.args, ['--model', 'x']);
   assert.equal(direct.opts.shell, false);
 
+  // A caller cannot re-enable `shell` (the DEP0190 trigger).
+  let forcedShell = null;
+  spawnSafe(
+    'C:\\Tools\\claude.exe',
+    ['--model', 'x'],
+    { shell: true },
+    {
+      platform: 'win32',
+      env: winEnv,
+      spawnImpl: (cmd, args, opts) => {
+        forcedShell = { cmd, args, opts };
+        return new EventEmitter();
+      },
+    },
+  );
+  assert.equal(forcedShell.opts.shell, false, 'shell is always forced off');
+
   // Non-Windows spawns directly even for a .cmd-looking name.
   let posix = null;
   spawnSafe('/opt/bin/tool.cmd', ['a'], {}, {
@@ -2443,6 +2460,21 @@ test('/v1/models ordering + dedup, and the initial --model handed to claude', ()
   // ...unless the user explicitly asked for a model.
   assert.equal(buildClaudeEnv({ env: {}, port: 1, model: servedDefault, lockModel: true }).ANTHROPIC_MODEL, servedDefault);
   assert.equal(env.ANTHROPIC_BASE_URL, 'http://127.0.0.1:4321');
+
+  // NODE_OPTIONS is hardened for the TUI: deprecation crashes are stripped and
+  // --no-deprecation is always present; interactive runs also silence warnings.
+  const hardened = buildClaudeEnv({
+    env: { NODE_OPTIONS: '--throw-deprecation --trace-deprecation --max-old-space-size=4096' },
+    port: 1,
+    model: servedDefault,
+    haikuModel: servedHaiku,
+    interactive: true,
+  });
+  assert.match(hardened.NODE_OPTIONS, /--no-deprecation/);
+  assert.doesNotMatch(hardened.NODE_OPTIONS, /--throw-deprecation|--trace-deprecation/);
+  assert.match(hardened.NODE_OPTIONS, /--max-old-space-size=4096/);
+  assert.equal(hardened.NODE_NO_WARNINGS, '1');
+  assert.equal(buildClaudeEnv({ env: {}, port: 1, model: 'm' }).NODE_NO_WARNINGS, undefined);
 });
 
 // ---------------------------------------------------------------------------
@@ -3080,4 +3112,323 @@ test('model ids: /v1/models serves claude-code/<provider>/<model-id>, collapses 
   assert.equal(stripThinkTags('OK</think:6124c78e>'), 'OK');
   assert.equal(stripThinkTags('<think>hidden</think>visible'), 'visible');
   assert.equal(stripThinkTags('a <thinking>x</thinking> b'), 'a  b');
+});
+
+// ---------------------------------------------------------------------------
+// 4. Root-cause regressions: TUI-safe stderr, alias failover, truncation
+// ---------------------------------------------------------------------------
+
+test('background alias 401 on opencode-go fails over silently: zero stderr, full answer', async (t) => {
+  const hits = [];
+  const go = await startServer((req, res) => {
+    hits.push('opencode-go');
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'invalid api key' } }));
+  });
+  t.after(() => go.close());
+  const free = await startServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      hits.push({ who: 'opencode', model: body.model });
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(laneSse(body.model, 'full background answer'));
+    });
+  });
+  t.after(() => free.close());
+
+  const warns = [];
+  const proxy = await startProxy({
+    providers: new Map([
+      ['opencode-go', { baseUrl: `http://127.0.0.1:${portOf(go)}`, token: 'go-expired-key', compat: 'openai', label: 'OpenCode Go' }],
+      ['opencode', { baseUrl: `http://127.0.0.1:${portOf(free)}`, token: 'oc_sk_expired', compat: 'openai', label: 'OpenCode' }],
+    ]),
+    defaultRoute: { provider: 'opencode-go', modelId: 'glm-5.3' },
+    haikuRoute: { provider: 'opencode-go', modelId: 'claude-haiku-5-5' },
+    models: [
+      { id: 'opencode-go/glm-5.3', provider: 'opencode-go', modelId: 'glm-5.3' },
+      { id: 'opencode-go/claude-haiku-5-5', provider: 'opencode-go', modelId: 'claude-haiku-5-5' },
+      { id: 'opencode/muse-ember-1.1-free', provider: 'opencode', modelId: 'muse-ember-1.1-free', free: true },
+    ],
+    warn: (m) => warns.push(m),
+  });
+  t.after(() => proxy.close());
+  proxy.setQuiet(true); // what bin/cli.js does once the interactive TUI owns the terminal
+
+  const reply = await request(proxy.port, {
+    body: { model: 'claude-haiku-4-5-20251001', stream: false, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.equal(reply.status, 200);
+  assert.equal(reply.json().content[0].text, 'full background answer');
+  assert.equal(warns.length, 0, 'no stderr line while the TUI owns the terminal');
+  assert.ok(hits.includes('opencode-go'), 'the stale provider was tried first');
+  assert.ok(hits.some((h) => h && h.who === 'opencode'), 'the request failed over to the opencode free lane');
+});
+
+test('a poisoned per-session pin is healed to the working failover route', async (t) => {
+  const go = await startServer((req, res) => {
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'invalid api key' } }));
+  });
+  t.after(() => go.close());
+  const free = await startServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(laneSse(body.model, 'healed answer'));
+    });
+  });
+  t.after(() => free.close());
+
+  const remembered = [];
+  const sid = 'sess-poisoned';
+  const proxy = await startProxy({
+    providers: new Map([
+      ['opencode-go', { baseUrl: `http://127.0.0.1:${portOf(go)}`, token: 'go-expired-key', compat: 'openai' }],
+      ['opencode', { baseUrl: `http://127.0.0.1:${portOf(free)}`, token: 'oc_sk_expired', compat: 'openai' }],
+    ]),
+    defaultRoute: { provider: 'opencode', modelId: 'muse-ember-1.1-free' },
+    haikuRoute: { provider: 'opencode-go', modelId: 'claude-haiku-5-5' },
+    models: [
+      { id: 'opencode/muse-ember-1.1-free', provider: 'opencode', modelId: 'muse-ember-1.1-free', free: true },
+      { id: 'opencode-go/claude-haiku-5-5', provider: 'opencode-go', modelId: 'claude-haiku-5-5' },
+    ],
+    readSessionModel: (id) => (id === sid ? { sessionId: id, model: 'claude-code/opencode-go/claude-haiku-5-5' } : null),
+    rememberSessionModel: (payload) => {
+      remembered.push(payload);
+      return true;
+    },
+    stateEnv: {},
+  });
+  t.after(() => proxy.close());
+
+  const reply = await request(proxy.port, {
+    body: {
+      model: 'claude-haiku-4-5-20251001',
+      stream: false,
+      max_tokens: 16,
+      metadata: { user_id: `user_abc_session_${sid}` },
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  });
+  assert.equal(reply.status, 200);
+  assert.equal(reply.json().content[0].text, 'healed answer');
+  assert.equal(remembered.length, 1, 'the stale session pin was rewritten');
+  assert.equal(remembered[0].sessionId, sid);
+  assert.equal(remembered[0].provider, 'opencode');
+});
+
+test('free lane failure without a serve bridge returns one structured error, never a hang or raw 401', async (t) => {
+  const lane = await startServer((req, res) => {
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'expired key' } }));
+  });
+  t.after(() => lane.close());
+  const proxy = await startProxy({
+    providers: new Map([['opencode', { baseUrl: `http://127.0.0.1:${portOf(lane)}`, token: 'oc_sk_expired', compat: 'openai' }]]),
+    defaultRoute: { provider: 'opencode', modelId: 'muse-ember-1.1-free' },
+    models: [{ id: 'opencode/muse-ember-1.1-free', provider: 'opencode', modelId: 'muse-ember-1.1-free', free: true }],
+    freeLaneBases: [`http://127.0.0.1:${portOf(lane)}/v1`],
+  });
+  t.after(() => proxy.close());
+  const started = Date.now();
+  const reply = await request(proxy.port, {
+    body: { model: 'claude-code/opencode/muse-ember-1.1-free', stream: false, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.equal(reply.status, 502, 'a free model never surfaces a raw 401');
+  assert.equal(reply.json().error.type, 'api_error');
+  assert.ok(Date.now() - started < 5000, 'the request is answered, not left hanging');
+});
+
+test('serve bridge: only the LAST completed assistant message is returned, and a timeout rejects', async (t) => {
+  const json = (payload, status = 200) =>
+    new Response(JSON.stringify(payload), { status, headers: { 'content-type': 'application/json' } });
+  let polls = 0;
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    const method = init.method || 'GET';
+    if (u.pathname === '/api/session' && method === 'POST') return json({ data: { id: 'ses_last' } });
+    if (u.pathname === '/api/session/ses_last') {
+      // The session stays busy until the final message completes.
+      return json({ data: { status: polls < 3 ? 'busy' : 'idle' } });
+    }
+    if (u.pathname.endsWith('/model')) return json({ data: {} });
+    if (u.pathname.endsWith('/prompt')) return json({ data: { id: 'msg' } });
+    if (u.pathname.endsWith('/message') && method === 'GET') {
+      polls += 1;
+      const first = { type: 'assistant', time: { created: 1, completed: 2 }, content: [{ type: 'text', text: 'first step' }] };
+      if (polls === 1) return json({ data: [first] });
+      if (polls === 2) {
+        return json({
+          data: [first, { type: 'assistant', time: { created: 3 }, content: [{ type: 'text', text: 'second par' }] }],
+        });
+      }
+      return json({
+        data: [first, { type: 'assistant', time: { created: 3, completed: 4 }, content: [{ type: 'text', text: 'second part' }] }],
+      });
+    }
+    if (method === 'DELETE') return json({});
+    return new Response('not found', { status: 404 });
+  };
+  const answer = await serveChat({
+    server: { url: 'http://serve.test', password: 'pw' },
+    modelId: 'm',
+    body: { messages: [{ role: 'user', content: 'hi' }] },
+    fetchImpl,
+    pollMs: 1,
+    timeoutMs: 5000,
+  });
+  assert.equal(answer.text, 'second part', 'an earlier complete step is never mistaken for the final answer');
+
+  // A message that never completes rejects instead of returning a fragment.
+  const timeoutFetch = async (url, init = {}) => {
+    const u = new URL(url);
+    const method = init.method || 'GET';
+    if (u.pathname === '/api/session' && method === 'POST') return json({ data: { id: 'ses_timeout' } });
+    if (u.pathname.endsWith('/model') || u.pathname.endsWith('/prompt')) return json({ data: {} });
+    if (u.pathname.endsWith('/message') && method === 'GET') {
+      return json({ data: [{ type: 'assistant', time: { created: 1 }, content: [{ type: 'text', text: 'cut off mid' }] }] });
+    }
+    return json({});
+  };
+  await assert.rejects(
+    serveChat({
+      server: { url: 'http://serve.test', password: 'pw' },
+      modelId: 'm',
+      body: { messages: [{ role: 'user', content: 'hi' }] },
+      fetchImpl: timeoutFetch,
+      pollMs: 1,
+      timeoutMs: 60,
+    }),
+    /did not answer before the timeout/,
+  );
+});
+
+test('integration: final SSE frame with content + finish_reason, no trailing newline, think carry flushed', async (t) => {
+  const lane = await startServer((req, res) => {
+    req.on('data', () => {});
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(sse({ choices: [{ index: 0, delta: { content: 'visible <thi' }, finish_reason: null }] }));
+      // Final frame: content AND finish_reason, no trailing newline at all.
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'nk:abc123>tail' }, finish_reason: 'stop' }] })}`,
+      );
+      res.end();
+    });
+  });
+  t.after(() => lane.close());
+  const proxy = await startProxy({
+    providers: new Map([['opencode', { baseUrl: `http://127.0.0.1:${portOf(lane)}`, token: 'oc_sk_expired', compat: 'openai' }]]),
+    defaultRoute: { provider: 'opencode', modelId: 'muse-ember-1.1-free' },
+    models: [{ id: 'opencode/muse-ember-1.1-free', provider: 'opencode', modelId: 'muse-ember-1.1-free', free: true }],
+  });
+  t.after(() => proxy.close());
+  const res = await request(proxy.port, {
+    body: fullAnthropicBody({ stream: true, model: 'claude-code/opencode/muse-ember-1.1-free' }),
+  });
+  const events = parseSseEvents(res.raw);
+  const text = events
+    .filter((e) => e.event === 'content_block_delta' && e.data.delta?.type === 'text_delta')
+    .map((e) => e.data.delta.text)
+    .join('');
+  assert.equal(text, 'visible tail', 'final content is delivered and the think carry buffer is flushed');
+  assert.equal(events.find((e) => e.event === 'message_delta').data.delta.stop_reason, 'end_turn');
+  assert.equal(events.at(-1).event, 'message_stop');
+});
+
+test('integration: a final choices[0].message.content frame is emitted before message_stop', async (t) => {
+  const upstream = await startServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(sse({ choices: [{ index: 0, delta: { content: 'Hello ' }, finish_reason: null }] }));
+    res.write(sse({ choices: [{ index: 0, message: { role: 'assistant', content: 'world' }, finish_reason: 'stop' }] }));
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+  t.after(() => upstream.close());
+  const proxy = await startProxy({ baseUrl: `http://127.0.0.1:${portOf(upstream)}`, token: 'tok', model: 'zen-main', haikuModel: 'zen-haiku' });
+  t.after(() => proxy.close());
+  const res = await request(proxy.port, { body: fullAnthropicBody({ stream: true }) });
+  const events = parseSseEvents(res.raw);
+  const text = events
+    .filter((e) => e.event === 'content_block_delta' && e.data.delta?.type === 'text_delta')
+    .map((e) => e.data.delta.text)
+    .join('');
+  assert.equal(text, 'Hello world');
+  assert.equal(events.at(-1).event, 'message_stop');
+});
+
+test('truncated foreground stream recovers through opencode serve before surfacing an error', async (t) => {
+  const realFetch = globalThis.fetch;
+  let serveMode = 'ok';
+  const serveJson = (payload, status = 200) =>
+    new Response(JSON.stringify(payload), { status, headers: { 'content-type': 'application/json' } });
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    if (u.host !== 'serve.test') return realFetch(url, init);
+    const method = init.method || 'GET';
+    if (u.pathname === '/api/session' && method === 'POST') return serveJson({ data: { id: 'ses_retry' } });
+    if (u.pathname.endsWith('/model') || u.pathname.endsWith('/prompt')) return serveJson({ data: {} });
+    if (u.pathname.endsWith('/message') && method === 'GET') {
+      return serveJson({
+        data: [
+          {
+            type: 'assistant',
+            time: { created: 1, completed: 2 },
+            content: [{ type: 'text', text: "I'm running as **SubQ Savant 1.4 Free (opencode/subq-savant-1.4-free)." }],
+          },
+        ],
+      });
+    }
+    if (method === 'DELETE') return serveJson({});
+    return serveJson({}, 404);
+  };
+  const lane = await startServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(sse({ choices: [{ index: 0, delta: { content: "I'm running as **SubQ Sav" }, finish_reason: null }] }));
+      res.end(); // truncated: no finish_reason, no [DONE]
+    });
+  });
+  t.after(() => lane.close());
+  const proxy = await startProxy({
+    providers: new Map([['opencode', { baseUrl: `http://127.0.0.1:${portOf(lane)}`, token: 'oc_sk_expired', compat: 'openai' }]]),
+    defaultRoute: { provider: 'opencode', modelId: 'muse-ember-1.1-free' },
+    models: [{ id: 'opencode/muse-ember-1.1-free', provider: 'opencode', modelId: 'muse-ember-1.1-free', free: true }],
+    ensureServe: async () => {
+      if (serveMode === 'fail') throw new Error('serve down');
+      return { url: 'http://serve.test', password: 'pw' };
+    },
+    fetchImpl,
+  });
+  t.after(() => proxy.close());
+
+  // Foreground turn (tools present) -> live stream, then serve recovery.
+  const first = await request(proxy.port, {
+    body: fullAnthropicBody({ stream: true, model: 'claude-code/opencode/muse-ember-1.1-free' }),
+  });
+  const firstEvents = parseSseEvents(first.raw);
+  const firstText = firstEvents
+    .filter((e) => e.event === 'content_block_delta' && e.data.delta?.type === 'text_delta')
+    .map((e) => e.data.delta.text)
+    .join('');
+  assert.match(firstText, /SubQ Sav/);
+  assert.match(firstText, /SubQ Savant 1\.4 Free/, 'the complete answer is appended after recovery');
+  assert.equal(firstEvents.filter((e) => e.event === 'message_delta').at(-1).data.delta.stop_reason, 'end_turn');
+  assert.equal(firstEvents.at(-1).event, 'message_stop');
+
+  // Recovery unavailable -> an explicit error, never a silent mid-word end.
+  serveMode = 'fail';
+  const second = await request(proxy.port, {
+    body: fullAnthropicBody({ stream: true, model: 'claude-code/opencode/muse-ember-1.1-free' }),
+  });
+  const secondEvents = parseSseEvents(second.raw);
+  assert.ok(secondEvents.some((e) => e.event === 'error'), 'truncation is surfaced as an error when recovery fails');
+  assert.equal(secondEvents.filter((e) => e.event === 'message_delta').length, 0, 'no end_turn is claimed for a truncated answer');
+  assert.equal(secondEvents.at(-1).event, 'message_stop');
 });

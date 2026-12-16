@@ -252,7 +252,15 @@ export function createClaudeSettingsGuard({
  * would override the user's /model choice every time a session is resumed.
  * It is only pinned when the user passed openbridge -m/--model explicitly.
  */
-export function buildClaudeEnv({ env = process.env, port, token = 'openbridge-local', model, haikuModel, lockModel = false } = {}) {
+export function buildClaudeEnv({
+  env = process.env,
+  port,
+  token = 'openbridge-local',
+  model,
+  haikuModel,
+  lockModel = false,
+  interactive = false,
+} = {}) {
   const e = { ...env };
   e.ANTHROPIC_BASE_URL = `http://127.0.0.1:${port}`;
   e.ANTHROPIC_AUTH_TOKEN = token;
@@ -272,11 +280,21 @@ export function buildClaudeEnv({ env = process.env, port, token = 'openbridge-lo
   delete e.ANTHROPIC_API_KEY;
   delete e.ANTHROPIC_CUSTOM_HEADERS;
   // Keep the child's stderr clean: a DEP0190/DEP0040 warning printed by claude
-  // or one of its dependencies corrupts the TUI. Preserve any user NODE_OPTIONS.
-  const nodeOptions = String(e.NODE_OPTIONS || '').trim();
+  // or one of its dependencies corrupts the TUI. Preserve any user NODE_OPTIONS
+  // but drop flags that would turn a deprecation into a crash/trace, and make
+  // sure --no-deprecation is present.
+  const nodeOptions = String(e.NODE_OPTIONS || '')
+    .split(/\s+/)
+    .filter(Boolean)
+    .filter((f) => !/^--(throw|trace)-deprecation$/.test(f))
+    .join(' ');
   if (!/(^|\s)--no-deprecation(\s|$)/.test(nodeOptions)) {
     e.NODE_OPTIONS = nodeOptions ? `--no-deprecation ${nodeOptions}` : '--no-deprecation';
+  } else {
+    e.NODE_OPTIONS = nodeOptions;
   }
+  // An interactive TUI must never receive *any* warning line on stderr.
+  if (interactive) e.NODE_NO_WARNINGS = '1';
   return e;
 }
 

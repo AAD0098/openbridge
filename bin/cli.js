@@ -639,10 +639,14 @@ async function main() {
     lockModel: explicitModel,
     model: servedDefault,
     haikuModel: servedHaiku,
+    interactive,
   });
 
   detachSignals();
   ui.cleanup();
+  // Once claude owns an interactive TTY, proxy-owned stderr output is off:
+  // a background auth failure must fail over silently, never redraw the TUI.
+  if (interactive && !verbose) proxy.setQuiet?.(true);
   claudeOwnsTerminal = true;
   let code;
   try {
