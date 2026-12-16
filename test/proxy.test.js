@@ -5,7 +5,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import { access, chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
@@ -3434,4 +3434,363 @@ test('truncated foreground stream recovers through opencode serve before surfaci
   assert.ok(secondEvents.some((e) => e.event === 'error'), 'truncation is surfaced as an error when recovery fails');
   assert.equal(secondEvents.filter((e) => e.event === 'message_delta').length, 0, 'no end_turn is claimed for a truncated answer');
   assert.equal(secondEvents.at(-1).event, 'message_stop');
+});
+
+test('concurrent multi-session isolation: parallel proxies, background helper calls, and interleaved resume', async (t) => {
+  const cacheHome = await mkdtemp(join(tmpdir(), 'ob-concurrent-'));
+  t.after(() => rm(cacheHome, { recursive: true, force: true }));
+  const stateEnv = { XDG_CACHE_HOME: cacheHome };
+
+  const servedDefault = 'claude-code/opencode/big-pickle';
+  const servedHaiku = 'claude-code/opencode/mimo-v2.6-flash-free';
+  const servedB = 'claude-code/openrouter/deepseek/deepseek-chat';
+  const servedC = 'claude-code/google/gemini-2.5-pro';
+  const tools = [{ name: 'Read', description: 'Read a file', input_schema: { type: 'object', properties: {} } }];
+
+  const hits = [];
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    const body = init.body ? JSON.parse(init.body) : {};
+    hits.push({ host: u.host, model: body.model, sessionHeader: init.headers?.['x-opencode-session'] || null });
+    if (u.host === 'zen.example') {
+      return new Response(laneSse(body.model, `zen:${body.model}`), {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    }
+    return new Response(
+      JSON.stringify({
+        id: 'chatcmpl-multi',
+        model: body.model,
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: `${u.host}:${body.model}` } }],
+        usage: {},
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  };
+
+  const providers = () =>
+    new Map([
+      ['opencode', { baseUrl: 'https://zen.example/v1', token: 'oc_sk_x', compat: 'openai' }],
+      ['openrouter', { baseUrl: 'https://openrouter.example/v1', token: 'or-key', compat: 'openai' }],
+      ['google', { baseUrl: 'https://google.example/v1', token: 'goog-key', compat: 'openai' }],
+    ]);
+  const catalog = [
+    { id: 'opencode/big-pickle', provider: 'opencode', modelId: 'big-pickle', free: true },
+    { id: 'opencode/mimo-v2.6-flash-free', provider: 'opencode', modelId: 'mimo-v2.6-flash-free', free: true },
+    { id: 'openrouter/deepseek/deepseek-chat', provider: 'openrouter', modelId: 'deepseek/deepseek-chat' },
+    { id: 'google/gemini-2.5-pro', provider: 'google', modelId: 'gemini-2.5-pro' },
+  ];
+  const launch = (opts = {}) =>
+    startProxy({
+      providers: providers(),
+      defaultRoute: { provider: 'opencode', modelId: 'big-pickle' },
+      haikuRoute: { provider: 'opencode', modelId: 'mimo-v2.6-flash-free' },
+      models: catalog,
+      stateEnv,
+      fetchImpl,
+      ...opts,
+    });
+
+  const send = (port, { sessionId, model, withTools = true, stream = false }) => {
+    const body = { stream, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] };
+    if (model !== undefined) body.model = model;
+    if (withTools) body.tools = tools;
+    if (sessionId) body.metadata = { user_id: `user_abc_session_${sessionId}` };
+    return request(port, { body });
+  };
+
+  const sA = 'aaaa1111-1111-4111-8111-111111111111';
+  const sB = 'bbbb2222-2222-4222-8222-222222222222';
+  const sFresh = 'cccc3333-3333-4333-8333-333333333333';
+
+  // 1. Start Proxy A (Session A) and Proxy B (Session B) concurrently.
+  const proxyA = await launch();
+  const proxyB = await launch();
+  try {
+    // Session A starts on default, switches to OpenRouter (B).
+    await send(proxyA.port, { sessionId: sA, model: servedDefault });
+    assert.equal(hits.at(-1).model, 'big-pickle');
+    // Unswitched Session A still uses configured haikuRoute for background calls.
+    await send(proxyA.port, { sessionId: sA, model: 'claude-haiku-4-5-20251001', withTools: false });
+    assert.equal(hits.at(-1).model, 'mimo-v2.6-flash-free');
+
+    await send(proxyA.port, { sessionId: sA, model: servedB });
+    assert.equal(hits.at(-1).host, 'openrouter.example');
+    assert.equal(hits.at(-1).model, 'deepseek/deepseek-chat');
+
+    // Session B starts concurrently -> opens on default (not Session A's pick), switches to Google (C).
+    await send(proxyB.port, { sessionId: sB, model: servedDefault });
+    assert.equal(hits.at(-1).host, 'zen.example');
+    assert.equal(hits.at(-1).model, 'big-pickle');
+
+    await send(proxyB.port, { sessionId: sB, model: servedC });
+    assert.equal(hits.at(-1).host, 'google.example');
+    assert.equal(hits.at(-1).model, 'gemini-2.5-pro');
+
+    // Both foreground and background helper calls in A and B remain isolated while running concurrently.
+    await send(proxyA.port, { sessionId: sA, model: servedB });
+    assert.equal(hits.at(-1).model, 'deepseek/deepseek-chat');
+    await send(proxyA.port, { sessionId: sA, model: servedHaiku, withTools: false });
+    assert.equal(hits.at(-1).host, 'openrouter.example', 'servedHaiku background helper routes to Session A model');
+    assert.equal(hits.at(-1).model, 'deepseek/deepseek-chat');
+    await send(proxyA.port, { sessionId: sA, model: servedDefault, withTools: false });
+    assert.equal(hits.at(-1).model, 'deepseek/deepseek-chat', 'servedDefault background helper routes to Session A model');
+
+    await send(proxyB.port, { sessionId: sB, model: servedHaiku, withTools: false });
+    assert.equal(hits.at(-1).host, 'google.example', 'servedHaiku background helper routes to Session B model');
+    assert.equal(hits.at(-1).model, 'gemini-2.5-pro');
+  } finally {
+    await proxyA.close();
+    await proxyB.close();
+  }
+
+  // 2. Interleaved resume order: resume Session B BEFORE Session A.
+  const resumeB = await launch({ resumeSessionId: sB, resumeMode: true });
+  try {
+    await send(resumeB.port, { sessionId: sB, model: 'sonnet' });
+    assert.equal(hits.at(-1).host, 'google.example');
+    assert.equal(hits.at(-1).model, 'gemini-2.5-pro');
+    await send(resumeB.port, { sessionId: sB, model: servedHaiku, withTools: false });
+    assert.equal(hits.at(-1).host, 'google.example');
+    assert.equal(hits.at(-1).model, 'gemini-2.5-pro');
+    await send(resumeB.port, { sessionId: sB, model: 'claude-haiku-4-5-20251001', withTools: false });
+    assert.equal(hits.at(-1).model, 'gemini-2.5-pro');
+  } finally {
+    await resumeB.close();
+  }
+
+  const resumeA = await launch({ resumeSessionId: sA, resumeMode: true });
+  try {
+    await send(resumeA.port, { sessionId: sA, model: 'sonnet' });
+    assert.equal(hits.at(-1).host, 'openrouter.example');
+    assert.equal(hits.at(-1).model, 'deepseek/deepseek-chat');
+    await send(resumeA.port, { sessionId: sA, model: servedHaiku, withTools: false });
+    assert.equal(hits.at(-1).host, 'openrouter.example');
+    assert.equal(hits.at(-1).model, 'deepseek/deepseek-chat');
+  } finally {
+    await resumeA.close();
+  }
+
+  // 3. Bare `--resume` / `--continue` (no session id on CLI): sending launch default restores the session's pin.
+  const bareResume = await launch({ resumeMode: true });
+  try {
+    await send(bareResume.port, { sessionId: sA, model: servedDefault });
+    assert.equal(hits.at(-1).host, 'openrouter.example');
+    assert.equal(hits.at(-1).model, 'deepseek/deepseek-chat');
+    assert.equal(readSessionModel(sA, { env: stateEnv }).model, servedB, 'bare resume does not overwrite saved pin');
+    // A fresh session id still uses the configured default.
+    await send(bareResume.port, { sessionId: sFresh, model: servedDefault });
+    assert.equal(hits.at(-1).model, 'big-pickle');
+  } finally {
+    await bareResume.close();
+  }
+
+  // 4. Switching back from B -> A inside Session A updates Session A's pin without affecting Session B.
+  const resumeA2 = await launch({ resumeSessionId: sA, resumeMode: true });
+  try {
+    await send(resumeA2.port, { sessionId: sA, model: servedDefault, withTools: true });
+    assert.equal(hits.at(-1).model, 'big-pickle');
+    assert.equal(readSessionModel(sA, { env: stateEnv }).model, servedDefault);
+    assert.equal(readSessionModel(sB, { env: stateEnv }).model, servedC);
+  } finally {
+    await resumeA2.close();
+  }
+});
+
+test('concurrent state writes across processes never lose or corrupt session pins', async (t) => {
+  const cacheHome = await mkdtemp(join(tmpdir(), 'ob-lock-'));
+  t.after(() => rm(cacheHome, { recursive: true, force: true }));
+  const opencodeUrl = new URL('../src/opencode.js', import.meta.url).href;
+  const script = join(cacheHome, 'writer.mjs');
+  await writeFile(
+    script,
+    `import { rememberSessionModel } from ${JSON.stringify(opencodeUrl)};\n` +
+      `const [sid, model] = process.argv.slice(2);\n` +
+      `const ok = rememberSessionModel({ sessionId: sid, model });\n` +
+      `if (!ok) process.exit(2);\n`,
+  );
+
+  const workers = Array.from({ length: 10 }, (_, i) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [script, `concurrent-${i}`, `claude-code/google/model-${i}`], {
+        env: { ...process.env, XDG_CACHE_HOME: cacheHome },
+        stdio: 'pipe',
+      });
+      let stderr = '';
+      child.stderr.on('data', (d) => {
+        stderr += d.toString();
+      });
+      child.on('error', reject);
+      child.on('exit', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`worker ${i} exited ${code}: ${stderr}`));
+      });
+    }),
+  );
+  await Promise.all(workers);
+
+  const saved = readSessionModels({ env: { XDG_CACHE_HOME: cacheHome } });
+  assert.equal(Object.keys(saved).length, 10, 'all 10 concurrent writes survived');
+  for (let i = 0; i < 10; i++) {
+    assert.equal(readSessionModel(`concurrent-${i}`, { env: { XDG_CACHE_HOME: cacheHome } }).model, `claude-code/google/model-${i}`);
+  }
+});
+
+test('poisoned pin heals only its own session and only when failover succeeds', async (t) => {
+  const cacheHome = await mkdtemp(join(tmpdir(), 'ob-heal-'));
+  t.after(() => rm(cacheHome, { recursive: true, force: true }));
+  const stateEnv = { XDG_CACHE_HOME: cacheHome };
+
+  const sPoisoned = 'dddd4444-4444-4444-8444-444444444444';
+  const sHealthy = 'eeee5555-5555-4555-8555-555555555555';
+  rememberSessionModel({ sessionId: sPoisoned, provider: 'opencode-go', modelId: 'glm-5.3', env: stateEnv });
+  rememberSessionModel({ sessionId: sHealthy, provider: 'google', modelId: 'gemini-2.5-pro', env: stateEnv });
+
+  let fallbackOk = false;
+  const goServer = await startServer((req, res) => {
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'expired go key' } }));
+  });
+  t.after(() => goServer.close());
+  const googleServer = await startServer((req, res) => {
+    if (!fallbackOk) {
+      res.writeHead(502, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'temporary outage' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'recovered' } }], usage: {} }));
+  });
+  t.after(() => googleServer.close());
+
+  const proxy = await startProxy({
+    providers: new Map([
+      ['opencode-go', { baseUrl: `http://127.0.0.1:${portOf(goServer)}`, token: 'bad', compat: 'openai' }],
+      ['google', { baseUrl: `http://127.0.0.1:${portOf(googleServer)}`, token: 'ok', compat: 'openai' }],
+    ]),
+    defaultRoute: { provider: 'google', modelId: 'gemini-2.5-pro' },
+    models: [
+      { id: 'opencode-go/glm-5.3', provider: 'opencode-go', modelId: 'glm-5.3' },
+      { id: 'google/gemini-2.5-pro', provider: 'google', modelId: 'gemini-2.5-pro' },
+    ],
+    stateEnv,
+    resumeSessionId: sPoisoned,
+    resumeMode: true,
+  });
+  t.after(() => proxy.close());
+
+  // Failover route returns 502 -> poisoned pin must NOT be rewritten to a failing route.
+  const failRes = await request(proxy.port, {
+    body: { model: 'sonnet', stream: false, max_tokens: 8, metadata: { user_id: `user_session_${sPoisoned}` }, messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.equal(failRes.status, 502);
+  assert.equal(readSessionModel(sPoisoned, { env: stateEnv }).model, 'claude-code/opencode-go/glm-5.3');
+  assert.equal(readSessionModel(sHealthy, { env: stateEnv }).model, 'claude-code/google/gemini-2.5-pro');
+
+  // Once failover succeeds, only sPoisoned is healed; sHealthy stays untouched.
+  fallbackOk = true;
+  const okRes = await request(proxy.port, {
+    body: { model: 'sonnet', stream: false, max_tokens: 8, metadata: { user_id: `user_session_${sPoisoned}` }, messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.equal(okRes.status, 200);
+  assert.equal(readSessionModel(sPoisoned, { env: stateEnv }).model, 'claude-code/google/gemini-2.5-pro');
+  assert.equal(readSessionModel(sHealthy, { env: stateEnv }).model, 'claude-code/google/gemini-2.5-pro');
+});
+
+test('cli resume modes: bare --resume omits model seed, -m overrides resume, and --resume <id> seeds haiku env', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'ob-cli-resume-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const cacheHome = join(home, 'cache');
+  const dataHome = join(home, 'data');
+  const configHome = join(home, 'config');
+  const binDir = join(home, 'bin');
+  await mkdir(join(dataHome, 'opencode'), { recursive: true });
+  await mkdir(join(configHome, 'opencode'), { recursive: true });
+  await mkdir(binDir, { recursive: true });
+  await writeFile(
+    join(dataHome, 'opencode', 'auth.json'),
+    JSON.stringify({
+      opencode: { type: 'api', key: 'oc_sk_test_1234567890' },
+      google: { type: 'api', key: 'goog-test-1234567890' },
+    }),
+  );
+  await writeFile(join(configHome, 'opencode', 'opencode.json'), JSON.stringify({ model: 'opencode/big-pickle' }));
+
+  const opencodeJs = join(home, 'fake-opencode.mjs');
+  await writeFile(
+    opencodeJs,
+    [
+      'const args = process.argv.slice(2);',
+      "if (args.includes('--version')) { console.log('2.5.1'); process.exit(0); }",
+      "if (args[0] === 'models') { console.log('opencode/big-pickle'); console.log('google/gemini-2.5-pro'); process.exit(0); }",
+      'process.exit(0);',
+    ].join('\n'),
+  );
+  const claudeJs = join(home, 'fake-claude.mjs');
+  await writeFile(
+    claudeJs,
+    [
+      "import { readFileSync, writeFileSync } from 'node:fs';",
+      'const args = process.argv.slice(2);',
+      'const si = args.indexOf("--settings");',
+      'const settings = si >= 0 && args[si + 1] ? JSON.parse(readFileSync(args[si + 1], "utf8")) : null;',
+      'writeFileSync(process.env.FAKE_OUT, JSON.stringify({ args, settings, env: { model: process.env.ANTHROPIC_MODEL, sonnet: process.env.ANTHROPIC_DEFAULT_SONNET_MODEL, haiku: process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL } }));',
+      'process.exit(0);',
+    ].join('\n'),
+  );
+  const writeShim = async (name, jsPath) => {
+    if (process.platform === 'win32') {
+      const shim = join(binDir, `${name}.cmd`);
+      await writeFile(shim, `@echo off\r\n"${process.execPath}" "${jsPath}" %*\r\n`);
+      return shim;
+    }
+    const shim = join(binDir, name);
+    await writeFile(shim, `#!/bin/sh\nexec "${process.execPath}" "${jsPath}" "$@"\n`);
+    await chmod(shim, 0o755);
+    return shim;
+  };
+  await writeShim('opencode', opencodeJs);
+  const claudeShim = await writeShim('claude', claudeJs);
+
+  const sid = 'ffff6666-6666-4666-8666-666666666666';
+  rememberSessionModel({ sessionId: sid, provider: 'google', modelId: 'gemini-2.5-pro', env: { XDG_CACHE_HOME: cacheHome } });
+
+  const outFile = join(home, 'out.json');
+  const env = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: join(home, 'appdata'),
+    LOCALAPPDATA: join(home, 'local'),
+    XDG_DATA_HOME: dataHome,
+    XDG_CONFIG_HOME: configHome,
+    XDG_CACHE_HOME: cacheHome,
+    PATH: `${binDir}${delimiter}${process.env.PATH || ''}`,
+    PATHEXT: process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD',
+    CLAUDE_PATH: claudeShim,
+    FAKE_OUT: outFile,
+  };
+
+  // Bare --resume: isolated settings file has no model key so Claude Code isn't forced onto default.
+  const bare = spawnSync(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), 'claude', '--resume'], { env, encoding: 'utf8', timeout: 60000 });
+  assert.equal(bare.status, 0, bare.stderr);
+  const bareData = JSON.parse(await readFile(outFile, 'utf8'));
+  assert.deepEqual(bareData.settings, {});
+  assert.ok(!bareData.args.includes('--model'));
+
+  // Explicit --resume <id>: seeds settings AND haiku env with the restored session model.
+  const explicitResume = spawnSync(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), 'claude', '--resume', sid, '-p', 'hi'], { env, encoding: 'utf8', timeout: 60000 });
+  assert.equal(explicitResume.status, 0, explicitResume.stderr);
+  const expData = JSON.parse(await readFile(outFile, 'utf8'));
+  assert.deepEqual(expData.settings, { model: 'claude-code/google/gemini-2.5-pro' });
+  assert.equal(expData.env.sonnet, 'claude-code/google/gemini-2.5-pro');
+  assert.equal(expData.env.haiku, 'claude-code/google/gemini-2.5-pro');
+
+  // Explicit openbridge -m overrides --resume <id>.
+  const override = spawnSync(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), '-m', 'opencode/big-pickle', 'claude', '--resume', sid, '-p', 'hi'], { env, encoding: 'utf8', timeout: 60000 });
+  assert.equal(override.status, 0, override.stderr);
+  const ovrData = JSON.parse(await readFile(outFile, 'utf8'));
+  assert.deepEqual(ovrData.settings, { model: 'claude-code/opencode/big-pickle' });
+  assert.equal(ovrData.env.model, 'claude-code/opencode/big-pickle');
 });

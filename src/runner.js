@@ -133,12 +133,13 @@ export function withSettingsFile(args = [], settingsPath) {
  */
 export function createLaunchSettings({
   model,
+  allowEmpty = false,
   env = process.env,
   homedir = osHomedir(),
   pid = process.pid,
   now = Date.now(),
 } = {}) {
-  if (!model) return null;
+  if (!model && !allowEmpty) return null;
   const base = String(env?.XDG_CACHE_HOME || '').trim() || join(homedir, '.cache');
   const dir = join(base, 'openbridge');
   mkdirSync(dir, { recursive: true });
@@ -148,7 +149,8 @@ export function createLaunchSettings({
     stamp += 1;
     file = join(dir, `launch-settings-${pid}-${stamp}.json`);
   }
-  writeFileSync(file, JSON.stringify({ model }, null, 2) + '\n');
+  const payload = model ? { model } : {};
+  writeFileSync(file, JSON.stringify(payload, null, 2) + '\n');
   let cleaned = false;
   return {
     path: file,

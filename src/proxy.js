@@ -1433,6 +1433,7 @@ async function attemptRoute({
   requestedModel,
   writeEvent,
   isBackground = false,
+  sessionId = null,
 }) {
   const { fetchImpl } = opts;
   const target = route.modelId;
@@ -1482,6 +1483,7 @@ async function attemptRoute({
       free,
       publicLane,
       isBackground,
+      sessionId,
     });
     if (outcome && outcome.ok) return outcome;
     return outcome || { ok: false, status: 502, type: 'api_error', message: 'opencode lane failed' };
@@ -1499,7 +1501,7 @@ async function attemptRoute({
     route.provider === 'opencode-go'
       ? opencodeCliHeaders({
           version: detectOpencodeCliVersion({ binary: opts.opencodeBinary }),
-          sessionId: opts.__goSessionId || (opts.__goSessionId = newOpencodeSessionId()),
+          sessionId: sessionAffinityId(opts, '__goSessionIds', sessionId),
           requestId: newOpencodeRequestId(),
         })
       : {};
@@ -1648,10 +1650,10 @@ function pickFreeOpencodeModel(catalog, providers, fallbackModel = null) {
   return 'big-pickle';
 }
 
-async function handleOpencodeLane({ res, body, openaiBody, route, provider, opts, log, requestedModel, writeEvent, free, publicLane, isBackground }) {
+async function handleOpencodeLane({ res, body, openaiBody, route, provider, opts, log, requestedModel, writeEvent, free, publicLane, isBackground, sessionId: claudeSessionId = null }) {
   const { fetchImpl } = opts;
   const wantsStream = body.stream !== false;
-  const sessionId = opts.__freeSessionId || (opts.__freeSessionId = newOpencodeSessionId());
+  const sessionId = sessionAffinityId(opts, '__freeSessionIds', claudeSessionId);
   const version = detectOpencodeCliVersion({ binary: opts.opencodeBinary });
 
   const payload = { ...openaiBody, stream: true }; // the free lane only streams
@@ -2054,6 +2056,21 @@ function lookupSessionModelRef(sessionId, opts) {
   }
 }
 
+function sessionAffinityId(opts, field, sessionId) {
+  const key = sessionId || '__default';
+  let map = opts[field];
+  if (!(map instanceof Map)) {
+    map = new Map();
+    opts[field] = map;
+  }
+  let id = map.get(key);
+  if (!id) {
+    id = newOpencodeSessionId();
+    map.set(key, id);
+  }
+  return id;
+}
+
 function saveSessionModelSelection(opts, payload) {
   try {
     if (typeof opts.rememberSessionModel === 'function') return opts.rememberSessionModel(payload);
@@ -2099,30 +2116,49 @@ async function handleMessages(req, res, opts, log) {
       (typeof providers.has === 'function' ? providers.has(rawProvider) : Boolean(providers[rawProvider])),
   );
 
-  // Session restore: a resumed session's own /model pick wins for generic
-  // aliases. A pin whose provider already rejected credentials is ignored
-  // (and healed after failover) instead of replaying the 401 forever.
+  const servedDefault = servedModelId(defaultRoute.provider, defaultRoute.modelId);
+  const servedHaiku = servedModelId(haikuRoute.provider, haikuRoute.modelId);
+  const isConversationTurn = Array.isArray(body.tools) && body.tools.length > 0;
+  const parsedRequested = parseModelRef(requestedModel, parseOpts);
+  const canonicalRequested = servedModelId(parsedRequested.provider, parsedRequested.modelId);
+  const requestedAlias =
+    !looksServed &&
+    !isKnownProviderModel &&
+    isAliasRequest(requestedModel, rawModel, canonicalRequested, defaultRoute, haikuRoute);
+  const requestedBackgroundDefault =
+    !isConversationTurn &&
+    (canonicalRequested === servedHaiku || canonicalRequested === servedDefault || requestedAlias);
+  const bareResumeDefault =
+    Boolean(opts.resumeMode && !opts.resumeSessionId && !opts.lockModel) &&
+    (canonicalRequested === servedDefault || canonicalRequested === servedHaiku);
+
+  // Session restore: a pinned/resumed session's own /model pick wins for
+  // generic aliases, bare-resume defaults, and tool-less background helper
+  // calls. A pin whose provider already rejected credentials is ignored (and
+  // healed after failover) instead of replaying the 401 forever.
   const storedRoute = storedSessionModel ? parseModelRef(storedSessionModel, parseOpts) : null;
   const storedUsable = Boolean(
     storedRoute && providers.has(storedRoute.provider) && !invalidProviders.has(storedRoute.provider),
   );
   let route;
   let sessionEnforced = false;
-  if (storedSessionModel && (!rawModel || !looksServed) && storedUsable) {
+  if (
+    storedSessionModel &&
+    storedUsable &&
+    !opts.lockModel &&
+    (!rawModel || !looksServed || requestedBackgroundDefault || bareResumeDefault)
+  ) {
     route = storedRoute;
     sessionEnforced = true;
     log(`[openbridge] session ${sessionId}: restored model ${servedModelId(route.provider, route.modelId)}`);
   } else {
-    route = parseModelRef(requestedModel, parseOpts);
+    route = parsedRequested;
   }
 
   // Background/alias (ANTHROPIC_DEFAULT_*) traffic follows the session's
   // active model instead of a launch-time (possibly expired) haiku provider.
   const explicitPick = looksServed || isKnownProviderModel;
-  const alias =
-    !explicitPick &&
-    !sessionEnforced &&
-    isAliasRequest(requestedModel, rawModel, servedModelId(route.provider, route.modelId), defaultRoute, haikuRoute);
+  const alias = !explicitPick && !sessionEnforced && requestedAlias;
   if (alias) {
     route = resolveSafeBackgroundRoute({
       defaultRoute,
@@ -2142,22 +2178,20 @@ async function handleMessages(req, res, opts, log) {
   // Per-session /model persistence: remember the model selected inside this
   // Claude Code session without touching the default for future fresh
   // sessions. Background calls (no tools) never overwrite a session pick.
-  const servedDefault = servedModelId(defaultRoute.provider, defaultRoute.modelId);
-  const servedHaiku = servedModelId(haikuRoute.provider, haikuRoute.modelId);
   const canonicalModel = servedModelId(route.provider, route.modelId);
   const switchedAway = canonicalModel !== servedDefault && canonicalModel !== servedHaiku;
-  const isConversationTurn = Array.isArray(body.tools) && body.tools.length > 0;
   const targetsBackgroundRoute =
     canonicalModel === servedHaiku ||
     (route.provider === haikuRoute.provider && route.modelId === haikuRoute.modelId);
   const explicitModelRef = looksServed || isKnownProviderModel || switchedAway;
+  const storedCanonical = storedSessionModel ? normalizeServedModel(storedSessionModel) : null;
   if (sessionId && !sessionEnforced && explicitModelRef) {
-    const storedCanonical = storedSessionModel ? normalizeServedModel(storedSessionModel) : null;
     const backgroundNoise =
       !isConversationTurn &&
       (targetsBackgroundRoute ||
         (canonicalModel === servedDefault && storedCanonical && storedCanonical !== canonicalModel));
-    if (!backgroundNoise && canonicalModel !== storedCanonical) {
+    const unswitchedDefault = !storedCanonical && canonicalModel === servedDefault;
+    if (!backgroundNoise && !unswitchedDefault && canonicalModel !== storedCanonical) {
       saveSessionModelSelection(opts, {
         sessionId,
         provider: route.provider,
@@ -2166,7 +2200,11 @@ async function handleMessages(req, res, opts, log) {
       });
     }
   }
-  const isBackground = (targetsBackgroundRoute || alias) && !isConversationTurn;
+  const isBackground =
+    !isConversationTurn &&
+    (targetsBackgroundRoute ||
+      alias ||
+      (sessionEnforced && requestedBackgroundDefault));
 
   // Backpressure-aware Anthropic SSE writer shared by every route attempt.
   let drainPromise = null;
@@ -2189,6 +2227,7 @@ async function handleMessages(req, res, opts, log) {
   const tried = new Set();
   let current = route;
   let lastOutcome = null;
+  let failedOver = false;
   for (let attempt = 0; attempt < 4; attempt += 1) {
     const provider = providers.get(current.provider);
     if (!provider) break;
@@ -2196,7 +2235,6 @@ async function handleMessages(req, res, opts, log) {
     if (tried.has(key)) break;
     tried.add(key);
 
-    if (key !== opts.__lastRoute) opts.__lastRoute = key;
     log(`[openbridge] route: ${current.provider} -> ${current.modelId}`);
 
     const outcome = await attemptRoute({
@@ -2210,8 +2248,21 @@ async function handleMessages(req, res, opts, log) {
       requestedModel,
       writeEvent,
       isBackground,
+      sessionId,
     });
-    if (outcome && outcome.ok) return;
+    if (outcome && outcome.ok) {
+      // Heal a stale per-session pin (e.g. an old opencode-go haiku entry)
+      // only after the failover route actually served the answer.
+      if (sessionId && (failedOver || (storedSessionModel && !storedUsable && !opts.lockModel))) {
+        saveSessionModelSelection(opts, {
+          sessionId,
+          provider: current.provider,
+          modelId: current.modelId,
+          model: servedModelId(current.provider, current.modelId),
+        });
+      }
+      return;
+    }
 
     lastOutcome = outcome || { ok: false, status: 502, type: 'api_error', message: 'OpenBridge: no upstream response' };
     const rejected = lastOutcome.authFailure === true || isCredentialRejected(lastOutcome.status);
@@ -2231,16 +2282,7 @@ async function handleMessages(req, res, opts, log) {
       log,
     });
     if (!next) break;
-    // Heal a stale per-session pin (e.g. an old opencode-go haiku entry) so
-    // resuming that session works immediately.
-    if (sessionId) {
-      saveSessionModelSelection(opts, {
-        sessionId,
-        provider: next.provider,
-        modelId: next.modelId,
-        model: servedModelId(next.provider, next.modelId),
-      });
-    }
+    failedOver = true;
     current = next;
   }
 
@@ -2433,6 +2475,8 @@ export function startProxy(opts) {
     rememberSessionModel: opts?.rememberSessionModel,
     readSessionModel: opts?.readSessionModel,
     resumeSessionId: opts?.resumeSessionId || opts?.sessionId || null,
+    resumeMode: Boolean(opts?.resumeMode),
+    lockModel: Boolean(opts?.lockModel),
     invalidProviders,
   };
 
