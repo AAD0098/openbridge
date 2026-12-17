@@ -1,15 +1,15 @@
 name: Pages
 
-# Manual only on purpose: GitHub Pages is not enabled yet. After you enable
-# Pages (Settings -> Pages -> Source: GitHub Actions), either run this workflow
-# from the Actions tab or uncomment the push trigger below.
+# Deploys automatically when the website changes on main; the typecheck
+# below (and the website job in ci.yml) keeps a broken build from shipping.
+# workflow_dispatch remains for manual redeploys.
 on:
-  # push:
-  #   branches: [main]
-  #   paths:
-  #     - "website/**"
-  #     - "assets/**"
-  #     - ".github/workflows/pages.yml"
+  push:
+    branches: [main]
+    paths:
+      - "website/**"
+      - "assets/**"
+      - ".github/workflows/pages.yml"
   workflow_dispatch:
 
 permissions:
@@ -43,6 +43,10 @@ jobs:
       - name: Install website dependencies
         working-directory: website
         run: npm ci
+
+      - name: Typecheck website
+        working-directory: website
+        run: npm run typecheck
 
       - name: Build website
         working-directory: website
