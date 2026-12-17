@@ -180,7 +180,7 @@ Claude Code.
 | Flag | Meaning |
 | --- | --- |
 | `-m, --model <id>` | Model to start with (`opencode/big-pickle`, `claude-code/…`, or a bare id) |
-| `-p, --provider <name>` | Provider for the initial default (`openrouter`, `google`, `nvidia`, `anthropic`, …) |
+| `-p, --provider <name>` | Provider for the initial default, or the only provider shown with `--list` (for example, `openrouter`, `google`, or `nvidia`) |
 | `--haiku-model <id>` | Model for Claude Code's lightweight/background calls |
 | `--list` | List chat-capable models, then exit |
 | `--refresh` | Refresh the catalog through `opencode models --refresh` |

@@ -28,6 +28,13 @@ OPENROUTER_API_KEY=sk-or-... openbridge --list
 
 If `opencode` itself is missing, install it with `npm i -g opencode-ai`.
 
+## A provider is not connected or is disabled
+
+`openbridge --list --provider <id>` lists only that provider. If the ID is
+unknown, disconnected, or disabled in OpenCode, the command exits with status
+1 and prints the connected provider IDs to stderr. Run `openbridge --list`
+without the filter to see the full catalog.
+
 ## 401 or 403 from a provider
 
 The credential is missing, expired, or revoked.

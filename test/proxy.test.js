@@ -2276,6 +2276,88 @@ test('banner guards: CI/NO_COLOR/TERM=dumb static frames, narrow TTY animation, 
   assert.ok(!out.includes('\x1b[s') && !out.includes('\x1b[u'), 'no absolute cursor save/restore');
 });
 
+test('cli: --provider scopes --list and rejects unavailable providers before catalog sync', async (t) => {
+  const requests = [];
+  const server = await startServer((req, res) => {
+    requests.push(req.url);
+    const provider = req.url.split('/')[1];
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ data: [{ id: `${provider}-model` }] }));
+  });
+  t.after(() => server.close());
+
+  const provider = {};
+  for (const id of ['alpha', 'beta', 'disabled-demo']) {
+    provider[id] = {
+      options: { baseURL: `http://127.0.0.1:${portOf(server)}/${id}/v1`, apiKey: 'fixture-only' },
+    };
+  }
+  const home = await makeHome(t, {
+    config: { provider, disabled_providers: ['disabled-demo'], model: 'beta/beta-model' },
+  });
+  const binDir = join(home, 'bin');
+  await mkdir(binDir);
+  const fake = join(home, 'fake-opencode.cjs');
+  await writeFile(fake, `
+    if (process.argv[2] === 'models') console.log('alpha/alpha-model\\nbeta/beta-model');
+    else if (process.argv[2] === '--version') console.log('2.5.1');
+  `);
+  const shim = join(binDir, process.platform === 'win32' ? 'opencode.cmd' : 'opencode');
+  await writeFile(shim, process.platform === 'win32'
+    ? `@echo off\r\n"${process.execPath}" "${fake}" %*\r\n`
+    : `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`);
+  if (process.platform !== 'win32') await chmod(shim, 0o755);
+  const env = {
+    PATH: binDir,
+    PATHEXT: '.COM;.EXE;.BAT;.CMD',
+    ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+    ...(process.env.ComSpec ? { ComSpec: process.env.ComSpec } : {}),
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: join(home, 'appdata'),
+    LOCALAPPDATA: join(home, 'local'),
+    XDG_DATA_HOME: join(home, '.local', 'share'),
+    XDG_CONFIG_HOME: join(home, '.config'),
+    XDG_CACHE_HOME: join(home, '.cache'),
+  };
+  const run = (...args) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), ...args], {
+      cwd: home, env, timeout: 12000,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
+    child.once('error', reject);
+    child.once('close', (status) => resolve({ status, stdout, stderr }));
+  });
+
+  const scoped = await run('--provider', 'alpha', '--list', '--verbose', '--haiku-model', 'beta/beta-model');
+  assert.equal(scoped.status, 0, scoped.stderr);
+  assert.match(scoped.stdout, /Providers \(1 connected\)/);
+  assert.match(scoped.stdout, /Model source: opencode models \(1 id\)/);
+  assert.match(scoped.stdout, /Default route: claude-code\/alpha\/alpha-model/);
+  assert.match(scoped.stdout, /Haiku\/background route: claude-code\/alpha\/alpha-model/);
+  assert.doesNotMatch(scoped.stdout, /beta|not routable here/);
+  assert.deepEqual(requests.splice(0), ['/alpha/v1/models']);
+
+  const unscoped = await run('--list');
+  assert.equal(unscoped.status, 0, unscoped.stderr);
+  assert.match(unscoped.stdout, /Providers \(2 connected\)/);
+  assert.match(unscoped.stdout, /claude-code\/alpha\/alpha-model/);
+  assert.match(unscoped.stdout, /claude-code\/beta\/beta-model/);
+  assert.deepEqual(requests.splice(0).sort(), ['/alpha/v1/models', '/beta/v1/models']);
+
+  for (const id of ['missing-demo', 'disabled-demo']) {
+    const unavailable = await run('--list', '--provider', id);
+    assert.equal(unavailable.status, 1, unavailable.stdout);
+    assert.equal(unavailable.stdout, '');
+    assert.match(unavailable.stderr, new RegExp(`Provider "${id}" is not connected or is disabled`));
+    assert.match(unavailable.stderr, /Connected providers: alpha, beta/);
+    assert.deepEqual(requests, []);
+  }
+});
+
 test('cli: OpenCode installed but zero providers exits 1 with auth-login guidance', async (t) => {
   const home = await mkdtemp(join(tmpdir(), 'ob-zero-'));
   t.after(() => rm(home, { recursive: true, force: true }));
