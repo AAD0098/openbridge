@@ -4174,3 +4174,88 @@ test('collectSseToOpenai & serve lifecycle: supports message.content, reasoning 
   });
   assert.equal(answer.text, 'array ok');
 });
+
+test('cli: --list avoids negative skipped count, logs with --verbose, and honors OPENBRIDGE_SYNC_TIMEOUT_MS', async (t) => {
+  let delayMs = 0;
+  const server = await startServer((req, res) => {
+    const provider = req.url.split('/')[1];
+    if (provider === 'slow-prov' && delayMs > 0) {
+      setTimeout(() => {
+        if (!res.writableEnded) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ data: [{ id: 'slow-model' }] }));
+        }
+      }, delayMs);
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ data: [{ id: `${provider}-one` }, { id: `${provider}-two` }] }));
+  });
+  t.after(() => server.close());
+
+  const home = await makeHome(t, {
+    config: {
+      provider: {
+        alpha: { options: { baseURL: `http://127.0.0.1:${portOf(server)}/alpha/v1`, apiKey: 'fixture-only' } },
+        'slow-prov': {
+          options: { baseURL: `http://127.0.0.1:${portOf(server)}/slow-prov/v1`, apiKey: 'fixture-only' },
+          models: { 'fallback-model': { name: 'Fallback Model' } },
+        },
+      },
+      model: 'alpha/alpha-one',
+    },
+  });
+  const binDir = join(home, 'bin');
+  await mkdir(binDir);
+  const fake = join(home, 'fake-opencode.cjs');
+  await writeFile(fake, `
+    if (process.argv[2] === 'models') console.log('alpha/alpha-one\\nunsupported-proto/only-cli');
+    else if (process.argv[2] === '--version') console.log('2.5.1');
+  `);
+  const shim = join(binDir, process.platform === 'win32' ? 'opencode.cmd' : 'opencode');
+  await writeFile(shim, process.platform === 'win32'
+    ? `@echo off\r\n"${process.execPath}" "${fake}" %*\r\n`
+    : `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`);
+  if (process.platform !== 'win32') await chmod(shim, 0o755);
+
+  const sys32 = process.env.SystemRoot ? join(process.env.SystemRoot, 'System32') : '';
+  const baseEnv = {
+    PATH: sys32 ? `${binDir};${sys32}` : binDir,
+    PATHEXT: '.COM;.EXE;.BAT;.CMD',
+    ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+    ...(process.env.ComSpec || process.env.COMSPEC ? { ComSpec: process.env.ComSpec || process.env.COMSPEC } : {}),
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: join(home, 'appdata'),
+    LOCALAPPDATA: join(home, 'local'),
+    XDG_DATA_HOME: join(home, '.local', 'share'),
+    XDG_CONFIG_HOME: join(home, '.config'),
+    XDG_CACHE_HOME: join(home, '.cache'),
+  };
+  const run = (extraEnv, ...args) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), ...args], {
+      cwd: home, env: { ...baseEnv, ...extraEnv }, timeout: 12000,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
+    child.once('error', reject);
+    child.once('close', (status) => resolve({ status, stdout, stderr }));
+  });
+
+  // Case 1: sync.models (alpha-one + slow-prov's 2 models = 3) > cliModels (2),
+  // while 1 CLI model (unsupported-proto/only-cli) is not routable.
+  const res = await run({}, '--list', '--verbose');
+  assert.equal(res.status, 0, res.stderr);
+  assert.doesNotMatch(res.stdout, /Model source:[^\n]*-\d+/);
+  assert.match(res.stdout, /Model source: opencode models \(2 ids\), 1 not routable here, 3 added from provider cache/, `STDERR:\n${res.stderr}`);
+  assert.match(res.stderr, /\[openbridge\].*not routable here/);
+
+  // Case 2: OPENBRIDGE_SYNC_TIMEOUT_MS cuts off slow live /models and falls back to config.
+  delayMs = 800;
+  const timedOut = await run({ OPENBRIDGE_SYNC_TIMEOUT_MS: '60' }, '--list', '--verbose');
+  assert.equal(timedOut.status, 0, timedOut.stderr);
+  assert.match(timedOut.stdout, /slow-prov \(connected\) — 1 models \(cache\)/);
+  assert.match(timedOut.stdout, /Model source: opencode models \(2 ids\), 1 not routable here, 1 added from provider cache/);
+});
