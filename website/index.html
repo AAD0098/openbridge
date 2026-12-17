@@ -1,10 +1,11 @@
-<!doctype html>
+﻿<!doctype html>
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>openbridge - Your OpenCode models, inside Claude Code</title>
-    <meta name="description" content="Run Claude Code on the OpenCode models you already connected. Live /model switching, per-session isolation, silent failover. Node.js 20+." />
+    <title>Run OpenCode Models in Claude Code Directly | openbridge</title>
+    <meta name="description" content="Run OpenCode models in Claude Code directly (including free models) and connected providers. Zero-config local gateway with live /model switching and failover." />
+    <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />
     <meta name="author" content="openbridge contributors" />
     <meta name="theme-color" content="#2236d9" />
     <meta name="color-scheme" content="light" />
@@ -14,32 +15,194 @@
     <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32x32.png" />
     <link rel="apple-touch-icon" href="./assets/apple-touch-icon.png" />
 
+    <!-- Fonts discovered during HTML parse instead of after React hydration -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Funnel+Display:wght@500;600&family=Funnel+Sans:wght@400;500&family=Martian+Mono:wght@400;500&display=swap" />
+
+    <!-- Open Graph -->
     <meta property="og:type" content="website" />
+    <meta property="og:locale" content="en_US" />
     <meta property="og:site_name" content="openbridge" />
-    <meta property="og:title" content="openbridge - Your OpenCode models, inside Claude Code" />
-    <meta property="og:description" content="A zero-config local gateway between Claude Code and every provider you connected in OpenCode. Live /model switching, per-session isolation, silent failover." />
+    <meta property="og:title" content="Run OpenCode Models in Claude Code Directly | openbridge" />
+    <meta property="og:description" content="Run OpenCode models in Claude Code directly (including free models) and connected providers. Zero-config local gateway with live /model switching and failover." />
     <meta property="og:url" content="https://d-kavinraja.github.io/openbridge/" />
-    <meta property="og:image" content="https://raw.githubusercontent.com/d-kavinraja/openbridge/main/assets/social-preview.png" />
+    <meta property="og:image" content="https://d-kavinraja.github.io/openbridge/social-preview.png" />
+    <meta property="og:image:type" content="image/png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="openbridge - Your OpenCode models, inside Claude Code" />
-    <meta name="twitter:description" content="Zero-config multi-provider gateway for Claude Code. Live /model switching, per-session isolation, silent failover." />
-    <meta name="twitter:image" content="https://raw.githubusercontent.com/d-kavinraja/openbridge/main/assets/social-preview.png" />
+    <meta property="og:image:alt" content="openbridge — run OpenCode models in Claude Code directly through a free local gateway" />
 
+    <!-- Twitter / X -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Run OpenCode Models in Claude Code Directly | openbridge" />
+    <meta name="twitter:description" content="Run OpenCode models in Claude Code directly (including free models) and connected providers. Zero-config local gateway with live /model switching and failover." />
+    <meta name="twitter:image" content="https://d-kavinraja.github.io/openbridge/social-preview.png" />
+    <meta name="twitter:image:alt" content="openbridge — run OpenCode models in Claude Code directly through a free local gateway" />
+
+    <!-- Primary Structured Data (@graph) -->
     <script type="application/ld+json">
     {
       "@context": "https://schema.org",
-      "@type": "SoftwareApplication",
-      "name": "openbridge",
-      "description": "Zero-Config Multi-Provider Gateway for Claude Code.",
-      "applicationCategory": "DeveloperApplication",
-      "operatingSystem": "Windows, macOS, Linux",
-      "softwareVersion": "0.1.0",
-      "license": "https://opensource.org/licenses/MIT",
-      "codeRepository": "https://github.com/d-kavinraja/openbridge",
-      "url": "https://d-kavinraja.github.io/openbridge/",
-      "offers": { "@type": "Offer", "price": "0" }
+      "@graph": [
+        {
+          "@type": "SoftwareApplication",
+          "@id": "https://d-kavinraja.github.io/openbridge/#software",
+          "name": "openbridge",
+          "alternateName": "OpenBridge",
+          "description": "Run OpenCode models in Claude Code directly (including free models) and connected providers. Free, open-source local multi-provider gateway with live /model switching, per-session isolation, and silent failover.",
+          "url": "https://d-kavinraja.github.io/openbridge/",
+          "applicationCategory": "DeveloperApplication",
+          "applicationSubCategory": "AI developer tool",
+          "operatingSystem": "Windows, macOS, Linux",
+          "softwareVersion": "0.1.0",
+          "softwareRequirements": "Node.js 20 or newer; OpenCode CLI signed in with at least one provider; Claude Code CLI.",
+          "featureList": [
+            "Run OpenCode models in Claude Code directly (including free models) and connected providers",
+            "Live /model switching with per-session model isolation",
+            "Silent failover on 401 or 403 provider errors",
+            "Zero-config ephemeral local gateway with protocol translation"
+          ],
+          "isAccessibleForFree": true,
+          "offers": {
+            "@type": "Offer",
+            "price": "0",
+            "priceCurrency": "USD",
+            "availability": "https://schema.org/InStock"
+          },
+          "license": "https://opensource.org/licenses/MIT",
+          "image": "https://d-kavinraja.github.io/openbridge/social-preview.png",
+          "screenshot": "https://d-kavinraja.github.io/openbridge/social-preview.png",
+          "installUrl": "https://github.com/d-kavinraja/openbridge/blob/main/docs/installation.md",
+          "downloadUrl": "https://github.com/d-kavinraja/openbridge",
+          "sameAs": [
+            "https://github.com/d-kavinraja/openbridge"
+          ],
+          "author": {
+            "@type": "Organization",
+            "name": "openbridge contributors",
+            "url": "https://github.com/d-kavinraja/openbridge"
+          },
+          "inLanguage": "en"
+        },
+        {
+          "@type": "SoftwareSourceCode",
+          "@id": "https://github.com/d-kavinraja/openbridge#source",
+          "name": "openbridge",
+          "codeRepository": "https://github.com/d-kavinraja/openbridge",
+          "programmingLanguage": "JavaScript",
+          "runtimePlatform": "Node.js 20+",
+          "license": "https://opensource.org/licenses/MIT",
+          "url": "https://github.com/d-kavinraja/openbridge"
+        }
+      ]
+    }
+    </script>
+
+    <!-- FAQPage Structured Data (all 12 visible FAQ entries, verbatim) -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "@id": "https://d-kavinraja.github.io/openbridge/#faq",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "How do I run OpenCode models in Claude Code directly (including free models)?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Install Node.js 20+, the OpenCode CLI, and Claude Code. Run opencode auth login, then npx github:d-kavinraja/openbridge claude. Models from every connected provider — including the free OpenCode Zen tier — appear in /model."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Is OpenBridge an OpenCode bridge, a Claude Code proxy, or a local gateway?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "All three describe the same thing: OpenBridge starts a short-lived local gateway on 127.0.0.1, points Claude Code at it, translates and routes requests to the providers connected in OpenCode, then shuts it down when Claude Code exits."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Can I use multiple providers in one Claude Code session?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. Connect providers once with opencode auth login (an OPENROUTER_API_KEY environment variable also counts), then switch between them live with /model. Each terminal session keeps its own pinned model."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Does OpenBridge work on Windows, macOS, and Linux?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. Node.js 20+ is required on all three; Windows shims run through cmd.exe /d /s /c so argument arrays stay safe."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Is OpenBridge free and open source?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. OpenBridge is MIT-licensed and free to install from GitHub. You only need the provider credentials you already have; free tiers such as OpenCode Zen work too."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Does OpenBridge send my code to its own servers?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "No. OpenBridge runs entirely on your machine as a local 127.0.0.1 process. Requests go from your machine directly to the providers you configured in OpenCode."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "“No connected providers”",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "OpenCode has no credential yet. Run opencode auth login, then openbridge --list. A provider environment variable such as OPENROUTER_API_KEY also counts."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "401 or 403 from a provider",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Refresh the credential with opencode auth login, or start on another provider with openbridge --provider <name> claude. During a session the proxy fails over silently and heals the session pin."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "The /model list is empty",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "The session must be launched through OpenBridge. Run openbridge claude; a hand-set ANTHROPIC_BASE_URL has no local proxy to serve the catalog."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "“Claude Code CLI not found”",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Install it with npm i -g @anthropic-ai/claude-code, or point OpenBridge at the binary with CLAUDE_PATH=/absolute/path/to/claude."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Resume doesn't restore my model",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Use openbridge claude --resume from the terminal. Claude Code's in-session /resume uses a background daemon that cannot reach the local gateway."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Windows prints DEP0190",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "OpenBridge never combines an args array with shell: true; Windows shims go through cmd.exe /d /s /c. If it appears, a wrapper around OpenBridge prints it. Node 20+ is required."
+          }
+        }
+      ]
     }
     </script>
   </head>

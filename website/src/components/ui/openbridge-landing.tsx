@@ -2,6 +2,7 @@
 
 import * as React from "react"
 import logoWhiteUrl from "../../../assets/logo-white.svg"
+import "./openbridge-landing.css"
 
 /* OpenBridge landing page.
    The hero is a cobalt field of live toggle switches, edge to edge. The word OPENBRIDGE is spelled
@@ -21,14 +22,10 @@ export type OpenBridgeLandingProps = {
   name?: string
   /** Repository URL used by every GitHub link. */
   repo?: string
-  /** Stylesheet for the three web fonts. Pass "" to use the system fallbacks. */
-  fontHref?: string
   className?: string
   style?: React.CSSProperties
 }
 
-const FONT_HREF =
-  "https://fonts.googleapis.com/css2?family=Funnel+Display:wght@500;600&family=Funnel+Sans:wght@400;500&family=Martian+Mono:wght@400;500&display=swap"
 const DISPLAY = "\"Funnel Display\",\"Funnel Sans\",\"Segoe UI\",system-ui,sans-serif"
 const SANS = "\"Funnel Sans\",\"Segoe UI\",system-ui,sans-serif"
 const MONO = "\"Martian Mono\",ui-monospace,\"SF Mono\",Menlo,Consolas,monospace"
@@ -768,6 +765,30 @@ const INSTALL_ROWS: [string, string][] = [
 
 const FAQ: { q: string; a: React.ReactNode }[] = [
   {
+    q: "How do I run OpenCode models in Claude Code directly (including free models)?",
+    a: <>Install Node.js 20+, the OpenCode CLI, and Claude Code. Run <code>opencode auth login</code>, then <code>npx github:d-kavinraja/openbridge claude</code>. Models from every connected provider — including the free OpenCode Zen tier — appear in <code>/model</code>.</>,
+  },
+  {
+    q: "Is OpenBridge an OpenCode bridge, a Claude Code proxy, or a local gateway?",
+    a: <>All three describe the same thing: OpenBridge starts a short-lived local gateway on <code>127.0.0.1</code>, points Claude Code at it, translates and routes requests to the providers connected in OpenCode, then shuts it down when Claude Code exits.</>,
+  },
+  {
+    q: "Can I use multiple providers in one Claude Code session?",
+    a: <>Yes. Connect providers once with <code>opencode auth login</code> (an <code>OPENROUTER_API_KEY</code> environment variable also counts), then switch between them live with <code>/model</code>. Each terminal session keeps its own pinned model.</>,
+  },
+  {
+    q: "Does OpenBridge work on Windows, macOS, and Linux?",
+    a: <>Yes. Node.js 20+ is required on all three; Windows shims run through <code>cmd.exe /d /s /c</code> so argument arrays stay safe.</>,
+  },
+  {
+    q: "Is OpenBridge free and open source?",
+    a: <>Yes. OpenBridge is MIT-licensed and free to install from GitHub. You only need the provider credentials you already have; free tiers such as OpenCode Zen work too.</>,
+  },
+  {
+    q: "Does OpenBridge send my code to its own servers?",
+    a: <>No. OpenBridge runs entirely on your machine as a local <code>127.0.0.1</code> process. Requests go from your machine directly to the providers you configured in OpenCode.</>,
+  },
+  {
     q: "“No connected providers”",
     a: <>OpenCode has no credential yet. Run <code>opencode auth login</code>, then <code>openbridge --list</code>. A provider environment variable such as <code>OPENROUTER_API_KEY</code> also counts.</>,
   },
@@ -855,34 +876,12 @@ export default function OpenBridgeLanding({
   splitAt = 4,
   name = "openbridge",
   repo = "https://github.com/d-kavinraja/openbridge",
-  fontHref = FONT_HREF,
   className,
   style,
 }: OpenBridgeLandingProps) {
   const rootRef = React.useRef(null as HTMLDivElement | null)
   const heroRef = React.useRef(null as HTMLElement | null)
   const [ready, setReady] = React.useState(false)
-  const [fontsOk, setFontsOk] = React.useState(!fontHref)
-  // the board waits for the three faces (or 1.6 s at most), so it is laid out once, around the real type
-  React.useEffect(() => {
-    if (fontsOk) return
-    const t = window.setTimeout(() => setFontsOk(true), 1600)
-    return () => window.clearTimeout(t)
-  }, [fontsOk])
-  // safety net: never leave the hero copy hidden if the board cannot mount
-  React.useEffect(() => {
-    if (ready) return
-    const t = window.setTimeout(() => setReady(true), 2200)
-    return () => window.clearTimeout(t)
-  }, [ready])
-  const onFonts = React.useCallback(() => {
-    const f = (document as Document & { fonts?: { load: (s: string) => Promise<unknown> } }).fonts
-    if (!f) return setFontsOk(true)
-    Promise.all(["600 40px \"Funnel Display\"", "400 17px \"Funnel Sans\"", "400 13px \"Martian Mono\""].map((x) => f.load(x))).then(
-      () => setFontsOk(true),
-      () => setFontsOk(true),
-    )
-  }, [])
   const onReady = React.useCallback(() => setReady(true), [])
 
   // keep hero right card same height as left card on desktop row layout
@@ -985,18 +984,17 @@ export default function OpenBridgeLanding({
 
   return (
     <div ref={rootRef} className={"ob-root" + (ready ? " is-ready" : "") + (className ? " " + className : "")} style={vars}>
-      <style>{CSS}</style>
-      {fontHref && <link rel="stylesheet" href={fontHref} onLoad={onFonts} onError={() => setFontsOk(true)} />}
+      <a className="ob-skip" href="#main">Skip to content</a>
 
       <section ref={heroRef} className="ob-hero" style={{ minHeight: height }} id="top">
-        <Board hostRef={heroRef} word={word} splitAt={splitAt} armed={fontsOk} onReady={onReady} />
+        <Board hostRef={heroRef} word={word} splitAt={splitAt} armed={true} onReady={onReady} />
         <header className="ob-head">
-          <a className="ob-logo ob-in" href="#top" data-quiet style={{ "--d": "0.1s" } as React.CSSProperties}>
-            <img className="ob-logo-img" src={logoWhiteUrl} alt="openbridge" />
+          <a className="ob-logo ob-in" href="#top" aria-label="openbridge home" data-quiet style={{ "--d": "0s" } as React.CSSProperties}>
+            <img className="ob-logo-img" src={logoWhiteUrl} alt="openbridge" width="1200" height="360" decoding="async" />
           </a>
-          <nav className="ob-nav ob-in" aria-label="Sections" data-quiet style={{ "--d": "0.2s" } as React.CSSProperties}>
-            <a href="#bridge">How it works</a>
+          <nav className="ob-nav ob-in" aria-label="Sections" data-quiet style={{ "--d": "0.05s" } as React.CSSProperties}>
             <a href="#capabilities">Capabilities</a>
+            <a href="#bridge">How it works</a>
             <a href="#cli">CLI</a>
             <a href="#install">Install</a>
             <a href={repo} target="_blank" rel="noreferrer">
@@ -1007,17 +1005,18 @@ export default function OpenBridgeLanding({
         <div className="ob-copy">
           <h1 className="ob-h1" data-quiet>
             <span className="ob-vh">{name}, </span>
-            <span className="ob-line ob-in" style={{ "--d": "1.15s" } as React.CSSProperties}>
+            <span className="ob-line ob-in" style={{ "--d": "0.1s" } as React.CSSProperties}>
               Your OpenCode models.
             </span>
-            <span className="ob-line ob-in" style={{ "--d": "1.5s" } as React.CSSProperties}>
+            <span className="ob-line ob-in" style={{ "--d": "0.2s" } as React.CSSProperties}>
               Inside Claude Code.
             </span>
           </h1>
           <div className="ob-side" data-quiet>
-            <p className="ob-lede ob-in" style={{ "--d": "1.3s" } as React.CSSProperties}>
-              OpenBridge starts a short-lived local proxy, points Claude Code at it, and tears it down when Claude Code exits. Every provider connected in OpenCode shows up in <code>/model</code>.            </p>
-            <div className="ob-hero-actions ob-in" style={{ "--d": "1.5s" } as React.CSSProperties}>
+            <p className="ob-lede ob-in" style={{ "--d": "0.15s" } as React.CSSProperties}>
+              Run OpenCode models in Claude Code directly (including free models) and connected providers. OpenBridge is a free, open-source local gateway that starts a short-lived proxy on <code>127.0.0.1</code>, points Claude Code at it, and tears it down when Claude Code exits. Every provider shows up in <code>/model</code>.
+            </p>
+            <div className="ob-hero-actions ob-in" style={{ "--d": "0.2s" } as React.CSSProperties}>
               <a className="ob-cta" href="#install">
                 Get started
               </a>
@@ -1029,7 +1028,7 @@ export default function OpenBridgeLanding({
         </div>
       </section>
 
-      <main className="ob-page">
+      <main className="ob-page" id="main" tabIndex={-1}>
         <section className="ob-work" id="capabilities" aria-label="Capabilities">
           <article className="ob-project" data-ob-reveal>
             <div className="ob-ptext">
@@ -1058,6 +1057,43 @@ export default function OpenBridgeLanding({
             <FailoverSpecimen />
           </article>
 
+        </section>
+
+        <section className="ob-compare" id="compare" aria-labelledby="ob-compare-h" data-ob-reveal>
+          <h2 className="ob-h2 ob-process-h" id="ob-compare-h">OpenBridge vs. a static Claude Code proxy</h2>
+          <div className="ob-compare-wrap">
+            <table className="ob-compare-table">
+              <thead>
+                <tr>
+                  <th scope="col">Capability</th>
+                  <th scope="col">OpenBridge</th>
+                  <th scope="col">Claude Code with a hand-set <code>ANTHROPIC_BASE_URL</code></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">Live <code>/model</code> catalog</th>
+                  <td>Shows models from OpenCode-connected providers (including free models) through a local proxy.</td>
+                  <td>No local proxy serving an OpenCode-backed model catalog.</td>
+                </tr>
+                <tr>
+                  <th scope="row">Per-session model pinning</th>
+                  <td>Each Claude Code session keeps its own <code>/model</code> selection.</td>
+                  <td>Model choice is usually shared/global through environment or static config.</td>
+                </tr>
+                <tr>
+                  <th scope="row">Auth failure handling</th>
+                  <td>On 401/403, marks the provider invalid, reroutes, and heals the stale session pin.</td>
+                  <td>Manual endpoint, key, or model reconfiguration is required.</td>
+                </tr>
+                <tr>
+                  <th scope="row">Lifecycle</th>
+                  <td>Ephemeral local gateway on <code>127.0.0.1</code>; starts and stops with Claude Code.</td>
+                  <td>Static URL or separately managed proxy process.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </section>
 
         <section className="ob-process" id="bridge" aria-labelledby="ob-process-h">
@@ -1119,6 +1155,16 @@ export default function OpenBridgeLanding({
             </article>
           </div>
 
+          <nav className="ob-doclinks" aria-label="Documentation" data-ob-reveal>
+            <a href={repo + "/blob/main/docs/installation.md"} target="_blank" rel="noreferrer">Claude Code + OpenCode installation guide ↗</a>
+            <a href={repo + "/blob/main/docs/architecture.md"} target="_blank" rel="noreferrer">OpenBridge local gateway architecture ↗</a>
+            <a href={repo + "/blob/main/docs/troubleshooting.md"} target="_blank" rel="noreferrer">OpenBridge troubleshooting guide ↗</a>
+            <a href={repo} target="_blank" rel="noreferrer">OpenBridge on GitHub ↗</a>
+          </nav>
+        </section>
+
+        <section className="ob-faq-sec" id="faq" aria-labelledby="ob-faq-h">
+          <h2 className="ob-h2 ob-process-h" id="ob-faq-h" data-ob-reveal>OpenBridge FAQ</h2>
           <div className="ob-faq" data-ob-reveal>
             {FAQ.map(({ q, a }) => (
               <details key={q}>
@@ -1127,12 +1173,6 @@ export default function OpenBridgeLanding({
               </details>
             ))}
           </div>
-          <nav className="ob-doclinks" aria-label="Documentation" data-ob-reveal>
-            <a href={repo + "/blob/main/docs/architecture.md"} target="_blank" rel="noreferrer">docs/architecture.md ↗</a>
-            <a href={repo + "/blob/main/docs/troubleshooting.md"} target="_blank" rel="noreferrer">docs/troubleshooting.md ↗</a>
-            <a href={repo + "/blob/main/docs/installation.md"} target="_blank" rel="noreferrer">docs/installation.md ↗</a>
-            <a href={repo} target="_blank" rel="noreferrer">GitHub repository ↗</a>
-          </nav>
         </section>
 
         <section className="ob-contact" id="install" aria-labelledby="ob-contact-h">
@@ -1161,171 +1201,3 @@ export default function OpenBridgeLanding({
   )
 }
 
-/* Four type sizes on the whole page: 13 (mono meta), 17 (body), the heading size and the closing address. */
-const CSS =
-  ".ob-root{--ob-cobalt:#2236d9;--ob-ink:#0d1030;--ob-paper:#eef0f6;--ob-white:#f4f5fa;--ob-soft:#4a4f72;--ob-line:rgba(13,16,48,.14);--ob-g:clamp(16px,3.4vw,52px);--ob-f1:13px;--ob-f2:17px;--ob-f3:clamp(28px,3.5vw,52px);--ob-f4:clamp(30px,8.2vw,132px);--ob-ease:cubic-bezier(.22,1,.36,1);box-sizing:border-box;width:100%;position:relative;background:var(--ob-paper);color:var(--ob-ink);font-family:var(--ob-sans);font-size:var(--ob-f2);line-height:1.5;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}" +
-  ".ob-root *,.ob-root *::before,.ob-root *::after{box-sizing:border-box}" +
-  ".ob-root :where(a,button){color:inherit;font:inherit;text-decoration:none;background:none;border:0;padding:0;margin:0;cursor:pointer}" +
-  ".ob-root :where(h1,h2,h3,p,ol,li,figure,figcaption){margin:0;padding:0;font:inherit;list-style:none}" +
-  ".ob-root :where(code){font-family:var(--ob-mono)}" +
-  ".ob-vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}" +
-  ".ob-meta{font-family:var(--ob-mono);font-size:var(--ob-f1);line-height:1.5;letter-spacing:0;font-variant-numeric:tabular-nums}" +
-  ".ob-body{font-size:var(--ob-f2);color:var(--ob-soft);max-width:38ch;text-wrap:pretty}" +
-  ".ob-h2{font-family:var(--ob-display);font-weight:600;font-size:var(--ob-f3);line-height:1.04;letter-spacing:-.02em;text-wrap:balance}" +
-  /* hero */
-  ".ob-hero{position:relative;display:grid;grid-template-rows:auto 1fr auto;padding:clamp(14px,2.2vw,28px) var(--ob-g) 56px;background:var(--ob-cobalt);color:var(--ob-white);overflow:hidden;cursor:crosshair;touch-action:pan-y;user-select:none;-webkit-user-select:none}" +
-  ".ob-board{position:absolute;left:0;top:0;display:block;max-width:none;pointer-events:none}" +
-  ".ob-head{position:relative;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:2px 16px}" +
-  ".ob-logo{display:inline-flex;align-items:center;gap:10px;font-family:var(--ob-display);font-weight:600;font-size:var(--ob-f2);line-height:1;padding:8px 0;cursor:pointer}" +
-  ".ob-logo-img{display:block;width:auto;height:clamp(34px,4vw,52px);flex:none}" +
-  ".ob-nav{display:flex;flex-wrap:wrap;gap:2px clamp(14px,2.2vw,32px);font-family:var(--ob-mono);font-size:var(--ob-f1);cursor:default}" +
-  ".ob-nav a{padding:8px 0;cursor:pointer;background:linear-gradient(currentColor,currentColor) left calc(100% - 4px)/0 1px no-repeat;transition:background-size .35s var(--ob-ease)}" +
-  ".ob-copy{grid-row:3;position:relative;display:flex;justify-content:space-between;align-items:flex-end;gap:24px clamp(24px,5vw,96px);cursor:default}" +
-  ".ob-h1{flex:0 0 auto;font-family:var(--ob-display);font-weight:600;font-size:var(--ob-f3);line-height:1.04;letter-spacing:-.02em}" +
-  ".ob-line{display:block;white-space:nowrap}" +
-  ".ob-side{flex:1 1 56ch;max-width:92ch;min-width:30ch;display:flex;flex-direction:column;align-items:flex-start;justify-content:flex-start;gap:12px}" +
-  ".ob-lede{font-size:var(--ob-f2);line-height:1.45;color:var(--ob-white);text-wrap:pretty}" +
-  ".ob-lede code{background:rgba(13,16,48,.28);border-radius:5px;padding:.08em .34em}" +
-  ".ob-hero-actions{display:flex;flex-wrap:wrap;align-items:center;gap:12px 20px}" +
-  ".ob-ghost{font-family:var(--ob-mono);font-size:var(--ob-f1);padding:8px 0;background:linear-gradient(currentColor,currentColor) left calc(100% - 4px)/0 1px no-repeat;transition:background-size .35s var(--ob-ease)}" +
-  ".ob-cta{display:inline-flex;align-items:center;justify-content:center;min-height:48px;padding:0 24px;border-radius:999px;background:var(--ob-white);color:var(--ob-ink);font-weight:500;font-size:var(--ob-f2);transition:transform .3s var(--ob-ease),background-color .3s}" +
-  ".ob-cta:active{transform:scale(.97)}" +
-  ".ob-root :where(a,button):focus-visible{outline:2px solid currentColor;outline-offset:4px;border-radius:6px}" +
-  /* hero arrival: copy rises after the board has spelled the name */
-  ".ob-in{opacity:0;translate:0 16px;transition:opacity .9s var(--ob-ease),translate .9s var(--ob-ease);transition-delay:var(--d,0s)}" +
-  ".ob-root.is-ready .ob-in{opacity:1;translate:0 0}" +
-  /* 21st's preview frame covers the top-left corner: on short, narrow-ish frames the logo joins the nav at the right */
-  "@media (max-height:520px) and (min-width:560px){.ob-head{justify-content:flex-end;gap:clamp(18px,3vw,40px)}}" +
-  "@media (max-width:420px){.ob-nav{gap:12px}}" +
-  "@media (max-width:900px){.ob-copy{flex-direction:column;align-items:flex-start}.ob-side{flex:none;width:100%;min-width:0}}" +
-  "@media (max-width:599px){.ob-copy{flex-direction:column;align-items:flex-start}.ob-side{flex:none;width:100%;min-width:0}.ob-line{white-space:normal}}" +
-  /* page */
-  ".ob-page{padding:0 var(--ob-g)}" +
-  ".ob-work{display:grid;gap:clamp(64px,9vw,140px);padding:clamp(72px,10vw,160px) 0}" +
-  ".ob-project{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);align-items:center;gap:clamp(28px,5vw,96px)}" +
-  ".ob-project.is-flip .ob-ptext{order:2}" +
-  ".ob-ptext{display:grid;gap:16px;justify-items:start}" +
-  ".ob-kicker{color:var(--ob-cobalt);text-transform:uppercase;letter-spacing:.08em}" +
-  ".ob-credit{color:var(--ob-cobalt);padding-top:12px;border-top:1px solid var(--ob-line);min-width:min(100%,24ch)}" +
-  ".ob-spec{position:relative;display:flex;align-items:center;justify-content:center;aspect-ratio:7/5;border-radius:clamp(18px,2vw,28px);background-color:var(--ob-cobalt);background-image:radial-gradient(circle,rgba(122,139,246,.42) 0 3px,transparent 3.6px);background-size:27px 27px;background-position:center;padding:clamp(24px,3.5vw,36px);box-sizing:border-box;width:100%;overflow:hidden}" +
-  ".ob-spec-card{aspect-ratio:auto}" +
-  ".ob-root [data-ob-reveal]{opacity:0;translate:0 24px;transition:opacity 1s var(--ob-ease),translate 1s var(--ob-ease)}" +
-  ".ob-root [data-ob-reveal].is-in{opacity:1;translate:0 0}" +
-  ".ob-project .ob-spec{opacity:0;translate:0 32px;transition:opacity 1s var(--ob-ease) .18s,translate 1s var(--ob-ease) .18s}" +
-  ".ob-project.is-in .ob-spec{opacity:1;translate:0 0}" +
-  /* specimens: floating white card on the dotted cobalt field */
-  ".ob-card{position:relative;width:100%;height:100%;max-width:100%;margin:0;min-width:0;display:flex;flex-direction:column;justify-content:space-between;gap:12px;padding:20px;border-radius:16px;box-sizing:border-box;background:var(--ob-white);color:var(--ob-ink);box-shadow:0 1px 0 rgba(255,255,255,.4) inset,0 24px 48px -20px rgba(6,10,60,.55)}" +
-  ".ob-card-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:2px 10px;color:var(--ob-soft)}" +
-  ".ob-card-head span{min-width:0;overflow-wrap:anywhere}" +
-  ".ob-live{color:var(--ob-cobalt);font-weight:500;white-space:nowrap}" +
-  ".ob-live.is-warn{color:var(--ob-soft)}" +
-  ".ob-mini{display:inline-flex;align-items:center;justify-content:center;min-height:32px;padding:5px 12px;border-radius:999px;background:var(--ob-cobalt);color:var(--ob-white);font-family:var(--ob-mono);font-size:var(--ob-f1);font-weight:500;white-space:nowrap;transition:transform .25s var(--ob-ease),background-color .25s var(--ob-ease)}" +
-  ".ob-mini:active{transform:scale(.97)}" +
-  ".ob-mini[disabled]{opacity:.55;cursor:default}" +
-  /* gateway flow */
-  ".ob-flow{display:grid;gap:4px}" +
-  ".ob-node{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:2px 10px;padding:8px 12px;border:1px solid var(--ob-line);border-radius:10px;font-family:var(--ob-mono);font-size:var(--ob-f1)}" +
-  ".ob-node strong{font-family:var(--ob-sans);font-weight:500;font-size:var(--ob-f2);line-height:1.25}" +
-  ".ob-node span{color:var(--ob-soft);text-align:right}" +
-  ".ob-node-mid{border-color:var(--ob-cobalt);background:rgba(34,54,217,.06)}" +
-  ".ob-wire{position:relative;height:10px;margin-left:22px;border-left:1px dashed rgba(13,16,48,.28)}" +
-  ".ob-wire i{position:absolute;left:-3px;top:0;width:5px;height:5px;border-radius:50%;background:var(--ob-cobalt);opacity:0}" +
-  ".ob-flow-card.is-running .ob-wire i{animation:ob-drop 1s linear infinite}" +
-  ".ob-flow-card.is-running .ob-wire i:nth-child(2){animation-delay:.5s}" +
-  "@keyframes ob-drop{0%{opacity:0;translate:0 0}20%{opacity:1}100%{opacity:0;translate:0 10px}}" +
-  ".ob-log{display:grid;gap:2px;align-content:start;padding:10px 12px;border-radius:10px;background:var(--ob-ink);color:rgba(244,245,250,.78);font-family:var(--ob-mono);font-size:var(--ob-f1);line-height:1.65;height:132px;overflow-y:auto;scrollbar-width:thin}" +
-  ".ob-logline{display:flex;gap:8px;white-space:pre-wrap;overflow-wrap:anywhere;animation:ob-fade .3s var(--ob-ease) both}" +
-  ".ob-logkey{color:#8d9bff;flex:none}" +
-  ".ob-dim{color:rgba(244,245,250,.55)}" +
-  "@keyframes ob-fade{from{opacity:0;translate:0 4px}to{opacity:1;translate:0 0}}" +
-  /* sessions */
-  ".ob-session{display:grid;gap:6px;padding:10px 12px;border:1px solid var(--ob-line);border-radius:10px;transition:border-color .3s,background-color .3s}" +
-  ".ob-session.is-write{border-color:var(--ob-cobalt);background:rgba(34,54,217,.05)}" +
-  ".ob-session-id{display:flex;align-items:center;justify-content:space-between;gap:10px;color:var(--ob-soft)}" +
-  ".ob-model{display:block;font-family:var(--ob-mono);font-size:var(--ob-f1);color:var(--ob-ink);overflow-wrap:anywhere}" +
-  ".ob-note{color:var(--ob-soft)}" +
-  /* providers */
-  ".ob-providers{display:grid;border-top:1px solid var(--ob-line)}" +
-  ".ob-provider{display:flex;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--ob-line);font-family:var(--ob-mono);font-size:var(--ob-f1)}" +
-  ".ob-pdot{width:7px;height:7px;border-radius:50%;background:var(--ob-line);flex:none}" +
-  ".ob-provider.is-active .ob-pdot{background:var(--ob-cobalt)}" +
-  ".ob-provider.is-down .ob-pdot{opacity:.4}" +
-  ".ob-provider.is-down .ob-pname,.ob-provider.is-down .ob-pmodel{color:var(--ob-soft);text-decoration:line-through}" +
-  ".ob-pname{font-weight:500}" +
-  ".ob-pmodel{min-width:0;flex:1;color:var(--ob-soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;overflow-wrap:normal}" +
-  ".ob-pstate{margin-left:auto;color:var(--ob-soft)}" +
-  ".ob-provider.is-active .ob-pstate{color:var(--ob-cobalt);font-weight:500}" +
-  /* install rows */
-  ".ob-cmd{display:grid;gap:4px;padding:9px 10px;border:1px solid var(--ob-line);border-radius:10px;background:var(--ob-white)}" +
-  ".ob-cmd-top{display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--ob-soft)}" +
-  ".ob-cmd-code{display:block;font-family:var(--ob-mono);font-size:var(--ob-f1);line-height:1.6;color:var(--ob-ink);overflow-wrap:anywhere}" +
-  ".ob-cmd .ob-mini{min-height:26px;padding:3px 10px;background:var(--ob-ink);min-width:calc(6ch + 20px)}" +
-  /* CLI */
-  ".ob-cli{padding:clamp(24px,4vw,64px) 0 0;border-top:1px solid var(--ob-line)}" +
-  ".ob-duo{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch;grid-auto-rows:1fr;gap:clamp(18px,2.6vw,32px)}" +
-  ".ob-panel{display:flex;flex-direction:column;height:100%;padding:clamp(18px,2.4vw,26px);border:1px solid var(--ob-line);border-radius:18px;background:#fff;color:var(--ob-ink);min-width:0}" +
-  ".ob-panel-head{display:grid;gap:4px;padding-bottom:clamp(12px,1.6vw,18px);border-bottom:1px solid var(--ob-line)}" +
-  ".ob-panel-title{font-family:var(--ob-display);font-weight:600;font-size:var(--ob-f2);line-height:1.2;letter-spacing:-.01em}" +
-  ".ob-panel-head .ob-meta{color:var(--ob-soft)}" +
-  ".ob-prow{display:grid;gap:6px;padding:11px 0;border-bottom:1px solid var(--ob-line);min-width:0}" +
-  ".ob-prow-desc{font-family:var(--ob-sans);font-size:var(--ob-f1);line-height:1.5;color:var(--ob-soft)}" +
-  ".ob-prow-line{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;min-width:0}" +
-  ".ob-prow-line code{flex:1;min-width:0;font-family:var(--ob-mono);font-size:var(--ob-f1);line-height:1.6;color:var(--ob-ink);overflow-wrap:anywhere}" +
-  ".ob-prow .ob-mini{min-height:28px;padding:4px 11px;background:transparent;color:var(--ob-ink);box-shadow:inset 0 0 0 1px var(--ob-line);min-width:calc(6ch + 22px)}" +
-  ".ob-callout{margin-top:auto;padding:10px 12px;border-left:3px solid var(--ob-cobalt);border-radius:0 10px 10px 0;background:rgba(34,54,217,.06);color:var(--ob-soft)}" +
-  ".ob-callout code{font-family:var(--ob-mono);color:var(--ob-ink)}" +
-  ".ob-faq{margin-top:clamp(28px,4vw,52px);border-top:1px solid var(--ob-line)}" +
-  ".ob-faq details{border-bottom:1px solid var(--ob-line)}" +
-  ".ob-faq summary{display:flex;justify-content:space-between;gap:14px;padding:14px 0;font-family:var(--ob-sans);font-size:var(--ob-f2);font-weight:500;cursor:pointer;list-style:none}" +
-  ".ob-faq summary::-webkit-details-marker{display:none}" +
-  ".ob-faq summary::after{content:\"+\";font-family:var(--ob-mono);color:var(--ob-cobalt);transition:rotate .3s var(--ob-ease)}" +
-  ".ob-faq details[open] summary::after{rotate:45deg}" +
-  ".ob-faq p{padding:0 0 14px;color:var(--ob-soft);max-width:70ch;font-size:var(--ob-f2)}" +
-  ".ob-faq code{font-family:var(--ob-mono);font-size:var(--ob-f1);background:rgba(13,16,48,.06);border-radius:4px;padding:.06em .3em;overflow-wrap:anywhere}" +
-  ".ob-doclinks{display:flex;flex-wrap:wrap;gap:8px 22px;padding-top:18px;font-family:var(--ob-mono);font-size:var(--ob-f1)}" +
-  ".ob-doclinks a{color:var(--ob-cobalt);padding:4px 0;background:linear-gradient(currentColor,currentColor) left calc(100% - 2px)/0 1px no-repeat;transition:background-size .35s var(--ob-ease)}" +
-  /* steps: each row unfolds and its switch turns on as it reaches the middle of the screen */
-  ".ob-process{padding:clamp(24px,4vw,64px) 0 0;border-top:1px solid var(--ob-line)}" +
-  ".ob-process-h{padding:clamp(40px,6vw,96px) 0 clamp(28px,4vw,56px)}" +
-  ".ob-steps{display:grid}" +
-  ".ob-step{display:grid;grid-template-columns:auto 4.5ch minmax(0,1fr) minmax(0,1fr);align-items:start;gap:8px clamp(16px,3vw,48px);padding:clamp(22px,3vw,36px) 0;border-bottom:1px solid var(--ob-line)}" +
-  ".ob-sw{position:relative;display:block;width:52px;height:30px;border-radius:15px;background:color-mix(in srgb,var(--ob-cobalt) calc(var(--p,0)*100%),rgba(13,16,48,.12));margin-top:4px}" +
-  ".ob-sw-knob{position:absolute;left:4px;top:4px;width:22px;height:22px;border-radius:50%;background:var(--ob-white);box-shadow:0 1px 3px rgba(6,10,60,.3);translate:calc(var(--p,0)*22px) 0}" +
-  ".ob-num{padding-top:8px;color:var(--ob-cobalt)}" +
-  ".ob-step-t{font-family:var(--ob-display);font-weight:600;font-size:var(--ob-f3);line-height:1.04;letter-spacing:-.02em;opacity:calc(.28 + var(--p,0)*.72)}" +
-  ".ob-step-d{padding-top:6px;clip-path:inset(0 0 calc((1 - var(--p,0))*100%) 0);opacity:min(1,calc(var(--p,0)*4))}" +
-  "@media (max-width:899px){.ob-duo{grid-template-columns:minmax(0,1fr);grid-auto-rows:auto}.ob-panel{height:auto}.ob-callout{margin-top:14px}}" +
-  "@media (max-width:719px){.ob-project,.ob-project.is-flip{grid-template-columns:minmax(0,1fr)}.ob-project.is-flip .ob-ptext{order:0}.ob-step{grid-template-columns:auto minmax(0,1fr)}.ob-num{display:none}.ob-step-d{grid-column:2}.ob-sw-s:nth-child(n+10){display:none}}" +
-  /* contact */
-  ".ob-contact{display:grid;justify-items:start;gap:clamp(20px,3vw,40px);padding:clamp(64px,8vw,128px) 0 clamp(56px,7vw,112px)}" +
-  ".ob-contact-meta{color:var(--ob-soft)}" +
-  ".ob-contact-meta code{background:rgba(13,16,48,.06);border-radius:4px;padding:.06em .3em}" +
-  ".ob-root .ob-mail{font-family:var(--ob-display);font-weight:600;font-size:var(--ob-f4);line-height:1;letter-spacing:-.035em;white-space:nowrap;color:var(--ob-cobalt);padding-bottom:.06em;background:linear-gradient(currentColor,currentColor) left bottom/100% 3px no-repeat;transition:background-size .5s var(--ob-ease),opacity 1s var(--ob-ease),translate 1s var(--ob-ease)}" +
-  ".ob-mail-btn{text-align:left;cursor:pointer}" +
-  ".ob-command{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 14px;max-width:100%;min-width:0}" +
-  ".ob-command-cta{display:inline;padding:4px 0;font-family:var(--ob-mono);font-size:var(--ob-f2);font-weight:500;line-height:1.5;color:var(--ob-cobalt);text-decoration:underline;text-underline-offset:5px;text-decoration-thickness:2px;text-align:left;overflow-wrap:anywhere;transition:color .25s}" +
-  ".ob-copied{padding:2px 9px;border-radius:999px;background:var(--ob-cobalt);color:var(--ob-white);opacity:0;translate:0 2px;transition:opacity .2s var(--ob-ease),translate .2s var(--ob-ease);white-space:nowrap;min-width:7ch;text-align:center}" +
-  ".ob-copied.is-on{opacity:1;translate:0 0}" +
-  ".ob-row{display:flex;gap:8px}" +
-  ".ob-sw-s{width:30px;height:18px;border-radius:9px;margin:0}" +
-  ".ob-sw-s .ob-sw-knob{left:3px;top:3px;width:12px;height:12px;translate:0 0;transition:translate .34s var(--ob-ease) calc(var(--i)*45ms + .2s)}" +
-  ".ob-sw-s{background:rgba(13,16,48,.12);transition:background-color .34s var(--ob-ease) calc(var(--i)*45ms + .2s)}" +
-  ".ob-row.is-in .ob-sw-s{background:var(--ob-cobalt)}" +
-  ".ob-row.is-in .ob-sw-s .ob-sw-knob{translate:12px 0}" +
-  /* a click flips one pill against the reveal wave: is-on / is-off win by source order */
-  ".ob-row .ob-sw-s{cursor:pointer;padding:0}" +
-  ".ob-row .ob-sw-s.is-off{background:rgba(13,16,48,.12)}" +
-  ".ob-row .ob-sw-s.is-off .ob-sw-knob{translate:0 0}" +
-  ".ob-row .ob-sw-s.is-on{background:var(--ob-cobalt)}" +
-  ".ob-row .ob-sw-s.is-on .ob-sw-knob{translate:12px 0}" +
-  ".ob-row .ob-sw-s.is-on,.ob-row .ob-sw-s.is-off{transition:background-color .2s var(--ob-ease) 0s}" +
-  ".ob-row .ob-sw-s.is-on .ob-sw-knob,.ob-row .ob-sw-s.is-off .ob-sw-knob{transition:translate .2s var(--ob-ease) 0s}" +
-  ".ob-foot{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px 32px;padding:24px var(--ob-g) 32px;border-top:1px solid var(--ob-line);color:var(--ob-soft)}" +
-  ".ob-foot-nav{display:flex;flex-wrap:wrap;gap:8px 24px}" +
-  ".ob-foot-nav a{padding:6px 0}" +
-  "@media (hover:hover) and (pointer:fine){.ob-nav a:hover,.ob-foot-nav a:hover{background-size:100% 1px}.ob-cta:hover{background:#fff}.ob-ghost:hover,.ob-doclinks a:hover{background-size:100% 1px}.ob-mail:hover{background-size:100% 3px}.ob-foot-nav a:hover{color:var(--ob-ink)}.ob-mini:hover{background:var(--ob-ink)}.ob-cmd .ob-mini:hover{background:var(--ob-cobalt)}.ob-prow .ob-mini:hover{background:var(--ob-cobalt);color:var(--ob-white)}.ob-command-cta:hover{color:var(--ob-ink)}.ob-row .ob-sw-s:hover{filter:brightness(1.12)}}" +
-  ":where(.dark) .ob-root{--ob-paper:#0b0e24;--ob-ink:#eef0f6;--ob-soft:#a6abcc;--ob-line:rgba(238,240,246,.14)}" +
-  ":where(.dark) .ob-root .ob-mail,:where(.dark) .ob-root .ob-num,:where(.dark) .ob-root .ob-credit,:where(.dark) .ob-root .ob-kicker{color:#8d9bff}" +
-  ":where(.dark) .ob-root .ob-card,:where(.dark) .ob-root .ob-cmd{--ob-ink:#0d1030;--ob-soft:#4a4f72;--ob-line:rgba(13,16,48,.14)}" +
-  ":where(.dark) .ob-root .ob-cta{color:#0d1030}" +
-  "@media (prefers-reduced-motion:reduce){.ob-in,.ob-root [data-ob-reveal],.ob-project .ob-spec,.ob-tick,.ob-paybtn,.ob-pay-l,.ob-sw-s,.ob-sw-s .ob-sw-knob,.ob-root .ob-mail,.ob-session,.ob-faq summary::after{transition:none!important}.ob-pay-spin,.ob-wire i,.ob-logline{animation:none!important};.ob-copied{translate:0 0!important}}"

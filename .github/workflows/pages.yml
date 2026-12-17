@@ -1,14 +1,11 @@
-name: Pages
+﻿name: Pages
 
-# Deploys automatically when the website changes on main; the typecheck
-# below (and the website job in ci.yml) keeps a broken build from shipping.
-# workflow_dispatch remains for manual redeploys.
+# Deploys the website to GitHub Pages on push, and can also be run manually.
 on:
   push:
     branches: [main]
     paths:
       - "website/**"
-      - "assets/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 

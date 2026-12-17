@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://d-kavinraja.github.io/openbridge/sitemap.xml
