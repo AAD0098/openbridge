@@ -1,0 +1,167 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" width="1200" height="620" role="img" aria-labelledby="obTitle obDesc" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif">
+  <title id="obTitle">OpenBridge architecture</title>
+  <desc id="obDesc">Claude Code CLI sends Anthropic /v1/messages to the local OpenBridge gateway on 127.0.0.1, which translates, routes and streams to OpenCode auth, connected providers and the keyless free lane.</desc>
+
+  <defs>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#2563EB"/>
+    </marker>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#0891B2"/>
+    </marker>
+    <marker id="arrowPurple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#7C3AED"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#D97706"/>
+    </marker>
+    <linearGradient id="gatewayGlow" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#06B6D4" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0.04"/>
+    </linearGradient>
+    <linearGradient id="clientAccent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2236D9"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+    <linearGradient id="providerAccent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8B5CF6"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Card background -->
+  <rect x="0" y="0" width="1200" height="620" rx="20" fill="#FFFFFF"/>
+  <rect x="0.5" y="0.5" width="1199" height="619" rx="20" fill="none" stroke="#D0D7DE"/>
+
+  <!-- Title -->
+  <text x="44" y="52" fill="#1F2328" font-size="19" font-weight="700" letter-spacing="0.2">OpenBridge architecture</text>
+  <text x="44" y="76" fill="#656D76" font-size="12.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">one local process · ephemeral port · zero runtime dependencies</text>
+
+  <!-- ===================== LEFT: CLIENT LAYER ===================== -->
+  <g>
+    <rect x="40" y="100" width="286" height="300" rx="16" fill="#F2F6FF" stroke="#2236D9" stroke-opacity="0.30"/>
+    <rect x="40" y="100" width="286" height="4" rx="2" fill="url(#clientAccent)"/>
+    <text x="64" y="136" fill="#2236D9" font-size="11" font-weight="700" letter-spacing="1.4">CLIENT LAYER</text>
+    <text x="64" y="160" fill="#1F2328" font-size="16" font-weight="700">Claude Code CLI</text>
+
+    <rect x="64" y="180" width="238" height="46" rx="9" fill="#FFFFFF" stroke="#3B82F6" stroke-opacity="0.42"/>
+    <text x="78" y="199" fill="#2563EB" font-size="10.5" font-weight="700" letter-spacing="0.8">REQUEST</text>
+    <text x="78" y="216" fill="#1F2937" font-size="11.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">Anthropic /v1/messages</text>
+
+    <rect x="64" y="236" width="238" height="46" rx="9" fill="#FFFFFF" stroke="#3B82F6" stroke-opacity="0.42"/>
+    <text x="78" y="255" fill="#2563EB" font-size="10.5" font-weight="700" letter-spacing="0.8">TARGET</text>
+    <text x="78" y="272" fill="#1F2937" font-size="11.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">ANTHROPIC_BASE_URL</text>
+
+    <rect x="64" y="292" width="238" height="46" rx="9" fill="#FFFFFF" stroke="#3B82F6" stroke-opacity="0.42"/>
+    <text x="78" y="311" fill="#2563EB" font-size="10.5" font-weight="700" letter-spacing="0.8">LIVE SWITCHER</text>
+    <text x="78" y="328" fill="#1F2937" font-size="11.5">/model pick · pinned per session</text>
+
+    <text x="64" y="364" fill="#57606A" font-size="10.5">Isolated child env + settings file</text>
+    <text x="64" y="382" fill="#57606A" font-size="10.5">Your normal sessions stay untouched</text>
+  </g>
+
+  <!-- ===================== CENTER: GATEWAY ===================== -->
+  <g>
+    <rect x="376" y="96" width="440" height="308" rx="18" fill="url(#gatewayGlow)" stroke="#06B6D4" stroke-opacity="0.55"/>
+    <rect x="376" y="96" width="440" height="4" rx="2" fill="#10B981"/>
+    <text x="400" y="130" fill="#0E7490" font-size="11" font-weight="700" letter-spacing="1.4">LOCAL GATEWAY</text>
+    <text x="400" y="155" fill="#1F2328" font-size="16" font-weight="700">OpenBridge proxy</text>
+
+    <rect x="400" y="168" width="392" height="34" rx="8" fill="#ECFDFF" stroke="#06B6D4" stroke-opacity="0.45"/>
+    <text x="414" y="190" fill="#0E7490" font-size="12" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">127.0.0.1:&lt;ephemeral port&gt;</text>
+    <text x="778" y="190" fill="#0F766E" font-size="9.5" text-anchor="end">tears down on exit</text>
+
+    <!-- pipeline badges -->
+    <g>
+      <rect x="400" y="214" width="89" height="30" rx="7" fill="#FFFFFF" stroke="#06B6D4" stroke-opacity="0.55"/>
+      <text x="444.5" y="233" fill="#0E7490" font-size="10.5" text-anchor="middle">Catalog Sync</text>
+
+      <rect x="501" y="214" width="97" height="30" rx="7" fill="#FFFFFF" stroke="#06B6D4" stroke-opacity="0.55"/>
+      <text x="549.5" y="233" fill="#0E7490" font-size="10.5" text-anchor="middle">Translate</text>
+
+      <rect x="610" y="214" width="78" height="30" rx="7" fill="#FFFFFF" stroke="#06B6D4" stroke-opacity="0.55"/>
+      <text x="649" y="233" fill="#0E7490" font-size="10.5" text-anchor="middle">Route</text>
+
+      <rect x="700" y="214" width="92" height="30" rx="7" fill="#FFFFFF" stroke="#10B981" stroke-opacity="0.6"/>
+      <text x="746" y="233" fill="#047857" font-size="10.5" text-anchor="middle">SSE Stream</text>
+
+      <path d="M491 229 L499 229" stroke="#0891B2" stroke-width="1.6" marker-end="url(#arrowCyan)"/>
+      <path d="M600 229 L608 229" stroke="#0891B2" stroke-width="1.6" marker-end="url(#arrowCyan)"/>
+      <path d="M690 229 L698 229" stroke="#059669" stroke-width="1.6" marker-end="url(#arrowCyan)"/>
+    </g>
+
+    <!-- side notes -->
+    <rect x="400" y="260" width="392" height="128" rx="10" fill="#F6FEFF" stroke="#06B6D4" stroke-opacity="0.25"/>
+    <circle cx="416" cy="281" r="3" fill="#059669"/>
+    <text x="428" y="285" fill="#24292F" font-size="11">Foreground turns stream live over SSE</text>
+
+    <circle cx="416" cy="307" r="3" fill="#0891B2"/>
+    <text x="428" y="311" fill="#24292F" font-size="11">Background / alias calls buffered</text>
+
+    <circle cx="416" cy="333" r="3" fill="#0891B2"/>
+    <text x="428" y="337" fill="#24292F" font-size="11">Tool arguments buffered and repaired</text>
+
+    <circle cx="416" cy="359" r="3" fill="#D97706"/>
+    <text x="428" y="363" fill="#24292F" font-size="11">Background / alias 401 · 403 reroute silently</text>
+
+    <text x="400" y="394" fill="#6E7781" font-size="9.5">Foreground auth errors surface to Claude Code.</text>
+  </g>
+
+  <!-- ===================== RIGHT: PROVIDERS ===================== -->
+  <g>
+    <rect x="874" y="100" width="286" height="300" rx="16" fill="#F8F5FF" stroke="#8B5CF6" stroke-opacity="0.32"/>
+    <rect x="874" y="100" width="286" height="4" rx="2" fill="url(#providerAccent)"/>
+    <text x="898" y="136" fill="#6D28D9" font-size="11" font-weight="700" letter-spacing="1.4">PROVIDERS &amp; REGISTRY</text>
+
+    <rect x="898" y="150" width="238" height="58" rx="9" fill="#FFFFFF" stroke="#8B5CF6" stroke-opacity="0.35"/>
+    <text x="912" y="171" fill="#1F2328" font-size="11.5" font-weight="700">OpenCode Auth &amp; Catalog</text>
+    <text x="912" y="190" fill="#57606A" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">auth.json · opencode models</text>
+    <text x="912" y="203" fill="#57606A" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">models.dev</text>
+
+    <rect x="898" y="218" width="238" height="66" rx="9" fill="#FFFFFF" stroke="#8B5CF6" stroke-opacity="0.35"/>
+    <text x="912" y="239" fill="#1F2328" font-size="11.5" font-weight="700">Connected Providers</text>
+    <text x="912" y="258" fill="#57606A" font-size="10">OpenRouter · Google · NVIDIA</text>
+    <text x="912" y="273" fill="#57606A" font-size="10">custom OpenAI-compatible endpoints</text>
+
+    <rect x="898" y="294" width="238" height="66" rx="9" fill="#FFFBEB" stroke="#F59E0B" stroke-opacity="0.5"/>
+    <text x="912" y="315" fill="#B45309" font-size="11.5" font-weight="700">OpenCode Free Lane</text>
+    <text x="912" y="334" fill="#7A5C2E" font-size="10">keyless public lane, then local</text>
+    <text x="912" y="349" fill="#7A5C2E" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">opencode serve fallback</text>
+
+    <text x="898" y="382" fill="#6E7781" font-size="10.5">Provider /models only enriches names</text>
+  </g>
+
+  <!-- ===================== FLOW ARROWS ===================== -->
+  <path d="M330 250 C348 250 358 250 372 250" fill="none" stroke="#2563EB" stroke-width="2.4" marker-end="url(#arrowBlue)"/>
+  <text x="351" y="238" fill="#2236D9" font-size="10" text-anchor="middle">request</text>
+
+  <path d="M372 292 C358 292 348 292 330 292" fill="none" stroke="#0891B2" stroke-width="2.2" stroke-dasharray="6 4" marker-end="url(#arrowCyan)"/>
+  <text x="351" y="310" fill="#0E7490" font-size="10" text-anchor="middle">SSE</text>
+
+  <path d="M820 250 C836 250 846 250 860 250" fill="none" stroke="#7C3AED" stroke-width="2.4" marker-end="url(#arrowPurple)"/>
+  <text x="840" y="238" fill="#6D28D9" font-size="10" text-anchor="middle">route</text>
+
+  <path d="M860 292 C846 292 836 292 820 292" fill="none" stroke="#D97706" stroke-width="2.2" stroke-dasharray="6 4" marker-end="url(#arrowAmber)"/>
+  <text x="840" y="310" fill="#B45309" font-size="10" text-anchor="middle">stream</text>
+
+  <!-- ===================== FOOTER LEGEND ===================== -->
+  <g>
+    <path d="M64 446 L104 446" stroke="#2563EB" stroke-width="2.4" marker-end="url(#arrowBlue)"/>
+    <text x="114" y="450" fill="#57606A" font-size="11">request</text>
+
+    <path d="M196 446 L236 446" stroke="#0891B2" stroke-width="2.2" stroke-dasharray="6 4" marker-end="url(#arrowCyan)"/>
+    <text x="246" y="450" fill="#57606A" font-size="11">streaming response</text>
+
+    <path d="M396 446 L436 446" stroke="#D97706" stroke-width="2.2" stroke-dasharray="6 4" marker-end="url(#arrowAmber)"/>
+    <text x="446" y="450" fill="#57606A" font-size="11">free-lane fallback</text>
+
+    <rect x="40" y="472" width="1120" height="112" rx="12" fill="#FAFBFC" stroke="#D8DEE4"/>
+    <text x="64" y="498" fill="#656D76" font-size="10.5" font-weight="700" letter-spacing="1.1">LIFECYCLE</text>
+    <text x="64" y="522" fill="#24292F" font-size="11.5">1 · Detect OpenCode install, credentials and connected providers</text>
+    <text x="64" y="544" fill="#24292F" font-size="11.5">2 · Query <tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" fill="#0E7490">opencode models</tspan> for the live catalog</text>
+    <text x="64" y="566" fill="#24292F" font-size="11.5">3 · Start the local proxy and translate Anthropic traffic to each provider</text>
+    <text x="640" y="522" fill="#24292F" font-size="11.5">4 · Launch <tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" fill="#0E7490">claude</tspan> against the proxy</text>
+    <text x="640" y="544" fill="#24292F" font-size="11.5">5 · Tear down proxy and any <tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" fill="#0E7490">opencode serve</tspan> child</text>
+    <text x="640" y="566" fill="#6E7781" font-size="10.5">No daemon survives the session · no key is copied</text>
+  </g>
+</svg>

@@ -190,16 +190,38 @@ Claude Code.
 
 ## How it works
 
-```text
-  OpenCode providers                     Claude Code
-  auth.json · models.dev                 Anthropic /v1/messages
-           \                              /
-            \   127.0.0.1:<random port>  /
-             ┌──────────────────────────┐
-             │   openbridge gateway     │
-             │  translate · route · SSE │
-             └──────────────────────────┘
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg">
+    <img src="assets/architecture.svg" alt="OpenBridge architecture — the Claude Code CLI sends Anthropic /v1/messages to the local OpenBridge gateway on 127.0.0.1, which translates, routes and streams to OpenCode auth and catalog, connected providers, and the keyless free lane with an opencode serve fallback" width="100%">
+  </picture>
+</p>
+
+<p align="center">
+  <img src="assets/architecture-flow.gif" alt="Animated OpenBridge request path — a request leaves the Claude Code CLI, enters the local proxy, moves through catalog sync, translation, routing and SSE streaming, and lands on OpenCode auth, a connected provider, or the free lane fallback" width="860">
+</p>
+
+The traffic is one loop: Claude Code believes it is talking to Anthropic, the
+gateway speaks OpenAI to each provider, and every layer in between stays on
+your machine.
+
+<details>
+<summary>View as Mermaid diagram</summary>
+
+```mermaid
+flowchart LR
+  CC["Claude Code CLI<br/>Anthropic /v1/messages"] -->|request| GW["OpenBridge gateway<br/>127.0.0.1:ephemeral port"]
+  GW -.->|SSE stream| CC
+  GW -->|route| AUTH["OpenCode auth &amp; catalog<br/>auth.json · opencode models"]
+  GW -->|route| PROV["Connected providers<br/>OpenRouter · Google · NVIDIA"]
+  GW -->|route| FREE["OpenCode free lane<br/>keyless → opencode serve"]
+  AUTH -.->|stream| GW
+  PROV -.->|stream| GW
+  FREE -.->|fallback| GW
 ```
+
+</details>
 
 1. Detects your OpenCode installation, credentials and connected providers.
 2. Asks `opencode models` for the live catalog, so disabled or expired models
@@ -284,6 +306,14 @@ website/            GitHub Pages site
 Only `bin/`, `src/`, `README.md` and `LICENSE` ship in the tarball attached
 to GitHub Releases — the package is not published to the npm registry. See
 [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
+
+## Contributors
+
+Thanks to everyone who has contributed to **OpenBridge**!
+
+<a href="https://github.com/d-kavinraja/openbridge/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=d-kavinraja/openbridge&max=24" alt="OpenBridge contributors">
+</a>
 
 ## License
 
