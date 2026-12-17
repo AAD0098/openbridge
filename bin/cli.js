@@ -208,8 +208,15 @@ async function doList(flags) {
     process.exitCode = 1;
     return;
   }
-  const providers = listConnectedProviders({ discovery: install.discovery, env: process.env });
-  const connected = providers.filter((p) => p.connected);
+  const available = listConnectedProviders({ discovery: install.discovery, env: process.env })
+    .filter((p) => p.connected);
+  const connected = flags.provider ? available.filter((p) => p.id === flags.provider) : available;
+  if (flags.provider && !connected.length) {
+    const choices = available.map((p) => p.id).sort().join(', ') || '(none)';
+    process.stderr.write(`Provider ${JSON.stringify(flags.provider)} is not connected or is disabled. Connected providers: ${choices}.\n`);
+    process.exitCode = 1;
+    return;
+  }
   if (!connected.length) {
     process.stderr.write(`${noProvidersGuide(install.discovery)}\n`);
     process.exitCode = 1;
@@ -219,10 +226,13 @@ async function doList(flags) {
   // OpenCode's own catalog decides which models exist; provider /models only
   // enriches metadata.
   const cli = await opencodeModelList(install, () => {}, { refresh: flags.refresh });
+  const cliModels = cli && flags.provider
+    ? cli.models.filter((m) => m.provider === flags.provider)
+    : cli ? cli.models : null;
   const sync = await syncAllCatalogs({
     providers: connected,
     discovery: install.discovery,
-    cliModels: cli ? cli.models : null,
+    cliModels,
   });
   const routableIds = connected.filter((p) => p.routable).map((p) => p.id);
   const envModel = (process.env.OPENBRIDGE_MODEL || '').trim() || null;
@@ -230,7 +240,7 @@ async function doList(flags) {
   const initial = selectInitialModel({
     models: sync.models,
     config: install.discovery.config,
-    providerIds: flags.provider ? [flags.provider] : routableIds,
+    providerIds: routableIds,
     modelOverride: flags.model || envModel,
   });
 
@@ -248,16 +258,17 @@ async function doList(flags) {
     lines.push(`  ${mark} ${p.id} (connected${p.routable ? '' : ', unsupported protocol'}) — ${count}`);
   }
   lines.push('');
-  const skippedCount = cli ? cli.models.length - sync.models.length : 0;
-  lines.push(
-    `Model source: ${cli ? `opencode models (${cli.models.length} ids)` : 'provider /models (opencode models unavailable)'}` +
-      (skippedCount > 0 ? `, ${skippedCount} not routable here` : ''),
-  );
+  const cliCount = cliModels?.length || 0;
+  const skippedCount = cliCount - sync.models.length;
+  const modelSource = cliCount
+    ? `opencode models (${cliCount} ${cliCount === 1 ? 'id' : 'ids'})`
+    : cli ? 'provider /models (no OpenCode models for this provider)' : 'provider /models (opencode models unavailable)';
+  lines.push(`Model source: ${modelSource}` + (skippedCount > 0 ? `, ${skippedCount} not routable here` : ''));
   if (initial) {
     const small = resolveHaikuRoute({
       models: sync.models,
       config: install.discovery.config,
-      providerIds: flags.provider ? [flags.provider] : routableIds,
+      providerIds: routableIds,
       allProviderIds: routableIds,
       haikuOverride: flags.haikuModel || envHaiku,
       fallback: { provider: initial.provider, modelId: initial.modelId },
