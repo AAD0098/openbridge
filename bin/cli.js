@@ -201,6 +201,12 @@ function resolveHaikuRoute({ models, config, providerIds, allProviderIds, haikuO
   return selectSmallModel({ models, config, providerIds, fallback }) || fallback;
 }
 
+const createVerboseLog = (verbose) => (m) => {
+  if (verbose) process.stderr.write(`${m.startsWith('[openbridge]') ? m : `[openbridge] ${m}`}\n`);
+};
+
+const syncTimeoutFromEnv = (env = process.env) => Number(env.OPENBRIDGE_SYNC_TIMEOUT_MS) || undefined;
+
 async function doList(flags) {
   const install = detectInstallation({ env: process.env });
   if (!install.installed) {
@@ -225,7 +231,9 @@ async function doList(flags) {
 
   // OpenCode's own catalog decides which models exist; provider /models only
   // enriches metadata.
-  const cli = await opencodeModelList(install, () => {}, { refresh: flags.refresh });
+  const log = createVerboseLog(flags.verbose);
+  const syncTimeout = syncTimeoutFromEnv(process.env);
+  const cli = await opencodeModelList(install, log, { refresh: flags.refresh });
   const cliModels = cli && flags.provider
     ? cli.models.filter((m) => m.provider === flags.provider)
     : cli ? cli.models : null;
@@ -233,6 +241,8 @@ async function doList(flags) {
     providers: connected,
     discovery: install.discovery,
     cliModels,
+    ...(syncTimeout ? { timeoutMs: syncTimeout } : {}),
+    log,
   });
   const routableIds = connected.filter((p) => p.routable).map((p) => p.id);
   const envModel = (process.env.OPENBRIDGE_MODEL || '').trim() || null;
@@ -258,12 +268,18 @@ async function doList(flags) {
     lines.push(`  ${mark} ${p.id} (connected${p.routable ? '' : ', unsupported protocol'}) — ${count}`);
   }
   lines.push('');
+  const cliKeys = new Set((cliModels || []).map((m) => `${m.provider}/${m.modelId}`));
+  const syncKeys = new Set(sync.models.map((m) => `${m.provider}/${m.modelId}`));
   const cliCount = cliModels?.length || 0;
-  const skippedCount = cliCount - sync.models.length;
+  const notInSyncCount = [...cliKeys].filter((k) => !syncKeys.has(k)).length;
+  const addedBySyncCount = cliCount > 0 ? [...syncKeys].filter((k) => !cliKeys.has(k)).length : 0;
   const modelSource = cliCount
     ? `opencode models (${cliCount} ${cliCount === 1 ? 'id' : 'ids'})`
     : cli ? 'provider /models (no OpenCode models for this provider)' : 'provider /models (opencode models unavailable)';
-  lines.push(`Model source: ${modelSource}` + (skippedCount > 0 ? `, ${skippedCount} not routable here` : ''));
+  const sourceNotes = [];
+  if (notInSyncCount > 0) sourceNotes.push(`${notInSyncCount} not routable here`);
+  if (addedBySyncCount > 0) sourceNotes.push(`${addedBySyncCount} added from provider cache`);
+  lines.push(`Model source: ${modelSource}` + (sourceNotes.length ? `, ${sourceNotes.join(', ')}` : ''));
   if (initial) {
     const small = resolveHaikuRoute({
       models: sync.models,
@@ -317,9 +333,7 @@ async function main() {
   // Once claude owns the terminal, stderr belongs to its TUI renderer: any
   // stray write corrupts the screen. Flags flip at the spawn below.
   let claudeOwnsTerminal = false;
-  const log = (m) => {
-    if (verbose) process.stderr.write(`${m.startsWith('[openbridge]') ? m : `[openbridge] ${m}`}\n`);
-  };
+  const log = createVerboseLog(verbose);
   // Auth-failure hints go to stderr before launch (and in non-interactive
   // runs), but never into a live interactive TUI unless --verbose: a failing
   // background request must fail over silently instead of redrawing the screen.
@@ -401,7 +415,7 @@ async function main() {
 
   // ---- Step 3: OpenCode's own model catalog (+ metadata enrichment) ------
   const stepSync = ui.beginStep('Syncing models from OpenCode');
-  const syncTimeout = Number(process.env.OPENBRIDGE_SYNC_TIMEOUT_MS) || undefined;
+  const syncTimeout = syncTimeoutFromEnv(process.env);
   const cli = await opencodeModelList(install, log, { refresh: flags.refresh });
   const sync = await syncAllCatalogs({
     providers: connected,
