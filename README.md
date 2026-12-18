@@ -118,11 +118,11 @@ through a provider env var such as `OPENROUTER_API_KEY`.
 
 | Capability | What it means |
 | --- | --- |
-| **Zero-config start** | Reads your local `auth.json`, `opencode.json[c]` and model catalog. Nothing to paste. |
-| **Live `/model` switching** | The full chat-capable catalog is served to Claude Code, with free models badged `[free]`. |
+| **Zero-config start** | Reads your active OpenCode credentials (live service/DB over stale `auth.json`), `opencode.json[c]` and the live OpenCode service catalog. Nothing to paste. |
+| **Live `/model` switching** | The live chat-capable catalog — names and presence from `/api/model` — is served to Claude Code, with free models badged `[free]`. |
 | **Per-session memory** | A fresh session starts on your default; resuming a bridged session restores its own last pick. |
 | **Silent failover** | A 401/403 marks that provider invalid for the process, reroutes, and heals the session pin. |
-| **Truncation recovery** | A foreground stream that dies mid-answer retries through a local `opencode serve` session. |
+| **Truncation recovery** | A foreground stream that dies mid-answer retries through a local `opencode serve` session. OpenCode-managed providers (`opencode`, `console-*`, entitled `opencode-go`) always run through that local runtime. |
 | **Local by construction** | Binds `127.0.0.1` on an OS-assigned port and lives only as long as the child process. |
 
 ## Usage
@@ -153,11 +153,14 @@ chat-capable catalog — not three tier slots — using ids like:
 ```
 claude-code/opencode/big-pickle
 claude-code/nvidia/meta/llama-3.3-70b-instruct
-claude-code/opencode-go/glm-5.3
+claude-code/console-freepi/deepseek-v4.1-flash
 ```
 
-Requests are routed per model, so you can hop from OpenCode to NVIDIA to
-OpenRouter mid-conversation without restarting.
+Models owned by OpenCode (`opencode`, `console-*`, and `opencode-go` only when
+the live catalog shows an entitled workspace) run through the local `opencode
+serve` runtime; third-party providers use their own credentials and wire
+protocol. Requests are routed per model, so you can hop between providers
+mid-conversation without restarting.
 
 ### Per-session model memory
 
@@ -183,7 +186,7 @@ Claude Code.
 | `-p, --provider <name>` | Provider for the initial default, or the only provider shown with `--list` (for example, `openrouter`, `google`, or `nvidia`) |
 | `--haiku-model <id>` | Model for Claude Code's lightweight/background calls |
 | `--list` | List chat-capable models, then exit |
-| `--refresh` | Refresh the catalog through `opencode models --refresh` |
+| `--refresh` | Force-refresh the live OpenCode catalog (and `opencode models --refresh` when offline fallback is used) |
 | `--verbose` | Log routing and translation to stderr (never stdout) |
 | `-h, --help` | Help |
 | `-v, --version` | Version |
@@ -194,12 +197,12 @@ Claude Code.
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/architecture.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg">
-    <img src="assets/architecture.svg" alt="OpenBridge architecture — the Claude Code CLI sends Anthropic /v1/messages to the local OpenBridge gateway on 127.0.0.1, which translates, routes and streams to OpenCode auth and catalog, connected providers, and the keyless free lane with an opencode serve fallback" width="100%">
+    <img src="assets/architecture.svg" alt="OpenBridge architecture — the Claude Code CLI sends Anthropic /v1/messages to the local OpenBridge gateway on 127.0.0.1, which resolves the live OpenCode catalog and active credentials, translates and streams provider responses, and routes OpenCode-managed providers through the local opencode serve runtime" width="100%">
   </picture>
 </p>
 
 <p align="center">
-  <img src="assets/architecture-flow.gif" alt="Animated OpenBridge request path — a request leaves the Claude Code CLI, enters the local proxy, moves through catalog sync, translation, routing and SSE streaming, and lands on OpenCode auth, a connected provider, or the free lane fallback" width="860">
+  <img src="assets/architecture-flow.gif" alt="Animated OpenBridge request path — a request leaves the Claude Code CLI, enters the local proxy, moves through live catalog sync, translation, routing and SSE streaming, and lands on an OpenCode-managed serve session or a connected provider" width="860">
 </p>
 
 The traffic is one loop: Claude Code believes it is talking to Anthropic, the
@@ -213,29 +216,36 @@ your machine.
 flowchart LR
   CC["Claude Code CLI<br/>Anthropic /v1/messages"] -->|request| GW["OpenBridge gateway<br/>127.0.0.1:ephemeral port"]
   GW -.->|SSE stream| CC
-  GW -->|route| AUTH["OpenCode auth &amp; catalog<br/>auth.json · opencode models"]
+  GW -->|discover| AUTH["Live OpenCode catalog<br/>/api/model · /api/provider · active credentials"]
   GW -->|route| PROV["Connected providers<br/>OpenRouter · Google · NVIDIA"]
-  GW -->|route| FREE["OpenCode free lane<br/>keyless → opencode serve"]
-  AUTH -.->|stream| GW
+  GW -->|serve| SERVE["OpenCode-managed providers<br/>opencode · console-* · opencode serve"]
+  AUTH -.->|metadata| GW
   PROV -.->|stream| GW
-  FREE -.->|fallback| GW
+  SERVE -.->|stream| GW
 ```
 
 </details>
 
-1. Detects your OpenCode installation, credentials and connected providers.
-2. Asks `opencode models` for the live catalog, so disabled or expired models
-   disappear and new ones appear immediately.
+1. Detects your OpenCode installation, active credentials and connected
+   providers. Active live/DB credentials take priority over stale `auth.json`
+   entries.
+2. Queries the running OpenCode service (`/api/model`, `/api/provider`,
+   `/api/credential`) for the live catalog, cached for 5 minutes. Disabled,
+   0-model and unentitled providers (for example `opencode-go` without a Go
+   workspace) are hidden; live names replace stale cache names. Offline, it
+   falls back to `opencode models`, provider `/models` and cache with a warning.
 3. Starts a local proxy on `127.0.0.1:<random port>` that translates Claude
    Code's Anthropic traffic to each provider's wire protocol.
 4. Launches `claude` with `ANTHROPIC_BASE_URL` pointing at that proxy, then
    cleans everything up on exit.
 
 The foreground request streams live. Background and alias calls are buffered, so
-a provider hiccup can never inject a partial sentence into the TUI. Free
-OpenCode models first try the keyless public lane, then fall back to a local
-`opencode serve` session with the same model. Streamed tool arguments are
-buffered and repaired before Claude Code's tool loop sees them.
+a provider hiccup can never inject a partial sentence into the TUI. All
+OpenCode-managed providers route through the local `opencode serve` session API;
+third-party providers use their own credentials and wire protocol directly.
+Genuine free-tier quota refusals return a clear reset time and retry advice
+instead of a misleading 429. Streamed tool arguments are buffered and repaired
+before Claude Code's tool loop sees them.
 
 More detail, including the session state machine and truncation recovery:
 [docs/architecture.md](docs/architecture.md).
@@ -245,7 +255,7 @@ More detail, including the session state machine and truncation recovery:
 | Variable | Purpose |
 | --- | --- |
 | `OPENBRIDGE_MODEL` / `OPENBRIDGE_HAIKU_MODEL` | Model overrides (CLI flags win) |
-| `OPENBRIDGE_FREE_LANE=0` | Disable the keyless free lane + `opencode serve` bridge |
+| `OPENBRIDGE_LIVE_CATALOG=0` | Skip the live OpenCode service catalog and use the offline fallback (`opencode models` + provider `/models` + cache) |
 | `OPENBRIDGE_SYNC_TIMEOUT_MS` | Per-provider `/models` timeout in ms (default 2000) |
 | `OPENBRIDGE_TRANSLATION=always-openai` | Force OpenAI translation for Claude-family ids |
 | `OPENCODE_ZEN_API_KEY` / `OPENCODE_API_KEY` | Credential override for the Zen gateway |
@@ -268,11 +278,19 @@ OpenBridge is deliberately small:
 ## Troubleshooting
 
 - **"No connected providers"** — run `opencode auth login`, then
-  `openbridge --list` to confirm.
+  `openbridge --list` to confirm. A running OpenCode service can also hide
+  0-model or unentitled providers (for example `opencode-go` without a Go
+  workspace).
 - **401 / 403 from a provider** — its key expired. Refresh it with
   `opencode auth login`, or run on another provider:
-  `openbridge --provider <name> claude`. A background failure fails over
+  `openbridge --provider <name> claude`. OpenBridge prefers active live/DB
+  credentials over stale `auth.json` keys; a background failure fails over
   silently instead of corrupting the Claude Code screen.
+- **Free model returned 429** — if it is a genuine quota refusal, the message
+  includes the reset time and retry guidance. Try another live free model or a
+  connected provider with `/model`. For offline catalog issues, run
+  `OPENBRIDGE_LIVE_CATALOG=0 openbridge --list` or check the warning from
+  `openbridge --list --verbose`.
 - **`/model` list is empty** — the session must be launched *through*
   OpenBridge. If `ANTHROPIC_BASE_URL` was set by hand, the local proxy is not
   there to serve the catalog.

@@ -5,6 +5,7 @@
 // { homedir, env, platform } so tests can point discovery at mock files.
 
 import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir as osHomedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -14,7 +15,7 @@ import { VERSION as PACKAGE_VERSION } from './version.js';
 export const VERSION = PACKAGE_VERSION;
 export { spawnSafe, spawnSyncSafe } from './spawn.js';
 
-export const ZEN_BASE_URL = 'https://opencode.ai/zen/v1';
+export const ZEN_BASE_URL = 'https://opencode.ai/inference/openai/v1';
 
 /**
  * OpenCode Go gateway (OpenAI-compatible). OpenCode Console shares workspace
@@ -66,6 +67,7 @@ const FREE_MODEL_PREFERENCE = [
  * 'openai' (chat-completions translation) or 'anthropic' (native passthrough).
  */
 export const PROVIDER_DIRECTORY = {
+  opencode: { baseUrl: ZEN_BASE_URL, compat: 'openai' },
   'opencode-go': { baseUrl: OPENCODE_GO_BASE_URL, compat: 'openai' },
   openai: { baseUrl: 'https://api.openai.com/v1', compat: 'openai' },
   google: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', compat: 'openai' },
@@ -91,11 +93,16 @@ export function isChatModel(m) {
 }
 
 export class OpenBridgeError extends Error {
-  constructor(message, { hint, code } = {}) {
+  constructor(message, { hint, code, ...extra } = {}) {
     super(message);
     this.name = 'OpenBridgeError';
     this.hint = hint;
     this.code = code;
+    // Structured upstream detail (e.g. a serve run's outcome / error status)
+    // travels with the error so the proxy can attribute the failure exactly.
+    for (const [key, value] of Object.entries(extra)) {
+      if (value !== undefined) this[key] = value;
+    }
   }
 }
 
@@ -177,6 +184,29 @@ export function candidateDirs({ homedir = osHomedir(), env = process.env, platfo
     data: data.map((d) => join(d, 'opencode')),
     cache: cache.map((d) => join(d, 'opencode')),
   };
+}
+
+/** Candidate paths for the running OpenCode service descriptor (`service.json`). */
+export function opencodeServiceStatePaths({ homedir = osHomedir(), env = process.env, platform = process.platform } = {}) {
+  const paths = [];
+  const add = (p) => {
+    if (p && !paths.includes(p)) paths.push(p);
+  };
+  add(firstEnv(env, ['OPENCODE_SERVICE_JSON']));
+  const stateDir = firstEnv(env, ['OPENCODE_STATE_DIR']);
+  if (stateDir) add(join(stateDir, 'service.json'));
+  add(firstEnv(env, ['XDG_STATE_HOME']) && join(firstEnv(env, ['XDG_STATE_HOME']), 'opencode', 'service.json'));
+  if (platform === 'win32') {
+    const localAppData = firstEnv(env, ['LOCALAPPDATA']);
+    const appData = firstEnv(env, ['APPDATA']);
+    if (localAppData) add(join(localAppData, 'opencode', 'service.json'));
+    if (appData) add(join(appData, 'opencode', 'service.json'));
+  } else if (platform === 'darwin') {
+    add(join(homedir, 'Library', 'Application Support', 'opencode', 'service.json'));
+  }
+  add(join(homedir, '.local', 'state', 'opencode', 'service.json'));
+  add(join(homedir, '.opencode', 'service.json'));
+  return paths;
 }
 
 // ---------------------------------------------------------------------------
@@ -396,6 +426,69 @@ export function loadOpenCodeConfigs({ homedir, env, platform, cwd } = {}) {
   return { config, paths: loaded };
 }
 
+/**
+ * Read active credentials from OpenCode's local SQLite credential store when
+ * `node:sqlite` is available (Node 22.5+/24). Older Node versions simply
+ * fall back to auth.json / the live service credential endpoint.
+ * Never throws, never logs values.
+ */
+export function readOpencodeDbAuth({ homedir = osHomedir(), env = process.env, platform = process.platform } = {}) {
+  try {
+    const dirs = candidateDirs({ homedir, env, platform });
+    const dbPath = firstExisting(dirs.data.map((d) => join(d, 'opencode.db')));
+    if (!dbPath) return {};
+    const require = createRequire(import.meta.url);
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    let rows = [];
+    try {
+      rows = db.prepare('SELECT integration_id, value FROM credential WHERE active = 1 ORDER BY time_updated DESC').all();
+    } finally {
+      try { db.close(); } catch { /* ignore */ }
+    }
+    const auth = {};
+    for (const row of rows || []) {
+      const pid = typeof row.integration_id === 'string' ? row.integration_id : '';
+      if (!pid || auth[pid]) continue;
+      let entry = row.value;
+      if (typeof entry === 'string') {
+        try { entry = JSON.parse(entry); } catch { continue; }
+      }
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) auth[pid] = entry;
+    }
+    return auth;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Overlay live-service active credentials onto discovery without mutating the
+ * source object. `authSources` records where each provider credential came
+ * from (`db`, `service`, or `auth.json`) so legacy inactive keys cannot win.
+ */
+export function mergeDiscoveryAuth(discovery, extraAuth, source = 'service') {
+  const base = discovery && typeof discovery === 'object' ? discovery : {};
+  const fileAuth = base.auth && typeof base.auth === 'object' && !Array.isArray(base.auth) ? base.auth : {};
+  const extra = extraAuth && typeof extraAuth === 'object' && !Array.isArray(extraAuth) ? extraAuth : {};
+  const auth = { ...fileAuth };
+  const authSources = { ...(base.authSources && typeof base.authSources === 'object' ? base.authSources : {}) };
+  for (const pid of Object.keys(fileAuth)) {
+    if (!authSources[pid]) authSources[pid] = 'auth.json';
+  }
+  for (const [pid, value] of Object.entries(extra)) {
+    if (!pid || !value || typeof value !== 'object' || Array.isArray(value)) continue;
+    auth[pid] = value;
+    authSources[pid] = source;
+  }
+  return {
+    ...base,
+    found: Boolean(base.found || Object.keys(auth).length > 0),
+    auth,
+    authSources,
+  };
+}
+
 export function findOpenCode({ homedir, env = process.env, platform = process.platform, cwd = process.cwd() } = {}) {
   const dirs = candidateDirs({ homedir, env, platform });
 
@@ -411,17 +504,26 @@ export function findOpenCode({ homedir, env = process.env, platform = process.pl
       ...dirs.data.map((d) => join(d, 'models.json')),
     ]) || null;
 
-  const auth = authPath ? readJsonFile(authPath) : null;
+  const fileAuth = authPath ? readJsonFile(authPath) : null;
+  const dbAuth = readOpencodeDbAuth({ homedir, env, platform });
+  const auth = { ...(fileAuth && typeof fileAuth === 'object' && !Array.isArray(fileAuth) ? fileAuth : {}) };
+  const authSources = {};
+  for (const pid of Object.keys(auth)) authSources[pid] = 'auth.json';
+  for (const [pid, value] of Object.entries(dbAuth)) {
+    auth[pid] = value;
+    authSources[pid] = 'db';
+  }
   const config = loadedConfigs.config;
   const modelsCache = modelsPath ? readJsonFile(modelsPath) : null;
 
   return {
-    found: Boolean(authPath || configPath),
+    found: Boolean(authPath || configPath || Object.keys(dbAuth).length),
     authPath,
     configPath,
     configPaths,
     modelsPath,
-    auth: auth && typeof auth === 'object' && !Array.isArray(auth) ? auth : {},
+    auth,
+    authSources,
     config: config && typeof config === 'object' && !Array.isArray(config) ? config : {},
     modelsCache,
     dirs,
@@ -713,13 +815,54 @@ function stripExactPrefix(modelId, prefix) {
 async function resolveProviderUpstream({ pid, discovery, auth, config, configModelId, configSmallId, modelOverride, haikuOverride, envModel, envHaiku, env, log }) {
   const cacheEntry = discovery.modelsCache && typeof discovery.modelsCache[pid] === 'object' ? discovery.modelsCache[pid] : null;
   const custom = findCustomProvider(config, pid);
+  const liveCatalog =
+    discovery.liveCatalog && Array.isArray(discovery.liveCatalog.providers) && discovery.liveCatalog.providers.length > 0
+      ? discovery.liveCatalog
+      : null;
+  const liveProvider = liveCatalog && liveCatalog.providerById ? liveCatalog.providerById[pid] : null;
+  if (liveCatalog && !liveProvider) {
+    throw new OpenBridgeError(
+      `Provider "${pid}" is not available in the live OpenCode catalog (no enabled models or no workspace entitlement).`,
+      {
+        hint: 'Run `openbridge --list` to see connected providers with live models, or connect/entitle the provider in OpenCode first.',
+        code: 'PROVIDER_NOT_AVAILABLE',
+      },
+    );
+  }
 
   let baseUrl = null;
   let compat = null;
   let token = null;
   let tokenSource = null;
 
-  if (custom) {
+  if (liveProvider) {
+    const liveIntegration = liveProvider.integrationID || pid;
+    const protocol = modelProtocolFromPackage(liveProvider.package);
+    if (
+      liveIntegration !== 'opencode' &&
+      protocol !== 'openai-chat' &&
+      protocol !== 'anthropic-messages'
+    ) {
+      throw new OpenBridgeError(
+        `Provider "${pid}" uses ${protocol || 'an unsupported protocol'} (${liveProvider.package || 'unknown package'}), which OpenBridge cannot call directly.`,
+        {
+          hint: 'Skip this provider for now or pick an OpenAI-compatible/Anthropic model with `openbridge --list`.',
+          code: 'UNSUPPORTED_PROVIDER_PROTOCOL',
+        },
+      );
+    }
+    const envBase =
+      pid === 'opencode'
+        ? firstEnv(env, ['OPENBRIDGE_UPSTREAM_URL'])
+        : pid === 'opencode-go'
+          ? firstEnv(env, ['OPENCODE_GO_BASE_URL'])
+          : null;
+    baseUrl = (envBase || liveProvider.baseUrl || (pid === 'opencode' || pid === 'opencode-go' ? ZEN_BASE_URL : null));
+    compat = protocol === 'anthropic-messages' ? 'anthropic' : 'openai';
+    const credential = resolveProviderCredential({ pid, auth, env, cacheEntry: null });
+    token = credential ? credential.token : null;
+    tokenSource = credential ? credential.source : 'live-catalog';
+  } else if (custom) {
     baseUrl = custom.baseUrl;
     compat = 'openai';
     token =
@@ -753,10 +896,16 @@ async function resolveProviderUpstream({ pid, discovery, auth, config, configMod
     tokenSource = cred ? cred.source : null;
   }
 
-  if (!token) {
+  if (!token && !liveProvider) {
     throw new OpenBridgeError(`No credentials found for provider "${pid}".`, {
       hint: `Run \`opencode auth login\` and connect ${pid}, or export ${envKeyNamesFor(pid, cacheEntry)[0]}.`,
       code: 'NO_PROVIDER_TOKEN',
+    });
+  }
+  if (!baseUrl) {
+    throw new OpenBridgeError(`Provider "${pid}" has no live base URL in the OpenCode service catalog.`, {
+      hint: 'Run `openbridge --list --verbose` to inspect the live catalog.',
+      code: 'PROVIDER_UNAVAILABLE',
     });
   }
 
@@ -768,7 +917,29 @@ async function resolveProviderUpstream({ pid, discovery, auth, config, configMod
     model = configModelId.slice(prefix.length);
     modelSource = 'opencode.json "model"';
   }
-  if (!model) {
+  if (liveProvider) {
+    catalog = liveProvider.models.map((m) => ({
+      id: m.modelId,
+      name: m.name,
+      provider: pid,
+      free: Boolean(m.free),
+      tools: m.tools !== false,
+      source: 'live',
+    }));
+    if (model && !catalog.some((m) => m.id === model)) {
+      throw new OpenBridgeError(`Model "${model}" is not in the live OpenCode catalog for provider "${pid}".`, {
+        hint: `Run \`openbridge --list\` (or \`openbridge --provider ${pid} --list\`) to see live model ids.`,
+        code: 'MODEL_NOT_AVAILABLE',
+      });
+    }
+    if (!model) {
+      const picked = selectDefaultModel(catalog);
+      if (picked) {
+        model = picked;
+        modelSource = 'live OpenCode service catalog';
+      }
+    }
+  } else if (!model) {
     const scoped = modelIdsFromCache(discovery.modelsCache, { provider: pid });
     const picked = selectDefaultModel(scoped);
     if (picked) {
@@ -824,10 +995,10 @@ async function resolveProviderUpstream({ pid, discovery, auth, config, configMod
   return {
     kind: custom ? 'custom' : 'provider',
     providerId: pid,
-    providerLabel: cacheEntry?.name || custom?.name || pid,
+    providerLabel: liveProvider?.label || liveProvider?.name || cacheEntry?.name || custom?.name || pid,
     baseUrl: String(baseUrl).replace(/\/+$/, ''),
     chatPath: '/chat/completions',
-    token,
+    token: token || '',
     tokenSource,
     model,
     modelSource,
@@ -917,7 +1088,10 @@ export async function resolveUpstream({ discovery, modelOverride, haikuOverride,
   }
 
   // --- Zen gateway (default) ---
-  const baseUrl = (envBase || ZEN_BASE_URL).replace(/\/+$/, '');
+  const liveOpc = discovery.liveCatalog && discovery.liveCatalog.providerById
+    ? discovery.liveCatalog.providerById.opencode
+    : null;
+  const baseUrl = (envBase || (liveOpc && liveOpc.baseUrl) || ZEN_BASE_URL).replace(/\/+$/, '');
   const creds = extractZenToken(auth, env);
   if (!creds?.token) {
     throw new OpenBridgeError('No OpenCode Zen credential found.', {
@@ -927,11 +1101,24 @@ export async function resolveUpstream({ discovery, modelOverride, haikuOverride,
   }
 
   // Model catalog for Claude Code's /model picker (gateway discovery) and for
-  // default selection: local cache first, live /models only as fallback.
-  let catalog = modelIdsFromCache(discovery.modelsCache, { provider: 'opencode' });
+  // default selection: live OpenCode service catalog first (authoritative
+  // names + presence), then local cache, live /models only as fallback.
+  const liveOpcModels =
+    discovery.liveCatalog && Array.isArray(discovery.liveCatalog.models)
+      ? discovery.liveCatalog.models
+          .filter((m) => m.provider === 'opencode')
+          .map((m) => ({ id: m.modelId, name: m.name, free: m.free, tools: m.tools !== false, live: true }))
+      : [];
+  let catalog = liveOpcModels.length ? liveOpcModels : modelIdsFromCache(discovery.modelsCache, { provider: 'opencode' });
 
   let model = modelOverride || envModel || (configModelId ? stripProviderPrefix(configModelId) : null);
   let modelSource = model ? (modelOverride ? '--model flag' : envModel ? 'OPENBRIDGE_MODEL env' : 'opencode.json "model"') : null;
+  if (model && liveOpcModels.length && !liveOpcModels.some((m) => m.id === model)) {
+    throw new OpenBridgeError(`Model "${model}" is not in the live OpenCode catalog for provider "opencode".`, {
+      hint: 'Run `openbridge --list` to see live model ids.',
+      code: 'MODEL_NOT_AVAILABLE',
+    });
+  }
 
   // No explicit model: pick a free tool-capable model from cache, then live,
   // then a curated list. Cache/config paths stay offline and fast.
@@ -939,7 +1126,7 @@ export async function resolveUpstream({ discovery, modelOverride, haikuOverride,
     const fromCache = selectDefaultModel(catalog);
     if (fromCache) {
       model = fromCache;
-      modelSource = 'opencode models cache (free tier)';
+      modelSource = liveOpcModels.length ? 'live OpenCode service catalog (free tier)' : 'opencode models cache (free tier)';
     } else {
       log('no cached model list; probing Zen /models (1.5s budget)');
       const live = await fetchZenModels({ baseUrl, token: creds.token });
@@ -1098,27 +1285,99 @@ export function detectInstallation({ homedir, env = process.env, platform = proc
  * touching credentials or models. Returns {} when the provider cannot be routed.
  */
 export function providerConnection({ pid, discovery, env = process.env }) {
+  const liveCatalog = discovery && discovery.liveCatalog && typeof discovery.liveCatalog === 'object' ? discovery.liveCatalog : null;
+  const live = liveCatalog && liveCatalog.providerById ? liveCatalog.providerById[pid] : null;
+  const liveIntegration = live ? live.integrationID || pid : null;
+  const livePackage = live ? live.package : null;
+  const liveProtocol = livePackage ? modelProtocolFromPackage(livePackage) : null;
+  const liveBase = live && live.baseUrl ? String(live.baseUrl).replace(/\/+$/, '') : null;
+
+  // All providers managed by OpenCode's own `opencode` integration (free
+  // models, Console consoles, an entitled Go workspace) are executed by the
+  // local OpenCode runtime. No keyless public/spoofed HTTP lane is involved.
+  if (live && (liveIntegration === 'opencode' || pid === 'opencode' || pid === 'opencode-go' || /^console-/.test(pid))) {
+    const envBase =
+      pid === 'opencode'
+        ? firstEnv(env, ['OPENBRIDGE_UPSTREAM_URL'])
+        : pid === 'opencode-go'
+          ? firstEnv(env, ['OPENCODE_GO_BASE_URL'])
+          : null;
+    return {
+      baseUrl: (envBase || liveBase || (pid === 'opencode-go' ? OPENCODE_GO_BASE_URL : ZEN_BASE_URL)).replace(/\/+$/, ''),
+      compat: liveProtocol === 'anthropic-messages' ? 'anthropic' : 'openai',
+      protocol: liveProtocol || 'serve',
+      package: livePackage || null,
+      integrationID: liveIntegration || 'opencode',
+      authScheme: 'bearer',
+      nativeAnthropic: false,
+      viaServe: true,
+      live: true,
+      headers: live.headers || {},
+    };
+  }
+
   if (pid === 'opencode' || pid === 'zen') {
     return {
-      baseUrl: (firstEnv(env, ['OPENBRIDGE_UPSTREAM_URL']) || ZEN_BASE_URL).replace(/\/+$/, ''),
+      baseUrl: (firstEnv(env, ['OPENBRIDGE_UPSTREAM_URL']) || liveBase || ZEN_BASE_URL).replace(/\/+$/, ''),
       compat: 'openai',
+      protocol: liveProtocol || 'openai-chat',
+      package: livePackage || null,
+      integrationID: 'opencode',
       authScheme: 'bearer',
-      nativeAnthropic: true, // Zen serves Claude-family ids on /messages
+      nativeAnthropic: false,
+      live: Boolean(live),
+      headers: live?.headers || {},
     };
   }
   if (pid === 'opencode-go') {
+    // Only advertised when the live catalog exposes an entitled Go workspace;
+    // the constant is only a last-resort fallback for explicit env overrides.
     return {
       baseUrl: envBaseUrlFor(pid, env),
       compat: 'openai',
+      protocol: liveProtocol || 'openai-chat',
+      package: livePackage || null,
+      integrationID: 'opencode',
       authScheme: 'bearer',
       nativeAnthropic: false,
+      live: Boolean(live),
+      headers: live?.headers || {},
     };
   }
+
+  // Live third-party providers: honor the package's protocol. Providers whose
+  // protocol OpenBridge cannot call directly are skipped (not sent to
+  // /chat/completions); keyless custom providers run through `opencode serve`.
+  if (live) {
+    const protocol = liveProtocol || 'unknown';
+    if (!liveBase) return {};
+    const compat = protocol === 'anthropic-messages' ? 'anthropic' : protocol === 'openai-chat' ? 'openai' : null;
+    if (!compat) return {};
+    return {
+      baseUrl: liveBase,
+      compat,
+      protocol,
+      package: livePackage || null,
+      integrationID: liveIntegration || pid,
+      authScheme: compat === 'anthropic' ? 'x-api-key' : 'bearer',
+      nativeAnthropic: compat === 'anthropic',
+      live: true,
+      headers: live.headers || {},
+    };
+  }
+
   const cache = discovery.modelsCache && typeof discovery.modelsCache === 'object' ? discovery.modelsCache : {};
   const config = discovery.config || {};
   const custom = findCustomProvider(config, pid);
   if (custom) {
-    return { baseUrl: custom.baseUrl, compat: 'openai', authScheme: 'bearer', nativeAnthropic: false };
+    return {
+      baseUrl: custom.baseUrl,
+      compat: 'openai',
+      protocol: 'openai-chat',
+      integrationID: pid,
+      authScheme: 'bearer',
+      nativeAnthropic: false,
+    };
   }
   const entry = cache[pid];
   const dir = PROVIDER_DIRECTORY[pid] || {};
@@ -1128,22 +1387,360 @@ export function providerConnection({ pid, discovery, env = process.env }) {
   return {
     baseUrl: String(baseUrl).replace(/\/+$/, ''),
     compat,
+    protocol: compat === 'anthropic' ? 'anthropic-messages' : 'openai-chat',
+    integrationID: pid,
     authScheme: compat === 'anthropic' ? 'x-api-key' : 'bearer',
     nativeAnthropic: compat === 'anthropic',
   };
 }
 
+// ---------------------------------------------------------------------------
+// Live OpenCode service API catalog (the local CLI's own source of truth)
+// ---------------------------------------------------------------------------
+
+/** TTL for the live service catalog cache (5 minutes). */
+export const LIVE_CATALOG_TTL_MS = 5 * 60 * 1000;
+let liveCatalogCache = null;
+
+async function serviceApiFetch(baseUrl, password, apiPath, { fetchImpl = fetch, timeoutMs = 2500 } = {}) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const headers = { accept: 'application/json' };
+    if (password) {
+      headers.authorization = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
+    }
+    const res = await fetchImpl(`${baseUrl}${apiPath}`, { method: 'GET', headers, signal: ctrl.signal });
+    const text = await res.text().catch(() => '');
+    let json = null;
+    try { json = text ? JSON.parse(text) : null; } catch { json = null; }
+    return { ok: Boolean(res.ok), status: res.status, json, text };
+  } catch (err) {
+    return { ok: false, status: 0, json: null, text: '', error: err && err.message ? err.message : String(err) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
- * Step 2: every provider that is connected — auth.json secrets, provider env
- * vars, and custom providers from opencode.json. Each entry carries its token,
- * base URL, protocol and a `routable` flag (graded against the five steps).
+ * Read the running OpenCode service descriptor and verify it via `/api/info`.
+ * The service password is never logged or included in diagnostics.
+ */
+export async function readOpencodeServiceInfo({
+  homedir = osHomedir(),
+  env = process.env,
+  platform = process.platform,
+  fetchImpl = fetch,
+  timeoutMs = 800,
+} = {}) {
+  const paths = opencodeServiceStatePaths({ homedir, env, platform });
+  let lastFailure = null;
+  for (const servicePath of paths) {
+    if (!servicePath || !existsSync(servicePath)) continue;
+    const raw = readJsonFile(servicePath);
+    if (!raw || typeof raw !== 'object' || typeof raw.url !== 'string' || !/^https?:\/\//i.test(raw.url)) {
+      lastFailure = { ok: false, reason: 'invalid', servicePath };
+      continue;
+    }
+    const url = raw.url.replace(/\/+$/, '');
+    const password = typeof raw.password === 'string' ? raw.password : '';
+    const info = await serviceApiFetch(url, password, '/api/info', { fetchImpl, timeoutMs });
+    if (!info.ok || !info.json || typeof info.json !== 'object') {
+      lastFailure = { ok: false, reason: 'unreachable', servicePath, status: info.status };
+      continue;
+    }
+    return { ok: true, url, password, info: info.json, servicePath };
+  }
+  return lastFailure || { ok: false, reason: 'missing', servicePath: null };
+}
+
+/** Map an OpenCode provider `package` to the wire protocol it speaks. */
+export function modelProtocolFromPackage(pkg) {
+  const p = String(pkg || '').toLowerCase();
+  if (/google\/interactions|google-interactions/.test(p)) return 'google-interactions';
+  if (/\/responses(?:$|\/)|openai-responses/.test(p)) return 'openai-responses';
+  if (/anthropic/.test(p)) return 'anthropic-messages';
+  if (/openrouter/.test(p)) return 'openai-chat';
+  if (/openai-compatible|openai\//.test(p)) return 'openai-chat';
+  return 'unknown';
+}
+
+/** Wire protocols OpenBridge can call directly (OpenAI chat or Anthropic messages). */
+export function isDirectlyCallableProtocol(protocol) {
+  return protocol === 'openai-chat' || protocol === 'anthropic-messages';
+}
+
+function unwrapServiceList(json) {
+  if (Array.isArray(json)) return json;
+  if (json && Array.isArray(json.data)) return json.data;
+  if (json && Array.isArray(json.models)) return json.models;
+  if (json && Array.isArray(json.providers)) return json.providers;
+  if (json && Array.isArray(json.credentials)) return json.credentials;
+  if (json && typeof json === 'object') return Object.values(json);
+  return [];
+}
+
+function parseServiceValue(value) {
+  if (typeof value === 'string') {
+    try { return JSON.parse(value); } catch { return null; }
+  }
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+}
+
+function normalizeServiceCredentials(json) {
+  const out = {};
+  for (const entry of unwrapServiceList(json)) {
+    if (!entry || typeof entry !== 'object' || entry.active === false) continue;
+    const pid = entry.integrationID || entry.providerID || entry.id;
+    if (!pid || out[pid]) continue;
+    const value = parseServiceValue(entry.value);
+    if (value) out[pid] = value;
+  }
+  return out;
+}
+
+function safeHeaderMap(...maps) {
+  const out = {};
+  for (const map of maps) {
+    if (!map || typeof map !== 'object' || Array.isArray(map)) continue;
+    for (const [k, v] of Object.entries(map)) {
+      if (typeof v !== 'string') continue;
+      if (!/^[A-Za-z0-9-]+$/.test(k)) continue;
+      if (/^(authorization|x-api-key|cookie|set-cookie)$/i.test(k)) continue;
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function normalizeServiceCatalog({ modelsJson, providersJson, credentialsJson }) {
+  const rawProviders = new Map();
+  for (const p of unwrapServiceList(providersJson)) {
+    if (!p || typeof p !== 'object' || typeof p.id !== 'string' || !p.id) continue;
+    const baseURL = p.settings && typeof p.settings.baseURL === 'string' ? p.settings.baseURL : p.baseURL || null;
+    rawProviders.set(p.id, {
+      id: p.id,
+      integrationID: p.integrationID || p.id,
+      name: p.name || p.id,
+      label: p.name || p.id,
+      package: p.package || null,
+      activation: p.activation || null,
+      enabled: p.enabled !== false && p.activation !== 'disabled',
+      baseUrl: baseURL ? String(baseURL).replace(/\/+$/, '') : null,
+      headers: safeHeaderMap(p.headers),
+    });
+  }
+
+  const modelGroups = new Map();
+  for (const raw of unwrapServiceList(modelsJson)) {
+    if (!raw || typeof raw !== 'object' || raw.enabled === false) continue;
+    const status = typeof raw.status === 'string' ? raw.status.toLowerCase() : '';
+    if (status === 'disabled' || status === 'deprecated') continue;
+    const pid = raw.providerID || raw.provider || raw.integrationID;
+    if (!pid) continue;
+    const pkg = raw.package || rawProviders.get(pid)?.package || null;
+    const protocol = modelProtocolFromPackage(pkg);
+    const type = raw.type;
+    if (type && type !== 'chat') continue;
+    if (!type && protocol === 'unknown') continue;
+    let modelId = raw.modelID || raw.id || raw.model;
+    if (typeof modelId !== 'string' || !modelId) continue;
+    if (modelId.startsWith(`${pid}/`)) modelId = modelId.slice(pid.length + 1);
+    const provider = rawProviders.get(pid) || {};
+    const integrationID = raw.integrationID || provider.integrationID || pid;
+    const rawBase = (raw.settings && typeof raw.settings.baseURL === 'string' && raw.settings.baseURL) || provider.baseUrl || null;
+    const baseUrl = rawBase ? String(rawBase).replace(/\/+$/, '') : null;
+    const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : modelId;
+    const entry = {
+      id: modelId,
+      modelId,
+      provider: pid,
+      providerID: pid,
+      integrationID,
+      name,
+      package: pkg,
+      protocol,
+      baseUrl,
+      headers: safeHeaderMap(provider.headers, raw.headers),
+      type: type || 'chat',
+      status: status || 'active',
+      free: pid === 'opencode' ? isFreeOpencodeModel(modelId) : false,
+      tools: raw.capabilities && raw.capabilities.tools === false ? false : true,
+      variants: raw.variants && typeof raw.variants === 'object' ? raw.variants : null,
+    };
+    const bucket = modelGroups.get(pid) || [];
+    if (!bucket.some((m) => m.modelId === entry.modelId)) bucket.push(entry);
+    modelGroups.set(pid, bucket);
+  }
+
+  const providers = [];
+  const models = [];
+  for (const [pid, list] of modelGroups) {
+    // Hide providers whose live catalog has no chat-capable model (e.g. an
+    // unentitled workspace or an empty console server).
+    if (!list.length) continue;
+    const rawProvider = rawProviders.get(pid) || {};
+    const integrationID = rawProvider.integrationID || list[0].integrationID || pid;
+    const baseUrl = rawProvider.baseUrl || list.find((m) => m.baseUrl)?.baseUrl || null;
+    const provider = {
+      id: pid,
+      integrationID,
+      name: rawProvider.name || pid,
+      label: rawProvider.label || rawProvider.name || pid,
+      package: rawProvider.package || list[0].package || null,
+      baseUrl,
+      headers: safeHeaderMap(rawProvider.headers),
+      modelCount: list.length,
+      models: list,
+    };
+    providers.push(provider);
+    models.push(...list);
+  }
+  providers.sort((a, b) => a.id.localeCompare(b.id));
+  models.sort((a, b) => a.provider.localeCompare(b.provider) || Number(b.free) - Number(a.free) || a.modelId.localeCompare(b.modelId));
+
+  const providerById = {};
+  for (const p of providers) providerById[p.id] = p;
+  return {
+    providers,
+    providerById,
+    models,
+    credentials: normalizeServiceCredentials(credentialsJson),
+  };
+}
+
+/**
+ * Query the live OpenCode service API (`/api/model`, `/api/provider`,
+ * `/api/credential`) so OpenBridge shows exactly what the local OpenCode can
+ * actually run. If the service is not running, a short-lived `opencode serve`
+ * is spawned and closed after the catalog is read. Results are cached for
+ * LIVE_CATALOG_TTL_MS; pass `forceRefresh` to bypass.
+ */
+export async function fetchOpencodeServiceCatalog({
+  discovery = null,
+  homedir = osHomedir(),
+  env = process.env,
+  platform = process.platform,
+  fetchImpl = fetch,
+  timeoutMs = 2500,
+  binary = null,
+  spawnImpl = null,
+  allowSpawn = true,
+  forceRefresh = false,
+  log = () => {},
+} = {}) {
+  const cacheKey = `${homedir}|${platform}|${env.XDG_STATE_HOME || ''}|${env.LOCALAPPDATA || ''}|${env.OPENCODE_SERVICE_JSON || ''}`;
+  if (!forceRefresh && liveCatalogCache && liveCatalogCache.key === cacheKey && liveCatalogCache.expiresAt > Date.now()) {
+    return { ...liveCatalogCache.value, cached: true };
+  }
+
+  let serviceInfo = await readOpencodeServiceInfo({ homedir, env, platform, fetchImpl, timeoutMs: Math.min(timeoutMs, 800) });
+  let spawned = null;
+  let fetchError = null;
+  const hasLocalIdentity =
+    Boolean(discovery && ((discovery.auth && Object.keys(discovery.auth).length) || (discovery.config && Object.keys(discovery.config).length))) ||
+    Object.keys(env || {}).some((k) => /^(OPENCODE|OPENBRIDGE)_.*(KEY|TOKEN|AUTH)$/.test(k) || k === 'OPENCODE_GO_API_KEY');
+  try {
+    if (!serviceInfo.ok && allowSpawn && hasLocalIdentity) {
+      const bin = binary || (discovery && discovery.binary) || findOpenCodeBinary({ env, platform });
+      if (bin) {
+        try {
+          spawned = await startOpencodeServer({ binary: bin, env, platform, spawnImpl, timeoutMs: 15000, log: () => {} });
+          if (spawned && spawned.url) {
+            const info = await serviceApiFetch(spawned.url, spawned.password, '/api/info', { fetchImpl, timeoutMs });
+            if (info.ok && info.json && typeof info.json === 'object') {
+              serviceInfo = {
+                ok: true,
+                url: spawned.url,
+                password: spawned.password,
+                info: info.json,
+                servicePath: null,
+                spawned: true,
+              };
+            }
+          }
+        } catch (err) {
+          fetchError = err && err.message ? err.message : String(err);
+        }
+      }
+    }
+    if (!serviceInfo.ok) {
+      const reason = serviceInfo.reason || 'unavailable';
+      return { ok: false, reason, error: fetchError || reason, models: [], providers: [], providerById: {}, credentials: {} };
+    }
+    const [modelsRes, providersRes, credentialsRes] = await Promise.all([
+      serviceApiFetch(serviceInfo.url, serviceInfo.password, '/api/model', { fetchImpl, timeoutMs }),
+      serviceApiFetch(serviceInfo.url, serviceInfo.password, '/api/provider', { fetchImpl, timeoutMs }),
+      serviceApiFetch(serviceInfo.url, serviceInfo.password, '/api/credential', { fetchImpl, timeoutMs }),
+    ]);
+    if (!modelsRes.ok || !modelsRes.json) {
+      return { ok: false, reason: 'model-api-failed', status: modelsRes.status, models: [], providers: [], providerById: {}, credentials: {} };
+    }
+    const catalog = normalizeServiceCatalog({
+      modelsJson: modelsRes.json,
+      providersJson: providersRes.ok ? providersRes.json : null,
+      credentialsJson: credentialsRes.ok ? credentialsRes.json : null,
+    });
+    const value = {
+      ok: true,
+      url: serviceInfo.url,
+      version: serviceInfo.info && serviceInfo.info.version ? serviceInfo.info.version : null,
+      servicePath: serviceInfo.servicePath || null,
+      spawned: Boolean(serviceInfo.spawned),
+      fetchedAt: Date.now(),
+      ...catalog,
+    };
+    // Cache real live results only; injected test/mock failures must not stick.
+    if (fetchImpl === fetch) {
+      liveCatalogCache = { key: cacheKey, expiresAt: Date.now() + LIVE_CATALOG_TTL_MS, value };
+    }
+    return value;
+  } finally {
+    if (spawned && typeof spawned.close === 'function') {
+      try { spawned.close(); } catch { /* best effort */ }
+    }
+    if (fetchError) log(`[openbridge] live OpenCode catalog fallback unavailable: ${fetchError}`);
+  }
+}
+
+/**
+ * Choose the active live credential for a provider integration, ignoring
+ * stale/inactive auth.json keys. Returns `{ auth, sources }` suitable for
+ * findOpenCode/mergeDiscoveryAuth output.
+ */
+export function selectOpencodeCredential({ pid, discovery, serviceCredentials = null } = {}) {
+  const auth = (discovery && discovery.auth) || {};
+  const sources = (discovery && discovery.authSources) || {};
+  const fromService = serviceCredentials && serviceCredentials[pid];
+  if (fromService) return { credential: fromService, source: 'service' };
+  if (auth[pid]) return { credential: auth[pid], source: sources[pid] || 'auth.json' };
+  if (pid === 'opencode') {
+    for (const alt of ['opencode', 'zen']) {
+      if (auth[alt]) return { credential: auth[alt], source: sources[alt] || 'auth.json' };
+    }
+  }
+  return null;
+}
+
+/**
+ * Step 2: every provider that is connected — active auth credentials, provider
+ * env vars, custom providers from opencode.json, and providers exposed by the
+ * live OpenCode service catalog. Each entry carries its token, base URL,
+ * protocol and a `routable` flag.
  */
 export function listConnectedProviders({ discovery, env = process.env } = {}) {
   const auth = (discovery && discovery.auth) || {};
+  const authSources = (discovery && discovery.authSources) || {};
   const config = (discovery && discovery.config) || {};
   const cache = discovery && discovery.modelsCache && typeof discovery.modelsCache === 'object' ? discovery.modelsCache : {};
+  const liveCatalog = discovery && discovery.liveCatalog && typeof discovery.liveCatalog === 'object' ? discovery.liveCatalog : null;
+  const liveProviders = liveCatalog && liveCatalog.providerById ? liveCatalog.providerById : null;
+  const hasLiveCatalog = Boolean(liveProviders && liveCatalog.providers && liveCatalog.providers.length > 0);
   const byId = new Map();
-  const labelOf = (pid) => (cache[pid] && cache[pid].name) || pid;
+  const labelOf = (pid) => {
+    const lp = liveProviders && liveProviders[pid];
+    return (lp && (lp.label || lp.name)) || (cache[pid] && cache[pid].name) || pid;
+  };
   // opencode.json[c] is authoritative about which providers may be used.
   const { enabled: onlyProviders, disabled } = configProviderRules(config);
 
@@ -1151,28 +1748,62 @@ export function listConnectedProviders({ discovery, env = process.env } = {}) {
     if (!pid || byId.has(pid)) return;
     if (disabled.has(pid)) return;
     if (onlyProviders && !onlyProviders.has(pid)) return;
+    const lp = liveProviders ? liveProviders[pid] : null;
+    // opencode-go exists only when the live catalog exposes an entitled Go
+    // workspace; an env key or shared workspace key alone is not enough.
+    if (pid === 'opencode-go' && !(lp && Array.isArray(lp.models) && lp.models.length > 0)) return;
+    // When the live service catalog is available it is authoritative: hidden
+    // and unentitled providers (e.g. opencode-go with no workspace) disappear.
+    if (hasLiveCatalog && !lp) return;
+    if (lp && (!Array.isArray(lp.models) || lp.models.length === 0)) return;
     const conn = providerConnection({ pid, discovery, env });
+    const token = info.token || '';
+    const liveModels = lp && Array.isArray(lp.models) ? lp.models : [];
+    const integrationID = lp?.integrationID || conn.integrationID || pid;
+    const viaServe = conn.viaServe === true || (Boolean(lp) && (integrationID === 'opencode' || !token));
+    const modelMeta = {};
+    for (const m of liveModels) {
+      modelMeta[m.modelId] = {
+        name: m.name,
+        baseUrl: m.baseUrl,
+        package: m.package,
+        protocol: m.protocol,
+        headers: { ...(lp?.headers || {}), ...(m.headers || {}) },
+        integrationID: m.integrationID,
+        free: m.free === true,
+      };
+    }
+    const freeModels = new Set(liveModels.filter((m) => m.free || isFreeOpencodeModel(m.modelId)).map((m) => m.modelId));
     byId.set(pid, {
       id: pid,
-      label: labelOf(pid),
-      connected: Boolean(info.token),
-      routable: Boolean(conn.baseUrl && conn.compat && info.token),
+      label: info.label || labelOf(pid),
+      connected: Boolean(token) || liveModels.length > 0,
+      routable: Boolean(conn.baseUrl && (conn.compat || viaServe) && (token || viaServe)),
       ...conn,
       ...info,
+      token,
+      integrationID,
+      viaServe,
+      live: Boolean(lp),
+      liveModels,
+      modelMeta,
+      freeModels,
     });
   };
 
-  // 1) auth.json providers with a usable secret
+  // 1) active auth/DB/service credentials with a usable secret
   for (const pid of Object.keys(auth)) {
     const token = pickSecret(auth[pid]) || findSecretDeep(auth[pid]);
     if (!token) continue;
-    add(pid, { token, source: 'auth.json', tokenSource: 'auth.json' });
+    const source = authSources[pid] || 'auth.json';
+    add(pid, { token, source, tokenSource: source });
   }
 
   // 2) provider API keys supplied through the environment
   const candidateIds = new Set([
     ...Object.keys(cache),
     ...Object.keys(PROVIDER_DIRECTORY),
+    ...(liveProviders ? Object.keys(liveProviders) : []),
     'opencode',
   ]);
   for (const pid of candidateIds) {
@@ -1207,12 +1838,26 @@ export function listConnectedProviders({ discovery, env = process.env } = {}) {
     if (zen) add('opencode', { token: zen.token, source: zen.source || 'auth.json', tokenSource: zen.source || 'auth.json' });
   }
 
-  // 5) OpenCode Go shares the workspace key with Zen. It is listed as
-  // routable so `opencode-go/<model>` ids from `opencode models` work; the
-  // catalog still decides whether any Go model actually exists.
-  if (!byId.has('opencode-go')) {
+  // 5) opencode-go is advertised ONLY when the live /api/model catalog proves
+  // the workspace is entitled to it. Never resurrect it from stale cache.
+  if (!byId.has('opencode-go') && liveProviders && liveProviders['opencode-go'] && liveProviders['opencode-go'].models?.length) {
     const go = resolveProviderCredential({ pid: 'opencode-go', auth, env, cacheEntry: cache['opencode-go'] });
-    if (go) add('opencode-go', { token: go.token, source: go.source, tokenSource: go.tokenSource });
+    add('opencode-go', { token: go?.token || '', source: go?.source || 'service', tokenSource: go?.tokenSource || 'live-catalog' });
+  }
+
+  // 6) keyless/console providers exposed by the live OpenCode service
+  if (liveProviders) {
+    for (const [pid, lp] of Object.entries(liveProviders)) {
+      if (byId.has(pid)) continue;
+      if (!lp || !Array.isArray(lp.models) || lp.models.length === 0) continue;
+      const cachedToken = resolveProviderCredential({ pid, auth, env, cacheEntry: cache[pid] });
+      add(pid, {
+        token: cachedToken?.token || '',
+        source: cachedToken?.source || 'service',
+        tokenSource: cachedToken?.tokenSource || 'live-catalog',
+        label: lp.label || lp.name || pid,
+      });
+    }
   }
 
   return [...byId.values()];
@@ -1226,6 +1871,32 @@ export function listConnectedProviders({ discovery, env = process.env } = {}) {
  */
 export async function syncProviderCatalog({ provider, discovery, timeoutMs = SYNC_TIMEOUT_MS, fetchImpl = fetch, allowedIds = null, config = null } = {}) {
   const cfg = config || (discovery && discovery.config) || {};
+  // Live OpenCode service catalog entries are authoritative: their names,
+  // presence and routing metadata override both stale models.json cache and
+  // `opencode models` fallback output.
+  const liveServiceModels = Array.isArray(provider.liveModels) && provider.liveModels.length ? provider.liveModels : null;
+  if (liveServiceModels) {
+    const source = 'opencode-service';
+    const models = liveServiceModels
+      .filter((m) => m && m.tools !== false)
+      .map((m) => ({
+        id: `${provider.id}/${m.modelId}`,
+        modelId: m.modelId,
+        provider: provider.id,
+        name: m.name || m.modelId,
+        free: Boolean(m.free),
+        tools: m.tools !== false,
+        live: true,
+        source,
+        baseUrl: m.baseUrl || provider.baseUrl || null,
+        headers: { ...(provider.headers || {}), ...(m.headers || {}) },
+        package: m.package || provider.package || null,
+        protocol: m.protocol || provider.protocol || null,
+        integrationID: m.integrationID || provider.integrationID || provider.id,
+      }));
+    return { provider: provider.id, ok: true, status: 200, source, models, count: models.length };
+  }
+
   // Cache entries are config-filtered (disabled/enabled providers + allowlists).
   const cached = applyConfigFilters(modelIdsFromCache(discovery && discovery.modelsCache, { provider: provider.id }), cfg);
   const live = await fetchZenModels({
@@ -1730,71 +2401,6 @@ export function noProvidersGuide(discovery) {
 // ---------------------------------------------------------------------------
 // Free-tier public lane + local `opencode serve` bridge
 // ---------------------------------------------------------------------------
-//
-// OpenCode's free models are served to *clients* through a keyless public lane
-// (Authorization: Bearer public) that expects the OpenCode CLI fingerprint, and
-// to the local CLI through its own server. An expired personal `oc_sk_...` key
-// must never block them.
-
-/** Keyless public lane for OpenCode's free models (inference first, zen second). */
-export const OPENCODE_INFERENCE_BASE_URL = 'https://opencode.ai/inference/v1';
-export const OPENCODE_FREE_LANE_BASES = [OPENCODE_INFERENCE_BASE_URL, ZEN_BASE_URL];
-
-/** Tools the free gateway expects to see in an OpenCode CLI request body. */
-export const OPENCODE_CORE_TOOLS = [
-  {
-    name: 'glob',
-    description: 'Find files by glob pattern, e.g. "**/*.ts".',
-    input_schema: {
-      type: 'object',
-      properties: {
-        pattern: { type: 'string', description: 'Glob pattern to match file paths.' },
-        path: { type: 'string', description: 'Directory to search in (defaults to cwd).' },
-      },
-      required: ['pattern'],
-    },
-  },
-  {
-    name: 'grep',
-    description: 'Search file contents with a regular expression.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        pattern: { type: 'string', description: 'Regular expression to search for.' },
-        path: { type: 'string', description: 'Directory to search in (defaults to cwd).' },
-        include: { type: 'string', description: 'Only files matching this glob.' },
-      },
-      required: ['pattern'],
-    },
-  },
-  {
-    name: 'read',
-    description: 'Read a file from disk.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        filePath: { type: 'string', description: 'Path of the file to read.' },
-        offset: { type: 'number', description: 'First line (1-indexed).' },
-        limit: { type: 'number', description: 'Maximum number of lines.' },
-      },
-      required: ['filePath'],
-    },
-  },
-  {
-    name: 'shell',
-    description: 'Run a shell command.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        command: { type: 'string', description: 'Command to run.' },
-        description: { type: 'string', description: 'What the command does.' },
-        timeout: { type: 'number', description: 'Timeout in milliseconds.' },
-      },
-      required: ['command'],
-    },
-  },
-];
-
 /**
  * True for OpenCode free-tier models: an explicit free flag/zero price, a
  * `-free`/`-free-...` suffix, or the big-pickle freebie.
@@ -1807,35 +2413,6 @@ export function isFreeOpencodeModel(modelId, meta = {}) {
   if (/(^|[-_/])free([-_/]|$)/.test(id)) return true;
   if (/-free$/.test(id)) return true;
   return false;
-}
-
-/** Session/request identifiers the OpenCode CLI sends (ses_..., req_...). */
-export function newOpencodeSessionId() {
-  return `ses_${randomUUID().replace(/-/g, '')}`;
-}
-
-export function newOpencodeRequestId() {
-  return `req_${randomUUID().replace(/-/g, '')}`;
-}
-
-/**
- * The OpenCode CLI fingerprint. The free lane only serves requests that look
- * like they come from the official CLI.
- */
-export function opencodeCliHeaders({ version = 'latest', sessionId, requestId, project = 'global' } = {}) {
-  const headers = {
-    'user-agent': `opencode/latest/${version || 'latest'}/cli`,
-    'x-opencode-client': 'cli',
-    'x-opencode-project': project,
-  };
-  if (sessionId) {
-    headers['x-opencode-session'] = sessionId;
-    headers['x-opencode-session-id'] = sessionId;
-    headers['x-session-affinity'] = sessionId;
-    headers['x-session-id'] = sessionId;
-  }
-  if (requestId) headers['x-opencode-request'] = requestId;
-  return headers;
 }
 
 let cachedCliVersion = null;
@@ -1867,11 +2444,20 @@ export function detectOpencodeCliVersion({ binary, env = process.env, platform =
 /** Reset the version/... caches (tests). */
 export function resetOpencodeCaches() {
   cachedCliVersion = null;
+  liveCatalogCache = null;
 }
+
+const SERVER_STDERR_TAIL_MAX = 4096;
 
 /**
  * Start a headless `opencode serve` (once per openbridge session) and resolve
  * with its base URL + password. `close()` kills the whole process tree.
+ *
+ * After startup the child's stdout/stderr stay attached and are drained: a
+ * `--print-logs` child must never block on a full pipe. stdout is discarded
+ * (the startup password never lingers in memory) and stderr keeps a bounded
+ * tail for failure diagnostics. The returned object exposes `pid`, `exited`,
+ * `exitCode`, `exitSignal`, `stderrTail`, `close()` and `onExit(fn)`.
  */
 export function startOpencodeServer({ binary, env = process.env, platform = process.platform, spawnImpl = null, timeoutMs = 30000, log = () => {} } = {}) {
   return new Promise((resolve, reject) => {
@@ -1895,40 +2481,114 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
 
     let buffer = '';
     let settled = false;
-    const detach = () => {
-      child.stdout?.removeListener('data', onData);
-      child.stderr?.removeListener('data', onData);
-      buffer = '';
+    let timer = null;
+    let stderrTail = '';
+    const exitListeners = [];
+    const server = {
+      url: '',
+      password: '',
+      pid: child.pid,
+      exited: false,
+      exitCode: null,
+      exitSignal: null,
+      stderrTail: '',
+      onExit(fn) {
+        if (typeof fn !== 'function') return () => {};
+        if (server.exited) {
+          try {
+            fn({ code: server.exitCode, signal: server.exitSignal, stderrTail: server.stderrTail });
+          } catch {
+            /* listener error ignored */
+          }
+          return () => {};
+        }
+        exitListeners.push(fn);
+        return () => {
+          const idx = exitListeners.indexOf(fn);
+          if (idx >= 0) exitListeners.splice(idx, 1);
+        };
+      },
+      close: () => killProcessTree(child, platform),
     };
-    const finish = (fn, value) => {
+    const appendStderrTail = (text) => {
+      if (!text) return;
+      stderrTail = `${stderrTail}${text}`.slice(-SERVER_STDERR_TAIL_MAX);
+      server.stderrTail = stderrTail;
+    };
+    const stopReading = () => {
+      child.stdout?.removeListener('data', onStdout);
+      child.stderr?.removeListener('data', onStderr);
+    };
+    const fail = (err) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      detach();
-      fn(value);
+      if (timer) clearTimeout(timer);
+      stopReading();
+      buffer = '';
+      reject(err);
     };
-    const onData = (chunk) => {
-      buffer += chunk.toString();
-      const urlMatch = buffer.match(/server listening on (http:\/\/\S+)/i);
-      const pwMatch = buffer.match(/server password (\S+)/i);
-      if (urlMatch && pwMatch) {
-        const url = urlMatch[1].replace(/\/+$/, '');
-        finish(resolve, {
-          url,
-          password: pwMatch[1],
-          pid: child.pid,
-          close: () => killProcessTree(child, platform),
-        });
+    const markExited = (code, signal, detail) => {
+      if (server.exited) return;
+      server.exited = true;
+      server.exitCode = typeof code === 'number' ? code : null;
+      server.exitSignal = signal || null;
+      if (detail) appendStderrTail(detail);
+      const event = { code: server.exitCode, signal: server.exitSignal, stderrTail: server.stderrTail };
+      for (const fn of exitListeners.splice(0)) {
+        try {
+          fn(event);
+        } catch {
+          /* listener error ignored */
+        }
       }
     };
-    child.stdout?.on('data', onData);
-    child.stderr?.on('data', onData);
-    child.on('error', (err) => finish(reject, new OpenBridgeError(`opencode serve failed: ${err.message}`, { code: 'SERVER_SPAWN_FAILED' })));
-    child.on('exit', (code) => finish(reject, new OpenBridgeError(`opencode serve exited early (code ${code})`, { code: 'SERVER_EXITED' })));
+    const maybeReady = () => {
+      if (settled) return;
+      const urlMatch = buffer.match(/server listening on (http:\/\/\S+)/i);
+      const pwMatch = buffer.match(/server password (\S+)/i);
+      if (!urlMatch || !pwMatch) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      buffer = '';
+      server.url = urlMatch[1].replace(/\/+$/, '');
+      server.password = pwMatch[1];
+      // Keep the data listeners attached so the child's logs are drained for
+      // the rest of its life; stdout is discarded, stderr keeps a bounded tail.
+      resolve(server);
+    };
+    const onStdout = (chunk) => {
+      const text = chunk.toString();
+      if (settled) return; // drained after readiness, intentionally not retained
+      buffer += text;
+      maybeReady();
+    };
+    const onStderr = (chunk) => {
+      const text = chunk.toString();
+      appendStderrTail(text);
+      if (settled) return; // drained after readiness into the bounded tail
+      buffer += text;
+      maybeReady();
+    };
+    child.stdout?.on('data', onStdout);
+    child.stderr?.on('data', onStderr);
+    child.on('error', (err) => {
+      if (!settled) {
+        fail(new OpenBridgeError(`opencode serve failed: ${err.message}`, { code: 'SERVER_SPAWN_FAILED' }));
+        return;
+      }
+      markExited(null, null, `opencode serve error: ${err.message}\n`);
+    });
+    child.on('exit', (code, signal) => {
+      if (!settled) {
+        fail(new OpenBridgeError(`opencode serve exited early (code ${code}${signal ? `, signal ${signal}` : ''})`, { code: 'SERVER_EXITED' }));
+        return;
+      }
+      markExited(code, signal);
+    });
 
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       killProcessTree(child, platform);
-      finish(reject, new OpenBridgeError(`opencode serve did not report a URL within ${timeoutMs}ms`, { code: 'SERVER_TIMEOUT' }));
+      fail(new OpenBridgeError(`opencode serve did not report a URL within ${timeoutMs}ms`, { code: 'SERVER_TIMEOUT' }));
     }, timeoutMs);
     if (timer.unref) timer.unref();
     log('[openbridge] started local opencode serve for the free-model fallback');
@@ -1958,29 +2618,56 @@ function serveHeaders(password) {
   };
 }
 
-/** Flatten an Anthropic messages payload into the plain text OpenCode needs. */
+const CLAUDE_CONTROL_TAGS = [
+  'local-command-caveat',
+  'command-name',
+  'command-message',
+  'command-args',
+  'local-command-stdout',
+];
+const CLAUDE_CONTROL_BLOCK_RE = new RegExp(
+  `<(${CLAUDE_CONTROL_TAGS.join('|')})\\b[^>]*>[\\s\\S]*?<\\/\\1>`,
+  'gi',
+);
+const CLAUDE_CONTROL_TAG_ONLY_RE = new RegExp(`</?(?:${CLAUDE_CONTROL_TAGS.join('|')})\\b[^>]*>`, 'gi');
+const SERVE_BRIDGE_PROMPT =
+  'You are a helpful coding assistant. Reply directly to the user request in plain text without calling tools.';
+const SERVE_PROMPT_MAX_CHARS = 8000;
+
+/** Remove Claude Code local-command/control blocks from one text fragment. */
+function stripClaudeControlBlocks(text) {
+  if (typeof text !== 'string' || !text) return '';
+  return text.replace(CLAUDE_CONTROL_BLOCK_RE, '').replace(CLAUDE_CONTROL_TAG_ONLY_RE, '').trim();
+}
+
+/**
+ * Flatten an Anthropic messages payload into the bounded plain-text prompt
+ * OpenCode needs. Claude Code can merge a previous task block, local-command
+ * metadata, tool results, and the actual follow-up into one user message, so
+ * only the trailing visible text block is the real prompt. Tool results are
+ * intentionally dropped rather than sent as a literal "[tool result]", and
+ * the huge Claude Code system prompt is replaced with a short bridge prompt.
+ */
 export function anthropicPromptText(body) {
   const messages = Array.isArray(body?.messages) ? body.messages : [];
   const lastUser = [...messages].reverse().find((m) => m?.role === 'user');
-  const blocks = Array.isArray(lastUser?.content) ? lastUser.content : null;
-  const userText = !blocks
-    ? typeof lastUser?.content === 'string'
-      ? lastUser.content
-      : ''
-    : blocks
-        .map((b) => (b && b.type === 'text' ? b.text || '' : b && b.type === 'tool_result' ? '[tool result]' : ''))
-        .filter(Boolean)
-        .join('\n')
-        .trim();
-  const system = Array.isArray(body?.system)
-    ? body.system
-        .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
-        .map((b) => b.text)
-        .join('\n\n')
-    : typeof body?.system === 'string'
-      ? body.system
-      : '';
-  return [system, userText].filter(Boolean).join('\n\n').trim();
+  let userText = '';
+  if (typeof lastUser?.content === 'string') {
+    userText = stripClaudeControlBlocks(lastUser.content);
+  } else if (Array.isArray(lastUser?.content)) {
+    const textBlocks = lastUser.content
+      .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+      .map((b) => stripClaudeControlBlocks(b.text))
+      .filter(Boolean);
+    userText = textBlocks.length ? textBlocks[textBlocks.length - 1] : '';
+  }
+  if (userText.length > SERVE_PROMPT_MAX_CHARS) userText = userText.slice(0, SERVE_PROMPT_MAX_CHARS);
+  const hasSystem =
+    (typeof body?.system === 'string' && body.system.trim().length > 0) ||
+    (Array.isArray(body?.system) && body.system.some((b) => b && b.type === 'text' && typeof b.text === 'string' && b.text.trim()));
+  let prompt = [hasSystem ? SERVE_BRIDGE_PROMPT : '', userText].filter(Boolean).join('\n\n').trim();
+  if (!prompt) prompt = hasSystem ? SERVE_BRIDGE_PROMPT : 'Please continue.';
+  return prompt.length > SERVE_PROMPT_MAX_CHARS ? prompt.slice(0, SERVE_PROMPT_MAX_CHARS) : prompt;
 }
 
 /** Flatten an opencode serve message item into its text parts. */
@@ -2002,32 +2689,228 @@ export function serveMessageText(item) {
     .trim();
 }
 
+const SERVE_TOOL_FINISH_RE = /^tool(?:$|[-_])/i;
+const SERVE_TERMINAL_FINISH_REASONS = new Set([
+  'stop',
+  'end_turn',
+  'end-turn',
+  'length',
+  'error',
+  'content-filter',
+  'content_filter',
+  'refusal',
+]);
+
+/** Lower-case finish reason of a serve message item (may be empty). */
+function serveFinishReason(item) {
+  const info = item?.info || item || {};
+  const raw =
+    info.finish ?? info.finishReason ?? info.finish_reason ?? item?.finish ?? item?.finishReason ?? item?.finish_reason;
+  return typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+}
+
+/** Does one assistant content/parts entry represent a tool call/result? */
+function servePartIsTool(part) {
+  if (!part || typeof part !== 'object') return false;
+  const type = typeof part.type === 'string' ? part.type.trim().toLowerCase() : '';
+  if (
+    type === 'tool' ||
+    type.startsWith('tool-') ||
+    type.startsWith('tool_') ||
+    type.startsWith('toolcall') ||
+    type === 'function_call' ||
+    type === 'function-call'
+  ) {
+    return true;
+  }
+  return Boolean(part.tool && (part.state || part.input || part.args || part.toolName));
+}
+
+/** Does this assistant message contain tool content parts? */
+function serveMessageHasToolParts(item) {
+  return serveMessageParts(item).some(servePartIsTool);
+}
+
 /**
  * Has this assistant message actually finished streaming? `opencode serve`
  * appends the message as soon as the first token lands and keeps growing it,
  * so reading it too early yields a mid-word truncation. Only an explicit
- * completion marker (time.completed / finish reason / completed state) counts;
- * a generic `status: "idle"` is not a message-level completion marker (the
- * session-level idle check lives in serveChat).
+ * completion marker (time.completed / terminal finish reason / completed
+ * state) counts; a generic `status: "idle"` is not a message-level completion
+ * marker (the session-level idle check lives in serveChat).
+ *
+ * A tool-call step is never terminal: its `finish` is `tool-calls` (or a
+ * tool variant) and/or its content contains tool parts. Even when
+ * `time.completed` is set, the run may start another step after the tool
+ * executes, so the bridge must keep polling until the session-level `idle`
+ * item (or a genuinely terminal, non-tool assistant message in legacy
+ * deployments that do not emit `idle`).
  */
 export function serveMessageComplete(item) {
   if (!item) return false;
   const info = item.info || item;
+  const finish = serveFinishReason(item);
+  if (finish && SERVE_TOOL_FINISH_RE.test(finish)) return false;
+  const hasToolParts = serveMessageHasToolParts(item);
+  const terminalFinish = finish && SERVE_TERMINAL_FINISH_REASONS.has(finish);
+  if (hasToolParts && !terminalFinish) return false;
+  if (terminalFinish) return true;
+  // Unknown/non-tool finish values are not proof of completion on their own;
+  // fall through to explicit time/state completion markers. (A tool finish
+  // already returned false above, even when time.completed is present.)
   const time = info.time || item.time;
   if (time && (time.completed || time.completedAt || time.ended || time.end)) return true;
-  for (const key of ['finish', 'finishReason', 'finish_reason', 'completedAt', 'endedAt', 'completed']) {
+  for (const key of ['completedAt', 'endedAt', 'completed']) {
     if (info[key]) return true;
   }
   const status = info.state?.status || info.status;
   return status === 'completed' || status === 'complete';
 }
 
+/** Creation timestamp (ms) of a serve message item, or null when absent. */
+function serveMessageCreated(item) {
+  const info = item?.info || item;
+  const raw = info?.time?.created ?? item?.time?.created ?? info?.createdAt ?? item?.createdAt;
+  const n = typeof raw === 'number' ? raw : typeof raw === 'string' ? Date.parse(raw) : NaN;
+  return Number.isFinite(n) ? n : null;
+}
+
+/** Message kind of a serve item (`assistant`, `user`, `idle`, ...). */
+export function serveMessageKind(item) {
+  const raw = item?.type || item?.info?.type || item?.role || item?.info?.role;
+  return typeof raw === 'string' ? raw.toLowerCase() : '';
+}
+
+/**
+ * Normalize a `GET /api/session/{id}/message` list into chronological order.
+ *
+ * `opencode serve` v2.6.0 answers newest-first while older deployments and
+ * test fixtures answer oldest-first, so array order alone can never be
+ * trusted. Items with a creation timestamp are sorted by it; when no item
+ * carries one, the oldest-first layout is assumed (it is the natural reading
+ * order and keeps legacy mocks working).
+ */
+export function orderServeMessages(items) {
+  if (!Array.isArray(items) || items.length < 2) return Array.isArray(items) ? [...items] : [];
+  const created = items.map(serveMessageCreated);
+  if (created.every((t) => t === null)) return [...items];
+  // Equal timestamps keep their relative order (stable sort).
+  return items
+    .map((item, index) => ({ item, index, at: created[index] }))
+    .sort((a, b) => {
+      if (a.at === null || b.at === null) return a.index - b.index;
+      return a.at - b.at || a.index - b.index;
+    })
+    .map((entry) => entry.item);
+}
+
+/** The run-terminal `idle` item of a serve message list, or null. */
+export function serveIdleItem(items) {
+  const ordered = orderServeMessages(items);
+  for (let i = ordered.length - 1; i >= 0; i -= 1) {
+    if (serveMessageKind(ordered[i]) === 'idle') return ordered[i];
+  }
+  return null;
+}
+
+/**
+ * The answer text of one finished run: the newest assistant message that has
+ * non-empty text. Falls back to the newest completed assistant message so a
+ * run that legitimately answered nothing is reported as an empty answer
+ * instead of being mistaken for a still-running one.
+ */
+export function latestAssistantText(items) {
+  const ordered = orderServeMessages(items);
+  let completedEmpty = '';
+  for (let i = ordered.length - 1; i >= 0; i -= 1) {
+    const item = ordered[i];
+    if (serveMessageKind(item) !== 'assistant') continue;
+    const text = serveMessageText(item);
+    if (text) return text;
+    if (serveMessageComplete(item)) completedEmpty = completedEmpty || ' ';
+  }
+  return completedEmpty ? '' : null;
+}
+
+/** Strip Go upsell/links from upstream quota text before showing it. */
+export function sanitizeQuotaDetail(text) {
+  return String(text || '')
+    .replace(/https?:\/\/opencode\.ai\/go\S*/gi, '')
+    .replace(/[^.!?]*\bOpenCode Go\b[^.!?]*[.!?]?/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Human-readable quota reset time (UTC timestamp + rough duration). */
+export function formatQuotaResetText(retryAfterMs, now = Date.now()) {
+  if (!Number.isFinite(retryAfterMs) || retryAfterMs <= 0) return '';
+  const reset = new Date(now + retryAfterMs).toISOString();
+  const seconds = Math.max(1, Math.ceil(retryAfterMs / 1000));
+  const rough =
+    seconds >= 3600
+      ? `${Math.floor(seconds / 3600)}h ${Math.ceil((seconds % 3600) / 60)}m`
+      : seconds >= 60
+        ? `${Math.ceil(seconds / 60)}m`
+        : `${seconds}s`;
+  return `resets at ${reset} in ~${rough}`;
+}
+
+/** Structured error for a failed/interrupted serve run. v2.6.0 puts it on
+ * `idle.error`, but an assistant-level `error` is the fallback when idle has
+ * no error attached. */
+function serveRunErrorDetail(idle, ordered) {
+  const idleError = idle && idle.error && typeof idle.error === 'object' ? idle.error : null;
+  if (idleError && Object.keys(idleError).length) return idleError;
+  for (let i = ordered.length - 1; i >= 0; i -= 1) {
+    const item = ordered[i];
+    if (serveMessageKind(item) !== 'assistant') continue;
+    const info = item.info || item;
+    const error = info.error || item.error;
+    if (error && typeof error === 'object' && Object.keys(error).length) return error;
+  }
+  return {};
+}
+
+function serveErrorStatus(detail) {
+  if (!detail || typeof detail !== 'object') return undefined;
+  const raw = detail.status;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw === 'string' && raw.trim() && Number.isFinite(Number(raw))) return Number(raw);
+  return undefined;
+}
+
+function serveErrorRetryAfterMs(detail) {
+  if (!detail || typeof detail !== 'object') return undefined;
+  if (typeof detail.retryAfterMs === 'number' && Number.isFinite(detail.retryAfterMs)) {
+    return detail.retryAfterMs;
+  }
+  const raw = detail.retryAfter;
+  if (raw === null || raw === undefined || raw === '') return undefined;
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    if (raw <= 0) return 0;
+    return raw >= 1000 ? raw : raw * 1000;
+  }
+  const text = String(raw).trim();
+  if (!text) return undefined;
+  if (/^-?\d+(\.\d+)?$/.test(text)) {
+    const seconds = Number(text);
+    return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : undefined;
+  }
+  const at = Date.parse(text);
+  if (!Number.isFinite(at)) return undefined;
+  const delta = at - Date.now();
+  return delta > 0 ? delta : 0;
+}
+
 /**
  * Layer 2: drive the request through the local `opencode serve` session API.
- * Creates a temporary session, pins the model, asks, then polls until the
- * LAST assistant message reports explicit completion (time.completed / finish
- * reason) AND the session itself is idle. A timeout throws: a partial
- * fragment is never returned as if it were the answer.
+ * Creates a plain temporary session (no deny-all permissions: those cause a
+ * false 429 FreeUsageLimit), pins the model, asks with an idempotency id, then polls until the run
+ * reaches its terminal `idle` item (or genuinely terminal legacy completion
+ * markers). The newest assistant message with text becomes the answer. A
+ * timeout throws: a partial fragment is never returned as if it were the
+ * answer, and an intermediate tool-call step is never mistaken for an empty
+ * final answer.
  */
 export async function serveChat({
   server,
@@ -2037,55 +2920,218 @@ export async function serveChat({
   fetchImpl = fetch,
   timeoutMs = 120000,
   pollMs = 750,
+  requestTimeoutMs = 15000,
+  enqueueTimeoutMs = requestTimeoutMs,
+  deleteTimeoutMs = 5000,
+  signal = null,
   log = () => {},
 } = {}) {
   if (!server || !server.url) throw new OpenBridgeError('opencode serve is not running', { code: 'SERVER_UNAVAILABLE' });
   const headers = serveHeaders(server.password);
   const base = server.url;
 
-  const call = async (method, path, payload) => {
-    const res = await fetchImpl(base + path, {
-      method,
-      headers,
-      ...(payload !== undefined ? { body: JSON.stringify(payload) } : {}),
-    });
-    const text = await res.text();
-    let json = null;
-    try {
-      json = JSON.parse(text);
-    } catch {
-      /* non-JSON error body */
+  const describeCause = (err) => {
+    const cause = err && err.cause;
+    if (!cause) return '';
+    const code = cause.code || '';
+    const message = cause.message || '';
+    return [code, message && message !== code ? message : ''].filter(Boolean).join(': ');
+  };
+
+  const cancelledError = () =>
+    new OpenBridgeError('opencode serve bridge was cancelled by the caller', { code: 'SERVE_CANCELLED' });
+  const checkCancelled = () => {
+    if (signal && signal.aborted) throw cancelledError();
+  };
+  checkCancelled();
+
+  const call = async (method, path, payload, callTimeoutMs = requestTimeoutMs, ignoreCallerSignal = false) => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), callTimeoutMs);
+    const callerSignal = !ignoreCallerSignal && signal && typeof signal.addEventListener === 'function' ? signal : null;
+    const onCallerAbort = () => {
+      if (!ctrl.signal.aborted) ctrl.abort();
+    };
+    if (callerSignal) {
+      if (callerSignal.aborted) onCallerAbort();
+      else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
     }
-    return { ok: res.ok, status: res.status, json, text };
+    try {
+      const res = await fetchImpl(base + path, {
+        method,
+        headers,
+        ...(payload !== undefined ? { body: JSON.stringify(payload) } : {}),
+        signal: ctrl.signal,
+      });
+      const text = await res.text();
+      let json = null;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        /* non-JSON error body */
+      }
+      return { ok: res.ok, status: res.status, json, text };
+    } catch (err) {
+      if (callerSignal && callerSignal.aborted) throw cancelledError();
+      const timedOut = ctrl.signal.aborted || err?.name === 'AbortError';
+      const cause = describeCause(err);
+      const detail = timedOut
+        ? `timed out after ${callTimeoutMs}ms`
+        : `${err?.message || err}${cause ? ` (${cause})` : ''}`;
+      const wrapped = new OpenBridgeError(
+        timedOut
+          ? `opencode serve ${method} ${path} timed out after ${callTimeoutMs}ms`
+          : `opencode serve ${method} ${path} failed: ${detail}`,
+        {
+          code: timedOut ? 'SERVE_REQUEST_TIMEOUT' : 'SERVE_UNREACHABLE',
+          hint: cause || undefined,
+        },
+      );
+      wrapped.cause = err && err.cause ? err.cause : err;
+      wrapped.causeCode = err?.cause?.code || (timedOut ? 'ABORT_ERR' : null);
+      throw wrapped;
+    } finally {
+      clearTimeout(timer);
+      if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
+    }
   };
 
-  const created = await call('POST', '/api/session', { title: 'openbridge' });
-  const sessionId = created.json?.data?.id || created.json?.id;
-  if (!created.ok || !sessionId) {
-    throw new OpenBridgeError(`opencode serve could not create a session (HTTP ${created.status})`, {
-      code: 'SESSION_CREATE_FAILED',
-      hint: created.text.slice(0, 200),
+  const waitPoll = (ms) =>
+    new Promise((resolve) => {
+      if (!signal || typeof signal.addEventListener !== 'function') {
+        setTimeout(resolve, ms);
+        return;
+      }
+      if (signal.aborted) {
+        resolve();
+        return;
+      }
+      let timer = null;
+      const onAbort = () => finish();
+      const finish = () => {
+        if (timer) clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      timer = setTimeout(finish, ms);
+      signal.addEventListener('abort', onAbort, { once: true });
     });
-  }
 
-  const BUSY_STATUSES = new Set(['busy', 'running', 'working', 'pending', 'queued', 'streaming']);
-  // The status endpoint is optional: when a deployment does not expose it the
-  // message-level completion marker is authoritative.
-  const sessionBusy = async () => {
-    const info = await call('GET', `/api/session/${sessionId}`);
-    if (!info.ok || !info.json) return false;
-    const data = info.json.data || info.json;
-    const status = String(data?.status || data?.info?.status || data?.state?.status || '').toLowerCase();
-    return BUSY_STATUSES.has(status);
+  /** The model actually used by the run, as reported by the serve messages. */
+  const modelIdFrom = (ordered, fallback) => {
+    for (let i = ordered.length - 1; i >= 0; i -= 1) {
+      if (serveMessageKind(ordered[i]) !== 'assistant') continue;
+      const id = ordered[i]?.model?.id || ordered[i]?.info?.model?.id;
+      if (typeof id === 'string' && id) return id;
+    }
+    return fallback;
   };
 
+  let lastPermissionIssue = null;
+
+  /**
+   * A pending tool-permission request would block the run until the deadline:
+   * text-only sessions deny tools, so if one appears the bridge rejects it and
+   * reports the exact action/resource. Permission-check transport errors are
+   * logged, never swallowed silently.
+   */
+  const pendingPermission = async (sessionId) => {
+    let listed;
+    try {
+      listed = await call('GET', `/api/session/${sessionId}/permission`);
+    } catch (err) {
+      if (err && err.code === 'SERVE_CANCELLED') throw err;
+      const issue = err && err.message ? err.message : String(err);
+      if (issue !== lastPermissionIssue) {
+        lastPermissionIssue = issue;
+        log(`[openbridge] opencode serve permission check failed: ${issue}`);
+      }
+      return null;
+    }
+    if (!listed.ok) {
+      const issue = `HTTP ${listed.status}${listed.text ? `: ${listed.text.slice(0, 160)}` : ''}`;
+      if (issue !== lastPermissionIssue) {
+        lastPermissionIssue = issue;
+        log(`[openbridge] opencode serve permission check failed (${issue})`);
+      }
+      return null;
+    }
+    lastPermissionIssue = null;
+    const list = Array.isArray(listed.json?.data) ? listed.json.data : Array.isArray(listed.json) ? listed.json : [];
+    const first = list.find((entry) => entry && (entry.id || entry.requestID));
+    if (!first) return null;
+    const id = first.id || first.requestID;
+    const rawAction = first.action || first.permission || first.type || first.title;
+    const action = typeof rawAction === 'string' && rawAction.trim() ? rawAction.trim() : '';
+    const rawResource = first.resource ?? first.resources;
+    let resource = '';
+    if (typeof rawResource === 'string') resource = rawResource.trim();
+    else if (Array.isArray(rawResource)) {
+      resource = rawResource
+        .filter((entry) => typeof entry === 'string' && entry.trim())
+        .join(', ')
+        .slice(0, 300)
+        .trim();
+    }
+    const label = action || 'tool call';
+    const detailedLabel = resource ? `${label} (${resource})` : label;
+    return { id, label: detailedLabel, action: action || null, resource: resource || null };
+  };
+
+  /** Reject a pending permission so the run reaches a terminal `idle` item. */
+  const replyPermission = async (sessionId, pending) => {
+    try {
+      const replied = await call('POST', `/api/session/${sessionId}/permission/${pending.id}/reply`, {
+        decision: 'reject',
+      });
+      if (!replied.ok) {
+        log(
+          `[openbridge] opencode serve permission reply failed (HTTP ${replied.status}): ${String(replied.text || '').slice(0, 160)}`,
+        );
+        return false;
+      }
+      log(`[openbridge] opencode serve auto-rejected a tool permission request (${pending.label})`);
+      return true;
+    } catch (err) {
+      if (err && err.code === 'SERVE_CANCELLED') throw err;
+      log(`[openbridge] opencode serve permission reply failed: ${err.message}`);
+      return false;
+    }
+  };
+
+  let sessionId = null;
   try {
+    checkCancelled();
+    // Plain session creation only: deny-all permission rules make the
+    // OpenCode gateway refuse free-tier runs with a false 429 FreeUsageLimit.
+    const created = await call('POST', '/api/session', { title: 'openbridge' });
+    sessionId = created.json?.data?.id || created.json?.id;
+    if (!created.ok || !sessionId) {
+      const detailText = String(created.text || '');
+      throw new OpenBridgeError(`opencode serve could not create a session (HTTP ${created.status})`, {
+        code: 'SESSION_CREATE_FAILED',
+        hint: detailText.slice(0, 200),
+      });
+    }
+
+    checkCancelled();
     // Model.Ref is { id, providerID }.
     const pinned = await call('POST', `/api/session/${sessionId}/model`, { model: { id: modelId, providerID } });
     if (!pinned.ok) log(`[openbridge] opencode serve could not pin ${providerID}/${modelId} (HTTP ${pinned.status})`);
 
+    checkCancelled();
     const text = anthropicPromptText(body);
-    const prompted = await call('POST', `/api/session/${sessionId}/prompt`, { text });
+    const promptId = `msg_${randomUUID().replace(/-/g, '').slice(0, 24)}`;
+    const promptTimeoutMs =
+      Number.isFinite(enqueueTimeoutMs) && enqueueTimeoutMs > 0 ? enqueueTimeoutMs : requestTimeoutMs;
+    // Per-request idempotency id (Session.Message.ID must match ^msg_): a
+    // retried prompt with the same id returns the original inbox item.
+    const prompted = await call(
+      'POST',
+      `/api/session/${sessionId}/prompt`,
+      { id: promptId, text },
+      promptTimeoutMs,
+    );
     if (!prompted.ok) {
       throw new OpenBridgeError(`opencode serve rejected the prompt (HTTP ${prompted.status})`, {
         code: 'PROMPT_FAILED',
@@ -2095,39 +3141,127 @@ export async function serveChat({
 
     const deadline = Date.now() + timeoutMs;
     let lastText = '';
+    let stableCompleteKey = null;
     while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, pollMs));
-      const listed = await call('GET', `/api/session/${sessionId}/message`);
+      checkCancelled();
+      await waitPoll(pollMs);
+      checkCancelled();
+
+      // v2.6.0 supports explicit ordering/limit pagination on /message.
+      const listed = await call('GET', `/api/session/${sessionId}/message?order=asc&limit=100`);
       const items = Array.isArray(listed.json?.data)
         ? listed.json.data
         : Array.isArray(listed.json)
           ? listed.json
           : [];
-      // Only the LAST assistant message can be the final answer: earlier
-      // assistant steps may already be complete while the run continues.
-      let lastAssistant = null;
-      for (let i = items.length - 1; i >= 0; i -= 1) {
-        const item = items[i];
-        const role = item?.role || item?.info?.role || item?.type;
-        if (role !== 'assistant') continue;
-        lastAssistant = item;
-        break;
-      }
-      if (!lastAssistant) continue;
-      const textOut = serveMessageText(lastAssistant);
+      if (!items.length) continue;
+      // The list order is deployment-dependent (v2.6.0 is newest-first by
+      // default), so chronological order is rebuilt from timestamps and every
+      // decision below reads the normalized list.
+      const ordered = orderServeMessages(items);
+      const textOut = latestAssistantText(ordered);
       if (textOut) lastText = textOut;
-      if (!serveMessageComplete(lastAssistant)) continue;
-      if (await sessionBusy()) continue;
-      if (!textOut) continue; // completed tool-only step: the answer may still follow
-      return { text: textOut, modelId: lastAssistant.model?.id || lastAssistant.info?.model?.id || modelId, sessionId };
+
+      // Surface a pending permission before terminal/empty evaluation so it
+      // becomes a clear rejection error rather than SERVE_EMPTY_ANSWER.
+      const pending = await pendingPermission(sessionId);
+      if (pending) {
+        await replyPermission(sessionId, pending);
+        throw new OpenBridgeError(
+          `opencode serve requested tool permission (${pending.label}) and the bridge auto-rejected it`,
+          {
+            code: 'SERVE_PERMISSION_REJECTED',
+            hint: `a tool permission request was auto-rejected (${pending.label}); action=${pending.action || 'unknown'}; resource=${pending.resource || '*'}; the free-lane bridge only runs text-only sessions`,
+            permissionLabel: pending.label,
+            permissionAction: pending.action,
+            permissionResource: pending.resource,
+          },
+        );
+      }
+
+      const idle = serveIdleItem(ordered);
+      if (idle) {
+        const outcome = String(idle.outcome || '').toLowerCase();
+        if (outcome === 'failed' || outcome === 'interrupted') {
+          const detail = serveRunErrorDetail(idle, ordered);
+          const type = typeof detail.type === 'string' && detail.type ? detail.type : undefined;
+          const message =
+            typeof detail.message === 'string' && detail.message
+              ? detail.message
+              : type || `the run was ${outcome}`;
+          const status = serveErrorStatus(detail);
+          const retryAfterMs = serveErrorRetryAfterMs(detail);
+          const quotaFailure =
+            status === 429 || /free-limit|freeusagelimit|free usage limit|rate.?limit/i.test(`${type || ''} ${message}`);
+          let errorMessage = `opencode serve run ${outcome}: ${message}`;
+          if (quotaFailure) {
+            const reset = formatQuotaResetText(retryAfterMs);
+            const scope = isFreeOpencodeModel(modelId) ? 'OpenCode free tier' : 'OpenCode';
+            const detail = sanitizeQuotaDetail(message);
+            const detailText = detail ? ` ${detail}` : '';
+            errorMessage = `OpenBridge: ${scope} temporarily rate-limited${reset ? `, ${reset}` : ''}.${detailText} Try another live free model or a connected provider with /model.`;
+          }
+          throw new OpenBridgeError(errorMessage, {
+            code: outcome === 'interrupted' ? 'SERVE_RUN_INTERRUPTED' : 'SERVE_RUN_FAILED',
+            outcome,
+            errorType: type,
+            errorStatus: status,
+            retryAfterMs,
+            hint: quotaFailure ? message : undefined,
+            ...(detail.retryAfter !== undefined ? { retryAfter: detail.retryAfter } : {}),
+          });
+        }
+        // Run finished: answer with the newest assistant text, or fail fast
+        // instead of burning the whole deadline on a genuinely empty answer.
+        if (textOut === null || textOut === '') {
+          throw new OpenBridgeError('opencode serve finished the run without any assistant text', {
+            code: 'SERVE_EMPTY_ANSWER',
+            hint: 'the model returned no visible text (it may have attempted a tool call the bridge cannot complete)',
+          });
+        }
+        return { text: textOut, modelId: modelIdFrom(ordered, modelId), sessionId };
+      }
+
+      // Legacy/compat path: no `idle` item, so the newest assistant message's
+      // own completion marker is authoritative. A completed tool step is not
+      // proof the run is over, so only a genuinely terminal non-tool message
+      // with stable text is accepted (observed twice).
+      const newest = [...ordered].reverse().find((item) => serveMessageKind(item) === 'assistant');
+      if (newest && serveMessageComplete(newest)) {
+        const finalText = serveMessageText(newest);
+        if (finalText) {
+          const messageKey = newest.id || newest.info?.id || '';
+          const key = `${serveMessageCreated(newest) ?? ''}|${messageKey}|${finalText}`;
+          if (key !== stableCompleteKey) {
+            stableCompleteKey = key;
+            continue;
+          }
+          return { text: finalText, modelId: modelIdFrom(ordered, modelId), sessionId };
+        }
+        // Empty completion without a terminal idle is ambiguous; deliberately
+        // do not throw SERVE_EMPTY_ANSWER here (only a terminal idle proves
+        // the run finished with no answer).
+        stableCompleteKey = null;
+      } else {
+        stableCompleteKey = null;
+      }
     }
     throw new OpenBridgeError('opencode serve did not answer before the timeout', {
       code: 'SERVE_TIMEOUT',
       hint: lastText ? `last partial message: ${lastText.slice(0, 120)}` : undefined,
     });
   } finally {
-    // Best-effort cleanup of the temporary session.
-    call('DELETE', `/api/session/${sessionId}`).catch(() => {});
+    // Bounded, awaited cleanup only once the run has ended: terminal idle
+    // (answers/empty/run-failure), an explicit error, timeout, or caller
+    // cancellation. An intermediate tool step never throws a false empty
+    // answer, so DELETE can never abort a live step for that reason.
+    if (sessionId) {
+      try {
+        await call('DELETE', `/api/session/${sessionId}`, undefined, deleteTimeoutMs, true);
+      } catch (err) {
+        log(`[openbridge] opencode serve session cleanup failed: ${err.message}`);
+      }
+    }
   }
 }
 

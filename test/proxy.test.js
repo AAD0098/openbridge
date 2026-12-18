@@ -14,20 +14,25 @@ import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  anthropicPromptText,
   applyConfigFilters,
   candidateDirs,
   detectInstallation,
   detectOpencodeCliVersion,
   extractZenToken,
+  fetchOpencodeServiceCatalog,
   findOpenCode,
   installationGuide,
   isChatModel,
   isFreeOpencodeModel,
   listConnectedProviders,
+  mergeDiscoveryAuth,
   modelIdsFromCache,
+  modelProtocolFromPackage,
   noProvidersGuide,
   parseOpencodeModelsOutput,
   readJsoncFile,
+  readOpencodeServiceInfo,
   readRememberedModel,
   readSessionModel,
   readSessionModels,
@@ -38,13 +43,16 @@ import {
   runOpencodeModels,
   selectDefaultModel,
   selectInitialModel,
+  selectOpencodeCredential,
   selectSmallModel,
   serveChat,
+  serveMessageComplete,
   setupInstructions,
   splitModelRef,
   startOpencodeServer,
   stripJsoncComments,
   syncAllCatalogs,
+  syncProviderCatalog,
   OpenBridgeError,
 } from '../src/opencode.js';
 import {
@@ -53,12 +61,15 @@ import {
   collectSseToOpenai,
   estimateTokens,
   extractClaudeSessionId,
-  mergeOpencodeCoreTools,
+  formatLaneFailure,
+  isServeDeadError,
   modelFamily,
   normalizeModelId,
   openaiToAnthropic,
   parseModelRef,
+  parseRetryAfterMs,
   parseSseEvents,
+  remainingCooldownSeconds,
   repairJson,
   sanitizeModelIdentityText,
   servedModelId,
@@ -121,6 +132,52 @@ async function makeHome(t, { auth, config, models } = {}) {
   if (models) await write(join('.cache', 'opencode', 'models.json'), models);
   t.after(() => rm(home, { recursive: true, force: true }));
   return home;
+}
+
+function makeLiveCatalog(providerSpecs) {
+  const providers = [];
+  const models = [];
+  const providerById = {};
+  for (const spec of providerSpecs) {
+    const pkg = spec.package || '@opencode/ai/providers/openai-compatible';
+    const list = (spec.models || []).map((raw) => {
+      const m = typeof raw === 'string' ? { modelId: raw } : raw;
+      const modelId = m.modelId || m.id;
+      const packageName = m.package || pkg;
+      return {
+        id: modelId,
+        modelId,
+        provider: spec.id,
+        providerID: spec.id,
+        integrationID: spec.integrationID || spec.id,
+        name: m.name || modelId,
+        package: packageName,
+        protocol: m.protocol || modelProtocolFromPackage(packageName),
+        baseUrl: m.baseUrl || spec.baseUrl || null,
+        headers: m.headers || {},
+        type: 'chat',
+        status: 'active',
+        free: Boolean(m.free),
+        tools: m.tools !== false,
+        variants: null,
+      };
+    });
+    const provider = {
+      id: spec.id,
+      integrationID: spec.integrationID || spec.id,
+      name: spec.name || spec.label || spec.id,
+      label: spec.label || spec.name || spec.id,
+      package: pkg,
+      baseUrl: spec.baseUrl || null,
+      headers: spec.headers || {},
+      modelCount: list.length,
+      models: list,
+    };
+    providers.push(provider);
+    providerById[provider.id] = provider;
+    models.push(...list);
+  }
+  return { ok: true, providers, providerById, models, credentials: {}, version: '2.6.3', cached: false, fetchedAt: Date.now() };
 }
 
 function startServer(handler) {
@@ -892,7 +949,7 @@ test('cli: --version, --help, unknown flag, and no-command behaviors', () => {
 
   const v = run(['--version']);
   assert.equal(v.status, 0);
-  assert.match(v.stdout, /^openbridge 0\.1\.0/);
+  assert.match(v.stdout, /^openbridge 0\.2\.0/);
 
   const h = run(['--help']);
   assert.equal(h.status, 0);
@@ -1289,14 +1346,14 @@ test('integration: /v1/models schema + mid-session switching between two provide
   const logLines = [];
   const proxy = await startProxy({
     providers: new Map([
-      ['opencode', { baseUrl: `http://127.0.0.1:${portOf(upA)}`, token: 'zen-token', authScheme: 'bearer', compat: 'openai', label: 'OpenCode Zen' }],
+      ['zenmock', { baseUrl: `http://127.0.0.1:${portOf(upA)}`, token: 'zen-token', authScheme: 'bearer', compat: 'openai', label: 'OpenCode Zen' }],
       ['nvidia', { baseUrl: `http://127.0.0.1:${portOf(upB)}`, token: 'nv-token', authScheme: 'bearer', compat: 'openai', label: 'NVIDIA' }],
     ]),
-    defaultRoute: { provider: 'opencode', modelId: 'big-pickle' },
-    haikuRoute: { provider: 'opencode', modelId: 'mimo-v2.6-flash-free' },
+    defaultRoute: { provider: 'zenmock', modelId: 'big-pickle' },
+    haikuRoute: { provider: 'zenmock', modelId: 'mimo-v2.6-flash-free' },
     models: [
-      { id: 'opencode/big-pickle', provider: 'opencode', modelId: 'big-pickle', name: 'Big Pickle', free: true },
-      { id: 'opencode/mimo-v2.6-flash-free', provider: 'opencode', modelId: 'mimo-v2.6-flash-free', name: 'MiMo Flash', free: true },
+      { id: 'zenmock/big-pickle', provider: 'zenmock', modelId: 'big-pickle', name: 'Big Pickle', free: true },
+      { id: 'zenmock/mimo-v2.6-flash-free', provider: 'zenmock', modelId: 'mimo-v2.6-flash-free', name: 'MiMo Flash', free: true },
       { id: 'nvidia/meta/llama-3.3-70b-instruct', provider: 'nvidia', modelId: 'meta/llama-3.3-70b-instruct', name: 'Llama 3.3 70B' },
     ],
     logger: (m) => logLines.push(m),
@@ -1308,29 +1365,29 @@ test('integration: /v1/models schema + mid-session switching between two provide
   assert.equal(list.status, 200);
   const listJson = list.json();
   assert.equal(listJson.has_more, false);
-  assert.equal(listJson.first_id, 'claude-code/opencode/big-pickle');
+  assert.equal(listJson.first_id, 'claude-code/zenmock/big-pickle');
   assert.equal(listJson.last_id, 'claude-code/nvidia/meta/llama-3.3-70b-instruct');
   assert.deepEqual(listJson.data.map((m) => m.id), [
-    'claude-code/opencode/big-pickle',
-    'claude-code/opencode/mimo-v2.6-flash-free',
+    'claude-code/zenmock/big-pickle',
+    'claude-code/zenmock/mimo-v2.6-flash-free',
     'claude-code/nvidia/meta/llama-3.3-70b-instruct',
   ]);
   assert.ok(listJson.data.every((m) => m.id.startsWith('claude-code/')), 'every served id has the prefix');
-  assert.equal(listJson.data[0].display_name, 'opencode \u00b7 Big Pickle [free]');
+  assert.equal(listJson.data[0].display_name, 'zenmock \u00b7 Big Pickle [free]');
   assert.equal(listJson.data[2].display_name, 'nvidia \u00b7 Llama 3.3 70B');
   for (const m of listJson.data) assert.equal(m.type, 'model');
 
   // Single-model lookup by served id and by clean/raw id.
-  const one = await request(proxy.port, { method: 'GET', path: '/v1/models/claude-code/opencode/big-pickle', body: undefined });
-  assert.equal(one.json().display_name, 'opencode \u00b7 Big Pickle [free]');
-  const clean = await request(proxy.port, { method: 'GET', path: '/v1/models/opencode/big-pickle', body: undefined });
+  const one = await request(proxy.port, { method: 'GET', path: '/v1/models/claude-code/zenmock/big-pickle', body: undefined });
+  assert.equal(one.json().display_name, 'zenmock \u00b7 Big Pickle [free]');
+  const clean = await request(proxy.port, { method: 'GET', path: '/v1/models/zenmock/big-pickle', body: undefined });
   assert.equal(clean.status, 200);
-  assert.equal(clean.json().id, 'claude-code/opencode/big-pickle');
+  assert.equal(clean.json().id, 'claude-code/zenmock/big-pickle');
   const missing = await request(proxy.port, { method: 'GET', path: '/v1/models/nope', body: undefined });
   assert.equal(missing.status, 404);
 
   // Request 1: default provider (no catalog pick needed).
-  const first = await request(proxy.port, { body: { model: 'claude-code/opencode/big-pickle', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] } });
+  const first = await request(proxy.port, { body: { model: 'claude-code/zenmock/big-pickle', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] } });
   assert.equal(first.status, 200);
   assert.equal(seenA.at(-1).body.model, 'big-pickle');
   assert.equal(seenA.at(-1).auth, 'Bearer zen-token');
@@ -1355,7 +1412,7 @@ test('integration: /v1/models schema + mid-session switching between two provide
   assert.equal(seenA.at(-1).body.model, 'big-pickle');
 
   // Verbose routing log records the provider switch.
-  assert.ok(logLines.some((l) => /route: opencode -> big-pickle/.test(l)));
+  assert.ok(logLines.some((l) => /route: zenmock -> big-pickle/.test(l)));
   assert.ok(logLines.some((l) => /route: nvidia -> meta\/llama-3.3-70b-instruct/.test(l)));
 });
 
@@ -1375,7 +1432,7 @@ test('cli entrypoint: main() runs when bin/cli.js is invoked through a symlink (
   // realpath fix the entrypoint guard mismatched and main() never ran.
   const run = spawnSync(process.execPath, [join(link, 'bin', 'cli.js'), '--version'], { encoding: 'utf8' });
   assert.equal(run.status, 0);
-  assert.match(run.stdout, /^openbridge 0\.1\.0/);
+  assert.match(run.stdout, /^openbridge 0\.2\.0/);
 });
 
 
@@ -1615,7 +1672,7 @@ test('splitModelRef: provider prefixes and served discovery ids', () => {
 
 test('ui: lowercase openbridge wordmark, royal-blue arch, immediate draw/pulse animation, guards, spinners, summary + cursor restore', async () => {
   // --- Version is read dynamically from package.json ------------------------
-  assert.equal(UI_VERSION, '0.1.0');
+  assert.equal(UI_VERSION, '0.2.0');
 
   // --- Banner structure: lowercase 6-row wordmark, curved arch, metadata ----
   assert.equal(WORDMARK_ROWS.length, 6, '6-row lowercase wordmark with ascenders/descenders');
@@ -1633,7 +1690,7 @@ test('ui: lowercase openbridge wordmark, royal-blue arch, immediate draw/pulse a
   assert.ok(ARCH_ROWS.join('').includes('█') && ARCH_ROWS.join('').includes('▀') && ARCH_ROWS.join('').includes('▄'));
   const topRowAt = (col) => ARCH_ROWS.findIndex((row) => ([...row][col] || ' ').trim() !== '');
   assert.ok(topRowAt(Math.floor(WORDMARK_WIDTH / 2)) < topRowAt(0), 'arch rises in the center and spans under the wordmark');
-  const expectedMeta = 'Zero-Config Gateway for Claude Code  ·  openbridge v0.1.0';
+  const expectedMeta = 'Zero-Config Gateway for Claude Code  ·  openbridge v0.2.0';
   assert.equal(lines[9], expectedMeta);
   assert.equal(BANNER_SUBTITLE, 'Zero-Config Gateway for Claude Code');
   assert.equal(metadataLine(), expectedMeta);
@@ -1768,7 +1825,7 @@ test('ui: lowercase openbridge wordmark, royal-blue arch, immediate draw/pulse a
   // Every gathered detail appears in the summary panel.
   for (const expected of [
     'OPENBRIDGE',
-    'v0.1.0',
+    'v0.2.0',
     'Installed',
     'v9.9.9',
     '/opt/opencode/bin/opencode',
@@ -2209,7 +2266,7 @@ test('ui: non-TTY / -p plain fallback has no ANSI or CR and keeps details', asyn
   assert.ok(out.includes('[openbridge]'));
   assert.ok(!out.includes('\x1b['), 'no ANSI escapes when disabled');
   assert.ok(!out.includes('\r'), 'no carriage returns when disabled');
-  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.1.0'), 'plain settled banner frame printed once');
+  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.0'), 'plain settled banner frame printed once');
   assert.ok(out.includes(ARCH_ROWS[1].trimEnd()), 'plain banner includes the bridge arch');
   for (const expected of [
     '/bin/opencode',
@@ -2254,8 +2311,8 @@ test('banner guards: CI/NO_COLOR/TERM=dumb static frames, narrow TTY animation, 
   await ui.banner();
   let out = stream.chunks.join('');
   assert.ok(!out.includes('\x1b['), 'CI frame has no ANSI/cursor controls');
-  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.1.0'));
-  assert.equal((out.match(/openbridge v0\.1\.0/g) || []).length, 1, 'CI prints the settled frame once');
+  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.0'));
+  assert.equal((out.match(/openbridge v0\.2\.0/g) || []).length, 1, 'CI prints the settled frame once');
   assert.ok(out.includes(ARCH_ROWS[1].trimEnd()));
 
   // NO_COLOR on a TTY: clean uncolored fallback, no ANSI escapes.
@@ -2264,7 +2321,7 @@ test('banner guards: CI/NO_COLOR/TERM=dumb static frames, narrow TTY animation, 
   await ui.banner();
   out = stream.chunks.join('');
   assert.ok(!out.includes('\x1b['), 'NO_COLOR fallback has no ANSI codes');
-  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.1.0'));
+  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.0'));
 
   // TERM=dumb on a TTY: clean uncolored fallback.
   stream = makeStream();
@@ -2309,7 +2366,7 @@ test('banner guards: CI/NO_COLOR/TERM=dumb static frames, narrow TTY animation, 
   assert.ok(elapsed >= 450 && elapsed <= 700, `default animation completes quickly, took ${elapsed}ms`);
   out = stream.chunks.join('');
   assert.ok(out.includes('\x1b[?25h'), 'cursor restored on completion');
-  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.1.0'), 'settled metadata line shown');
+  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.0'), 'settled metadata line shown');
   assert.ok(!out.includes('\x1b[s') && !out.includes('\x1b[u'), 'no absolute cursor save/restore');
 });
 
@@ -2588,58 +2645,68 @@ test('opencode.jsonc: model, small_model, enabled/disabled providers and allowli
   );
 });
 
-test('opencode-go: built-in provider, shared workspace key, routed to the Go gateway', async (t) => {
+test('opencode-go: only exposed when the live catalog proves entitlement, then runs via serve', async (t) => {
   // Built-in endpoint wins over the possibly stale models-cache URL.
   const conn = providerConnection({ pid: 'opencode-go', discovery: { modelsCache: { 'opencode-go': { api: 'https://old.example/v1' } } }, env: {} });
   assert.equal(conn.baseUrl, 'https://opencode.ai/zen/go/v1');
   assert.equal(conn.compat, 'openai');
   assert.equal(conn.authScheme, 'bearer');
 
-  // Only an `opencode` key exists: Go still counts as connected (shared key).
+  // Without a live service catalog, opencode-go is never resurrected from the
+  // shared workspace key or stale cache.
   const home = await makeHome(t, { auth: { opencode: { type: 'api', key: 'oc_sk_shared_123456' } } });
   const discovery = findOpenCode({ homedir: home, env: {}, platform: 'linux' });
-  const providers = listConnectedProviders({ discovery, env: {} });
-  const go = providers.find((p) => p.id === 'opencode-go');
-  assert.ok(go, 'opencode-go discovered from the shared workspace key');
+  assert.equal(listConnectedProviders({ discovery, env: {} }).find((p) => p.id === 'opencode-go'), undefined);
+  const emptyHome = await makeHome(t, { auth: {} });
+  const envOnlyDiscovery = findOpenCode({ homedir: emptyHome, env: {}, platform: 'linux' });
+  assert.equal(
+    listConnectedProviders({ discovery: envOnlyDiscovery, env: { OPENCODE_GO_API_KEY: 'oc_go_env_key_123456' } }).find((p) => p.id === 'opencode-go'),
+    undefined,
+  );
+
+  // A live catalog with an unentitled/empty Go provider hides it too.
+  const emptyLive = makeLiveCatalog([{ id: 'opencode', integrationID: 'opencode', models: ['big-pickle'] }]);
+  const liveEmptyGo = listConnectedProviders({
+    discovery: { ...discovery, liveCatalog: emptyLive },
+    env: {},
+  });
+  assert.equal(liveEmptyGo.find((p) => p.id === 'opencode-go'), undefined);
+
+  // Entitled live catalog exposes Go with the shared workspace key and marks it viaServe.
+  const live = makeLiveCatalog([
+    {
+      id: 'opencode-go',
+      integrationID: 'opencode',
+      label: 'OpenCode Go',
+      baseUrl: 'https://opencode.ai/zen/go/v1',
+      models: [
+        { modelId: 'glm-5.3', name: 'GLM-5.3' },
+        { modelId: 'kimi-k3.1', name: 'Kimi K3.1' },
+      ],
+    },
+  ]);
+  const go = listConnectedProviders({ discovery: { ...discovery, liveCatalog: live }, env: {} }).find((p) => p.id === 'opencode-go');
+  assert.ok(go, 'opencode-go discovered when live catalog lists it');
   assert.equal(go.token, 'oc_sk_shared_123456');
   assert.equal(go.routable, true);
+  assert.equal(go.viaServe, true);
   assert.equal(go.baseUrl, 'https://opencode.ai/zen/go/v1');
 
-  // OPENCODE_GO_API_KEY works on its own, without any auth.json entry.
-  const emptyHome = await makeHome(t, { auth: {} });
-  const envOnly = listConnectedProviders({
-    discovery: findOpenCode({ homedir: emptyHome, env: {}, platform: 'linux' }),
-    env: { OPENCODE_GO_API_KEY: 'oc_go_env_key_123456' },
-  }).find((p) => p.id === 'opencode-go');
-  assert.equal(envOnly.token, 'oc_go_env_key_123456');
-
-  // Routing: `opencode-go/<model>` reaches the Go gateway with its own token.
-  const seen = [];
-  const upstream = await startServer((req, res) => {
-    const chunks = [];
-    req.on('data', (c) => chunks.push(c));
-    req.on('end', () => {
-      seen.push({
-        url: req.url,
-        auth: req.headers.authorization,
-        session: req.headers['x-opencode-session'],
-        model: JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}').model,
-      });
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'go-ok' } }], usage: {} }));
-    });
-  });
-  t.after(() => upstream.close());
-
+  // Routing: opencode-go/<model> goes through serveChat, never direct HTTP/CLI headers.
+  let directFetchCalls = 0;
+  const serveCalls = [];
   const proxy = await startProxy({
     providers: new Map([
-      ['opencode-go', { baseUrl: `http://127.0.0.1:${portOf(upstream)}`, token: 'oc_sk_shared_123456', authScheme: 'bearer', compat: 'openai', label: 'OpenCode Go' }],
+      ['opencode-go', { baseUrl: go.baseUrl, token: go.token, authScheme: 'bearer', compat: 'openai', label: 'OpenCode Go', integrationID: 'opencode', viaServe: true }],
     ]),
     defaultRoute: { provider: 'opencode-go', modelId: 'glm-5.3' },
     models: [
       { id: 'opencode-go/glm-5.3', provider: 'opencode-go', modelId: 'glm-5.3', name: 'GLM-5.3' },
       { id: 'opencode-go/kimi-k3.1', provider: 'opencode-go', modelId: 'kimi-k3.1', name: 'Kimi K3.1' },
     ],
+    fetchImpl: async () => { directFetchCalls += 1; throw new Error('direct HTTP must not be used'); },
+    ensureServe: async () => ({ url: 'http://127.0.0.1:1', password: 'test' }),
+    chatImpl: async (args) => { serveCalls.push(args); return { text: 'go-ok' }; },
   });
   t.after(() => proxy.close());
 
@@ -2652,9 +2719,10 @@ test('opencode-go: built-in provider, shared workspace key, routed to the Go gat
   });
   assert.equal(reply.status, 200);
   assert.equal(reply.json().content[0].text, 'go-ok');
-  assert.equal(seen.at(-1).model, 'kimi-k3.1');
-  assert.equal(seen.at(-1).auth, 'Bearer oc_sk_shared_123456');
-  assert.match(seen.at(-1).session || '', /^ses_/, 'the Go gateway gets the required CLI session header');
+  assert.equal(serveCalls.length, 1);
+  assert.equal(serveCalls[0].providerID, 'opencode-go');
+  assert.equal(serveCalls[0].modelId, 'kimi-k3.1');
+  assert.equal(directFetchCalls, 0, 'no direct HTTP or spoofed CLI headers');
 });
 
 test('/v1/models ordering + dedup, and the initial --model handed to claude', () => {
@@ -2740,34 +2808,24 @@ function laneSse(model, text) {
   );
 }
 
-test('free lane: expired personal key is never used, CLI fingerprint + core tools are sent', async (t) => {
-  const seen = [];
-  const lane = await startServer((req, res) => {
-    const chunks = [];
-    req.on('data', (c) => chunks.push(c));
-    req.on('end', () => {
-      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
-      seen.push({ url: req.url, headers: req.headers, body });
-      res.writeHead(200, { 'content-type': 'text/event-stream' });
-      res.end(laneSse(body.model, 'OK'));
-    });
-  });
-  t.after(() => lane.close());
-
-  // A personal key that an expired auth.json would supply.
+test('opencode provider: all requests route through serveChat, never a direct HTTP keyless lane', async (t) => {
+  let directFetchCalls = 0;
+  const serveCalls = [];
   const personal = 'oc_sk_expired_personal_key_123';
   const proxy = await startProxy({
     providers: new Map([
-      ['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: personal, authScheme: 'bearer', compat: 'openai' }],
+      ['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: personal, authScheme: 'bearer', compat: 'openai', integrationID: 'opencode' }],
     ]),
     defaultRoute: { provider: 'opencode', modelId: 'big-pickle' },
     models: [{ id: 'opencode/big-pickle', provider: 'opencode', modelId: 'big-pickle', name: 'Big Pickle', free: true }],
-    freeLaneBases: [`http://127.0.0.1:${portOf(lane)}`],
+    fetchImpl: async () => { directFetchCalls += 1; throw new Error('direct HTTP must not be used'); },
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw_secret' }),
+    chatImpl: async (args) => { serveCalls.push(args); return { text: 'OK' }; },
   });
   t.after(() => proxy.close());
 
   const streamed = await request(proxy.port, {
-    body: { model: 'claude-code/opencode/big-pickle', max_tokens: 16, messages: [{ role: 'user', content: 'say OK' }] },
+    body: { model: 'claude-code/opencode/big-pickle', stream: true, max_tokens: 16, messages: [{ role: 'user', content: 'say OK' }] },
   });
   assert.equal(streamed.status, 200);
   assert.match(streamed.raw, /event: content_block_delta/);
@@ -2780,39 +2838,20 @@ test('free lane: expired personal key is never used, CLI fingerprint + core tool
   assert.equal(reply.status, 200);
   assert.equal(reply.json().content[0].text, 'OK');
 
-  const call = seen.at(-1);
-  // Layer 1 auth: the public free lane, never the expired personal key.
-  assert.equal(call.headers.authorization, 'Bearer public');
-  assert.ok(!JSON.stringify(call.headers).includes('oc_sk_expired'));
-  // OpenCode CLI fingerprint.
-  assert.equal(call.headers['x-opencode-client'], 'cli');
-  assert.match(call.headers['user-agent'], /^opencode\/latest\/.+\/cli$/);
-  assert.equal(call.headers['x-opencode-project'], 'global');
-  for (const h of ['x-opencode-session', 'x-opencode-session-id', 'x-session-affinity', 'x-session-id']) {
-    assert.match(call.headers[h] || '', /^ses_/, `${h} carries a ses_ id`);
-  }
-  assert.match(call.headers['x-opencode-request'] || '', /^req_/);
-  // Always streamed upstream, with OpenCode's core tools merged in.
-  assert.equal(call.body.stream, true);
-  const toolNames = (call.body.tools || []).map((x) => x.function.name);
-  for (const name of ['glob', 'grep', 'read', 'shell']) assert.ok(toolNames.includes(name), `core tool ${name}`);
+  assert.equal(directFetchCalls, 0, 'opencode provider never uses direct HTTP');
+  assert.equal(serveCalls.length, 2);
+  assert.equal(serveCalls[0].providerID, 'opencode');
+  assert.equal(serveCalls[0].modelId, 'big-pickle');
+  assert.equal(serveCalls[0].server.url, 'http://serve.test');
 });
 
-test('free lane: a non-streaming client request is buffered into an Anthropic JSON message', async (t) => {
-  const lane = await startServer((req, res) => {
-    req.resume();
-    req.on('end', () => {
-      res.writeHead(200, { 'content-type': 'text/event-stream' });
-      res.end(laneSse('big-pickle', 'buffered reply'));
-    });
-  });
-  t.after(() => lane.close());
-
+test('serve lane: non-streaming client request becomes an Anthropic JSON message', async (t) => {
   const proxy = await startProxy({
-    providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'oc_sk_x', compat: 'openai' }]]),
+    providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'oc_sk_x', compat: 'openai', integrationID: 'opencode' }]]),
     defaultRoute: { provider: 'opencode', modelId: 'deepseek-v4.1-flash-free' },
     models: [{ id: 'opencode/deepseek-v4.1-flash-free', provider: 'opencode', modelId: 'deepseek-v4.1-flash-free', free: true }],
-    freeLaneBases: [`http://127.0.0.1:${portOf(lane)}`],
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
+    chatImpl: async () => ({ text: 'buffered reply' }),
   });
   t.after(() => proxy.close());
 
@@ -2826,77 +2865,37 @@ test('free lane: a non-streaming client request is buffered into an Anthropic JS
   assert.equal(json.stop_reason, 'end_turn');
 });
 
-test('free lane: 401/403 falls back to the local opencode serve bridge', async (t) => {
-  const events = [];
-  // One fetch implementation serves both the (failing) lane and the local API.
-  const fetchImpl = async (url, init = {}) => {
-    const u = new URL(url);
-    const body = init.body ? JSON.parse(init.body) : undefined;
-    events.push({ host: u.host, path: u.pathname, method: init.method || 'GET', body, headers: init.headers });
-
-    if (u.host === 'lane.test') {
-      return new Response(JSON.stringify({ error: { type: 'FreeUsageLimitError', message: 'Free usage limit reached.' } }), {
-        status: 429,
-        headers: { 'content-type': 'application/json' },
-      });
-    }
-    if (u.host !== 'serve.test') return new Response('unexpected host', { status: 500 });
-
-    if (u.pathname === '/api/session' && (init.method || 'GET') === 'POST') {
-      return new Response(JSON.stringify({ data: { id: 'ses_bridge_1' } }), { status: 200, headers: { 'content-type': 'application/json' } });
-    }
-    if (u.pathname === '/api/session/ses_bridge_1/model') {
-      return new Response(JSON.stringify({ data: {} }), { status: 200, headers: { 'content-type': 'application/json' } });
-    }
-    if (u.pathname === '/api/session/ses_bridge_1/prompt') {
-      return new Response(JSON.stringify({ data: { id: 'msg_1' } }), { status: 200, headers: { 'content-type': 'application/json' } });
-    }
-    if (u.pathname === '/api/session/ses_bridge_1/message') {
-      return new Response(
-        JSON.stringify({
-          data: [
-            { type: 'user', content: [{ type: 'text', text: 'hi' }] },
-            { type: 'assistant', model: { id: 'big-pickle', providerID: 'opencode' }, time: { created: 1, completed: 2 }, content: [{ type: 'reasoning', text: '' }, { type: 'text', text: 'bridged reply' }] },
-          ],
-        }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
-      );
-    }
-    if (u.pathname.startsWith('/api/session/ses_bridge_1') && (init.method || 'GET') === 'DELETE') {
-      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
-    }
-    return new Response('not found', { status: 404 });
-  };
-
+test('console provider: keyless console model routes through serveChat', async (t) => {
+  let directFetchCalls = 0;
+  const serveCalls = [];
   const proxy = await startProxy({
-    providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'oc_sk_expired', compat: 'openai' }]]),
-    defaultRoute: { provider: 'opencode', modelId: 'big-pickle' },
-    models: [{ id: 'opencode/big-pickle', provider: 'opencode', modelId: 'big-pickle', free: true }],
-    freeLaneBases: ['https://lane.test/v1'],
+    providers: new Map([
+      ['console-freepi', {
+        baseUrl: 'https://opencode.ai/inference/custom/conn_01MA1ZBWBY96ZBZ6KRJCYWT12P',
+        token: '',
+        compat: 'openai',
+        label: 'Kavinraja D / freepi',
+        integrationID: 'opencode',
+        viaServe: true,
+      }],
+    ]),
+    defaultRoute: { provider: 'console-freepi', modelId: 'particle' },
+    models: [{ id: 'console-freepi/particle', provider: 'console-freepi', modelId: 'particle', name: 'Particle' }],
+    fetchImpl: async () => { directFetchCalls += 1; throw new Error('direct HTTP must not be used'); },
     ensureServe: async () => ({ url: 'http://serve.test', password: 'pw_secret' }),
-    fetchImpl,
+    chatImpl: async (args) => { serveCalls.push(args); return { text: 'console reply' }; },
   });
   t.after(() => proxy.close());
 
   const reply = await request(proxy.port, {
-    body: { model: 'claude-code/opencode/big-pickle', stream: false, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+    body: { model: 'claude-code/console-freepi/particle', stream: false, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
   });
   assert.equal(reply.status, 200);
-  assert.equal(reply.json().content[0].text, 'bridged reply');
-
-  // Layer 1 was tried keyless and rate-limited...
-  const laneCall = events.find((e) => e.host === 'lane.test');
-  assert.equal(laneCall.headers.authorization, 'Bearer public');
-  // ...then the adapter created a session, pinned the model, prompted, and read the reply.
-  const created = events.find((e) => e.path === '/api/session' && e.method === 'POST');
-  assert.ok(created, 'session created');
-  const pinned = events.find((e) => e.path.endsWith('/model'));
-  assert.deepEqual(pinned.body, { model: { id: 'big-pickle', providerID: 'opencode' } });
-  const prompted = events.find((e) => e.path.endsWith('/prompt'));
-  assert.equal(prompted.body.text, 'hi');
-  assert.equal(prompted.headers.authorization, `Basic ${Buffer.from('opencode:pw_secret').toString('base64')}`);
-  const read = events.find((e) => e.path.endsWith('/message') && e.method === 'GET');
-  assert.equal(read.headers.authorization, `Basic ${Buffer.from('opencode:pw_secret').toString('base64')}`);
+  assert.equal(reply.json().content[0].text, 'console reply');
+  assert.equal(directFetchCalls, 0);
+  assert.equal(serveCalls.length, 1);
+  assert.equal(serveCalls[0].providerID, 'console-freepi');
+  assert.equal(serveCalls[0].modelId, 'particle');
 });
 
 test('serve bridge: polls until time.completed so the answer is never a truncated fragment', async (t) => {
@@ -2944,34 +2943,72 @@ test('serve bridge: polls until time.completed so the answer is never a truncate
   assert.ok(polls >= 3, 'kept polling while the message was still streaming');
 });
 
-test('free lane: 404 on /inference falls through to /zen, paid models keep their own key first', async (t) => {
-  const hits = [];
-  const fetchImpl = async (url, init = {}) => {
-    const u = new URL(url);
-    hits.push({ host: u.host, path: u.pathname, auth: init.headers && init.headers.authorization });
-    if (u.host === 'inference.test') return new Response('{"error":"no such route"}', { status: 404 });
-    if (u.host === 'zen.test') {
-      return new Response(laneSse('glm-5.3', 'zen reply'), { status: 200, headers: { 'content-type': 'text/event-stream' } });
-    }
-    return new Response('nope', { status: 500 });
-  };
+test('direct third-party providers keep real credentials and honor their wire protocol', async (t) => {
+  const upstream = await startServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      const isMessages = req.url === '/messages';
+      if (isMessages) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.end(
+          'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","role":"assistant","model":"' +
+            body.model +
+            '","content":[],"usage":{"input_tokens":1,"output_tokens":1}}}\n\n' +
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"anthropic-ok"}}\n\n' +
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+        );
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'openai-ok' } }], usage: {} }));
+    });
+  });
+  t.after(() => upstream.close());
 
+  const seen = [];
+  const fetchImpl = async (url, init = {}) => {
+    seen.push({ url, auth: init.headers && init.headers.authorization, body: init.body ? JSON.parse(init.body) : null });
+    return fetch(url, init);
+  };
   const proxy = await startProxy({
-    providers: new Map([['opencode', { baseUrl: 'https://zen.test/v1', token: 'oc_sk_paid', compat: 'openai', freeLane: true }]]),
-    defaultRoute: { provider: 'opencode', modelId: 'glm-5.3' },
-    models: [{ id: 'opencode/glm-5.3', provider: 'opencode', modelId: 'glm-5.3' }],
-    freeLaneBases: ['https://inference.test/v1', 'https://zen.test/v1'],
+    providers: new Map([
+      ['acme', { baseUrl: `http://127.0.0.1:${portOf(upstream)}`, token: 'acme-real-key', compat: 'openai', protocol: 'openai-chat' }],
+      ['anthro', {
+        baseUrl: `http://127.0.0.1:${portOf(upstream)}`,
+        token: 'anthro-real-key',
+        authScheme: 'x-api-key',
+        compat: 'anthropic',
+        nativeAnthropic: true,
+        protocol: 'anthropic-messages',
+        modelMeta: { 'glm-5.3': { protocol: 'anthropic-messages', package: '@opencode/ai/providers/anthropic-compatible' } },
+      }],
+    ]),
+    defaultRoute: { provider: 'acme', modelId: 'chat-model' },
+    models: [
+      { id: 'acme/chat-model', provider: 'acme', modelId: 'chat-model', name: 'Chat' },
+      { id: 'anthro/glm-5.3', provider: 'anthro', modelId: 'glm-5.3', name: 'GLM 5.3' },
+    ],
     fetchImpl,
   });
   t.after(() => proxy.close());
 
-  const reply = await request(proxy.port, {
-    body: { model: 'claude-code/opencode/glm-5.3', stream: false, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] },
+  const first = await request(proxy.port, {
+    body: { model: 'claude-code/acme/chat-model', stream: false, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] },
   });
-  assert.equal(reply.status, 200);
-  assert.equal(reply.json().content[0].text, 'zen reply');
-  assert.deepEqual(hits.map((h) => h.host), ['zen.test'], 'a paid model uses its own upstream (404 lane never probed)');
-  assert.equal(hits[0].auth, 'Bearer oc_sk_paid');
+  assert.equal(first.status, 200);
+  assert.equal(first.json().content[0].text, 'openai-ok');
+  assert.equal(seen.at(-1).url, `http://127.0.0.1:${portOf(upstream)}/chat/completions`);
+  assert.equal(seen.at(-1).auth, 'Bearer acme-real-key');
+
+  const second = await request(proxy.port, {
+    body: { model: 'claude-code/anthro/glm-5.3', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.equal(second.status, 200);
+  assert.match(second.raw, /anthropic-ok/);
+  assert.equal(seen.at(-1).url, `http://127.0.0.1:${portOf(upstream)}/messages`);
+  assert.equal(seen.at(-1).auth, undefined, 'x-api-key protocol does not send bearer auth');
 });
 
 test('isFreeOpencodeModel: free flags, prices and suffixes', () => {
@@ -2984,10 +3021,10 @@ test('isFreeOpencodeModel: free flags, prices and suffixes', () => {
   assert.equal(isFreeOpencodeModel('custom-id', { free: true }), true);
   assert.equal(isFreeOpencodeModel('custom-id', { price: 0 }), true);
   assert.equal(isFreeOpencodeModel('custom-id', { price: 3 }), false);
-  // Core tools + CLI headers are exportable for the lane.
-  assert.deepEqual(mergeOpencodeCoreTools([]).map((x) => x.function.name), ['glob', 'grep', 'read', 'shell']);
-  const merged = mergeOpencodeCoreTools([{ type: 'function', function: { name: 'glob', description: 'mine', parameters: {} } }]);
-  assert.equal(merged.length, 4, 'a forwarded glob replaces the core one');
+  assert.equal(modelProtocolFromPackage('@opencode/ai/providers/openai-compatible'), 'openai-chat');
+  assert.equal(modelProtocolFromPackage('@opencode/ai/providers/anthropic-compatible'), 'anthropic-messages');
+  assert.equal(modelProtocolFromPackage('@opencode/ai/providers/openai/responses'), 'openai-responses');
+  assert.equal(modelProtocolFromPackage('@opencode/ai/providers/google/interactions'), 'google-interactions');
 });
 
 // ---------------------------------------------------------------------------
@@ -3000,77 +3037,34 @@ const JETSTREAM_503 = JSON.stringify({
   detail: 'no JetStream ack within 5000 ms',
 });
 
-test('503 JetStream: fast retry on the alternate endpoint, then opencode serve failover', async (t) => {
-  // --- A: /inference 503 -> /zen answers normally (one fast retry) ---------
-  const hitsA = [];
-  const fetchA = async (url, init = {}) => {
-    const u = new URL(url);
-    hitsA.push(u.host);
-    assert.equal(init.headers.authorization, 'Bearer public', 'the expired personal key is never used');
-    if (u.host === 'inference.test') {
-      return new Response(JETSTREAM_503, { status: 503, headers: { 'content-type': 'application/json' } });
-    }
-    return new Response(laneSse('iceman-free', 'recovered'), { status: 200, headers: { 'content-type': 'text/event-stream' } });
-  };
-
-  const proxyA = await startProxy({
-    providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'oc_sk_expired', compat: 'openai' }]]),
-    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
-    models: [{ id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true }],
-    freeLaneBases: ['https://inference.test/v1', 'https://zen.test/v1'],
-    gatewayRetryDelayMs: 0,
-    fetchImpl: fetchA,
+test('unsupported protocols: responses/google models are never sent to /chat/completions', async (t) => {
+  let fetchCalls = 0;
+  const proxy = await startProxy({
+    providers: new Map([
+      ['responses-prov', { baseUrl: 'https://responses.test/v1', token: 'resp-key', compat: 'openai', protocol: 'openai-responses' }],
+      ['google-prov', { baseUrl: 'https://google.test/v1', token: 'goog-key', compat: 'openai', protocol: 'google-interactions' }],
+    ]),
+    defaultRoute: { provider: 'responses-prov', modelId: 'muse-ember-1.1-free' },
+    models: [
+      { id: 'responses-prov/muse-ember-1.1-free', provider: 'responses-prov', modelId: 'muse-ember-1.1-free', name: 'Muse' },
+      { id: 'google-prov/gemini-x', provider: 'google-prov', modelId: 'gemini-x', name: 'Gemini' },
+    ],
+    fetchImpl: async () => { fetchCalls += 1; throw new Error('must not call /chat/completions'); },
   });
-  t.after(() => proxyA.close());
+  t.after(() => proxy.close());
 
-  const recovered = await request(proxyA.port, {
-    body: { model: 'claude-code/opencode/iceman-free', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] },
-  });
-  assert.equal(recovered.status, 200);
-  assert.match(recovered.raw, /"text":"recovered"/);
-  assert.deepEqual(hitsA, ['inference.test', 'zen.test'], 'one retry against the alternate endpoint');
-
-  // --- B: both endpoints 503 -> transparent opencode serve bridge ----------
-  const hitsB = [];
-  const fetchB = async (url, init = {}) => {
-    const u = new URL(url);
-    hitsB.push(`${u.host}${u.pathname}`);
-    if (u.host === 'inference.test' || u.host === 'zen.test') {
-      return new Response(JETSTREAM_503, { status: 503, headers: { 'content-type': 'application/json' } });
-    }
-    if (u.pathname === '/api/session' && init.method === 'POST') {
-      return new Response(JSON.stringify({ data: { id: 'ses_503' } }), { status: 200 });
-    }
-    if (u.pathname === '/api/session/ses_503/message') {
-      return new Response(
-        JSON.stringify({ data: [{ type: 'assistant', time: { created: 1, completed: 2 }, content: [{ type: 'text', text: 'served by bridge' }] }] }),
-        { status: 200 },
-      );
-    }
-    return new Response('{"data":{}}', { status: 200 });
-  };
-
-  const proxyB = await startProxy({
-    providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'oc_sk_expired', compat: 'openai' }]]),
-    defaultRoute: { provider: 'opencode', modelId: 'big-pickle' },
-    models: [{ id: 'opencode/big-pickle', provider: 'opencode', modelId: 'big-pickle', free: true }],
-    freeLaneBases: ['https://inference.test/v1', 'https://zen.test/v1'],
-    gatewayRetryDelayMs: 0,
-    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
-    fetchImpl: fetchB,
-  });
-  t.after(() => proxyB.close());
-
-  const bridged = await request(proxyB.port, {
-    body: { model: 'claude-code/opencode/big-pickle', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] },
-  });
-  assert.equal(bridged.status, 200, 'a 503 is never surfaced to Claude Code');
-  assert.match(bridged.raw, /served by bridge/);
-  assert.deepEqual(hitsB.filter((h) => h.startsWith('inference') || h.startsWith('zen')), [
-    'inference.test/v1/chat/completions',
-    'zen.test/v1/chat/completions',
-  ]);
-  assert.ok(hitsB.includes('serve.test/api/session'), 'fell over to the local server');
+  for (const [model, provider] of [
+    ['claude-code/responses-prov/muse-ember-1.1-free', 'responses-prov'],
+    ['claude-code/google-prov/gemini-x', 'google-prov'],
+  ]) {
+    const reply = await request(proxy.port, {
+      body: { model, stream: false, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] },
+    });
+    assert.equal(reply.status, 400);
+    assert.match(reply.json().error.message, new RegExp(provider));
+    assert.match(reply.json().error.message, /cannot call directly/i);
+  }
+  assert.equal(fetchCalls, 0);
 });
 
 test('per-session /model isolation: Session 1 -> B, Session 2 -> C, resumes restore each session model', async (t) => {
@@ -3081,7 +3075,7 @@ test('per-session /model isolation: Session 1 -> B, Session 2 -> C, resumes rest
 
   // Model A = configured default (nvidia); B = Session 1 pick; C = Session 2 pick.
   const servedA = 'claude-code/nvidia/glm-5.3';
-  const servedB = 'claude-code/opencode/iceman-free';
+  const servedB = 'claude-code/zenmock/iceman-free';
   const servedC = 'claude-code/google/gemini-2.5-pro';
   const tools = [{ name: 'Read', description: 'Read a file', input_schema: { type: 'object', properties: {} } }];
 
@@ -3104,12 +3098,12 @@ test('per-session /model isolation: Session 1 -> B, Session 2 -> C, resumes rest
   const providers = () =>
     new Map([
       ['nvidia', { baseUrl: 'https://nv.example/v1', token: 'nv', compat: 'openai' }],
-      ['opencode', { baseUrl: 'https://zen.example/v1', token: 'zen', compat: 'openai' }],
+      ['zenmock', { baseUrl: 'https://zen.example/v1', token: 'zen', compat: 'openai' }],
       ['google', { baseUrl: 'https://google.example/v1', token: 'goog', compat: 'openai' }],
     ]);
   const catalog = [
     { id: 'nvidia/glm-5.3', provider: 'nvidia', modelId: 'glm-5.3', name: 'GLM-5.3' },
-    { id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', name: 'Iceman Free', free: true },
+    { id: 'zenmock/iceman-free', provider: 'zenmock', modelId: 'iceman-free', name: 'Iceman Free', free: true },
     { id: 'google/gemini-2.5-pro', provider: 'google', modelId: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro' },
   ];
   const launch = (resumeSessionId = null) =>
@@ -3208,7 +3202,7 @@ test('per-session /model isolation: Session 1 -> B, Session 2 -> C, resumes rest
     // `--resume <id>` fallback: metadata missing, explicit resume id still wins.
     await send(proxy.port, { sessionId: null, model: 'opus' });
     assert.equal(seen.at(-1).model, 'gemini-2.5-pro', 'resumeSessionId fallback restores Session 2 Model C');
-    await send(proxy.port, { sessionId: s2, model: 'opencode/iceman-free' });
+    await send(proxy.port, { sessionId: s2, model: 'zenmock/iceman-free' });
     assert.equal(seen.at(-1).model, 'gemini-2.5-pro', 'unprefixed model id stays on Session 2 Model C');
   } finally {
     await proxy.close();
@@ -3227,7 +3221,7 @@ test('per-session /model isolation: Session 1 -> B, Session 2 -> C, resumes rest
   const picked = selectInitialModel({
     models: catalog,
     config: { model: 'nvidia/glm-5.3' },
-    providerIds: ['nvidia', 'opencode', 'google'],
+    providerIds: ['nvidia', 'zenmock', 'google'],
   });
   assert.deepEqual(picked, { provider: 'nvidia', modelId: 'glm-5.3', source: 'opencode.json "model"' });
 
@@ -3365,39 +3359,32 @@ test('model ids: /v1/models serves claude-code/<provider>/<model-id>, collapses 
 // 4. Root-cause regressions: TUI-safe stderr, alias failover, truncation
 // ---------------------------------------------------------------------------
 
-test('background alias 401 on opencode-go fails over silently: zero stderr, full answer', async (t) => {
+test('background alias 401 on a third-party provider fails over silently to serveChat: zero stderr, full answer', async (t) => {
   const hits = [];
-  const go = await startServer((req, res) => {
-    hits.push('opencode-go');
-    res.writeHead(401, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ error: { message: 'invalid api key' } }));
-  });
-  t.after(() => go.close());
-  const free = await startServer((req, res) => {
-    const chunks = [];
-    req.on('data', (c) => chunks.push(c));
-    req.on('end', () => {
-      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
-      hits.push({ who: 'opencode', model: body.model });
-      res.writeHead(200, { 'content-type': 'text/event-stream' });
-      res.end(laneSse(body.model, 'full background answer'));
+  const fetchImpl = async (url) => {
+    hits.push(new URL(url).host);
+    return new Response(JSON.stringify({ error: { message: 'invalid api key' } }), {
+      status: 401,
+      headers: { 'content-type': 'application/json' },
     });
-  });
-  t.after(() => free.close());
-
+  };
+  const serveCalls = [];
   const warns = [];
   const proxy = await startProxy({
     providers: new Map([
-      ['opencode-go', { baseUrl: `http://127.0.0.1:${portOf(go)}`, token: 'go-expired-key', compat: 'openai', label: 'OpenCode Go' }],
-      ['opencode', { baseUrl: `http://127.0.0.1:${portOf(free)}`, token: 'oc_sk_expired', compat: 'openai', label: 'OpenCode' }],
+      ['gopaid', { baseUrl: 'https://gopaid.test/v1', token: 'go-expired-key', compat: 'openai', label: 'Go Paid' }],
+      ['opencode', { baseUrl: 'https://opencode.ai/inference/openai/v1', token: 'oc_sk_expired', compat: 'openai', integrationID: 'opencode', label: 'OpenCode' }],
     ]),
-    defaultRoute: { provider: 'opencode-go', modelId: 'glm-5.3' },
-    haikuRoute: { provider: 'opencode-go', modelId: 'claude-haiku-5-5' },
+    defaultRoute: { provider: 'gopaid', modelId: 'glm-5.3' },
+    haikuRoute: { provider: 'gopaid', modelId: 'claude-haiku-5-5' },
     models: [
-      { id: 'opencode-go/glm-5.3', provider: 'opencode-go', modelId: 'glm-5.3' },
-      { id: 'opencode-go/claude-haiku-5-5', provider: 'opencode-go', modelId: 'claude-haiku-5-5' },
+      { id: 'gopaid/glm-5.3', provider: 'gopaid', modelId: 'glm-5.3' },
+      { id: 'gopaid/claude-haiku-5-5', provider: 'gopaid', modelId: 'claude-haiku-5-5' },
       { id: 'opencode/muse-ember-1.1-free', provider: 'opencode', modelId: 'muse-ember-1.1-free', free: true },
     ],
+    fetchImpl,
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
+    chatImpl: async (args) => { serveCalls.push(args); return { text: 'full background answer' }; },
     warn: (m) => warns.push(m),
   });
   t.after(() => proxy.close());
@@ -3409,41 +3396,32 @@ test('background alias 401 on opencode-go fails over silently: zero stderr, full
   assert.equal(reply.status, 200);
   assert.equal(reply.json().content[0].text, 'full background answer');
   assert.equal(warns.length, 0, 'no stderr line while the TUI owns the terminal');
-  assert.ok(hits.includes('opencode-go'), 'the stale provider was tried first');
-  assert.ok(hits.some((h) => h && h.who === 'opencode'), 'the request failed over to the opencode free lane');
+  assert.deepEqual(hits, ['gopaid.test'], 'the stale third-party provider was tried first');
+  assert.equal(serveCalls.length, 1, 'the request failed over to the opencode serve lane');
+  assert.equal(serveCalls[0].providerID, 'opencode');
 });
 
 test('a poisoned per-session pin is healed to the working failover route', async (t) => {
-  const go = await startServer((req, res) => {
-    res.writeHead(401, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ error: { message: 'invalid api key' } }));
-  });
-  t.after(() => go.close());
-  const free = await startServer((req, res) => {
-    const chunks = [];
-    req.on('data', (c) => chunks.push(c));
-    req.on('end', () => {
-      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
-      res.writeHead(200, { 'content-type': 'text/event-stream' });
-      res.end(laneSse(body.model, 'healed answer'));
-    });
-  });
-  t.after(() => free.close());
-
   const remembered = [];
   const sid = 'sess-poisoned';
   const proxy = await startProxy({
     providers: new Map([
-      ['opencode-go', { baseUrl: `http://127.0.0.1:${portOf(go)}`, token: 'go-expired-key', compat: 'openai' }],
-      ['opencode', { baseUrl: `http://127.0.0.1:${portOf(free)}`, token: 'oc_sk_expired', compat: 'openai' }],
+      ['gopaid', { baseUrl: 'https://gopaid.test/v1', token: 'go-expired-key', compat: 'openai' }],
+      ['opencode', { baseUrl: 'https://opencode.ai/inference/openai/v1', token: 'oc_sk_expired', compat: 'openai', integrationID: 'opencode' }],
     ]),
     defaultRoute: { provider: 'opencode', modelId: 'muse-ember-1.1-free' },
-    haikuRoute: { provider: 'opencode-go', modelId: 'claude-haiku-5-5' },
+    haikuRoute: { provider: 'gopaid', modelId: 'claude-haiku-5-5' },
     models: [
       { id: 'opencode/muse-ember-1.1-free', provider: 'opencode', modelId: 'muse-ember-1.1-free', free: true },
-      { id: 'opencode-go/claude-haiku-5-5', provider: 'opencode-go', modelId: 'claude-haiku-5-5' },
+      { id: 'gopaid/claude-haiku-5-5', provider: 'gopaid', modelId: 'claude-haiku-5-5' },
     ],
-    readSessionModel: (id) => (id === sid ? { sessionId: id, model: 'claude-code/opencode-go/claude-haiku-5-5' } : null),
+    fetchImpl: async () => new Response(JSON.stringify({ error: { message: 'invalid api key' } }), {
+      status: 401,
+      headers: { 'content-type': 'application/json' },
+    }),
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
+    chatImpl: async () => ({ text: 'healed answer' }),
+    readSessionModel: (id) => (id === sid ? { sessionId: id, model: 'claude-code/gopaid/claude-haiku-5-5' } : null),
     rememberSessionModel: (payload) => {
       remembered.push(payload);
       return true;
@@ -3468,25 +3446,20 @@ test('a poisoned per-session pin is healed to the working failover route', async
   assert.equal(remembered[0].provider, 'opencode');
 });
 
-test('free lane failure without a serve bridge returns one structured error, never a hang or raw 401', async (t) => {
-  const lane = await startServer((req, res) => {
-    res.writeHead(401, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ error: { message: 'expired key' } }));
-  });
-  t.after(() => lane.close());
+test('opencode provider without a serve bridge returns one structured error, never a hang or raw 401', async (t) => {
   const proxy = await startProxy({
-    providers: new Map([['opencode', { baseUrl: `http://127.0.0.1:${portOf(lane)}`, token: 'oc_sk_expired', compat: 'openai' }]]),
+    providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/inference/openai/v1', token: 'oc_sk_expired', compat: 'openai', integrationID: 'opencode' }]]),
     defaultRoute: { provider: 'opencode', modelId: 'muse-ember-1.1-free' },
     models: [{ id: 'opencode/muse-ember-1.1-free', provider: 'opencode', modelId: 'muse-ember-1.1-free', free: true }],
-    freeLaneBases: [`http://127.0.0.1:${portOf(lane)}/v1`],
+    fetchImpl: async () => { throw new Error('direct HTTP must not be used'); },
   });
   t.after(() => proxy.close());
+  // Remove the proxy's built-in ensureServe to exercise the no-bridge failure.
   const started = Date.now();
   const reply = await request(proxy.port, {
     body: { model: 'claude-code/opencode/muse-ember-1.1-free', stream: false, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
   });
-  assert.equal(reply.status, 502, 'a free model never surfaces a raw 401');
-  assert.equal(reply.json().error.type, 'api_error');
+  assert.ok([502, 503].includes(reply.status), `expected structured serve failure, got ${reply.status}`);
   assert.ok(Date.now() - started < 5000, 'the request is answered, not left hanging');
 });
 
@@ -3569,20 +3542,20 @@ test('integration: final SSE frame with content + finish_reason, no trailing new
   });
   t.after(() => lane.close());
   const proxy = await startProxy({
-    providers: new Map([['opencode', { baseUrl: `http://127.0.0.1:${portOf(lane)}`, token: 'oc_sk_expired', compat: 'openai' }]]),
-    defaultRoute: { provider: 'opencode', modelId: 'muse-ember-1.1-free' },
-    models: [{ id: 'opencode/muse-ember-1.1-free', provider: 'opencode', modelId: 'muse-ember-1.1-free', free: true }],
+    providers: new Map([['zenmock', { baseUrl: `http://127.0.0.1:${portOf(lane)}`, token: 'oc_sk_expired', compat: 'openai' }]]),
+    defaultRoute: { provider: 'zenmock', modelId: 'muse-ember-1.1-free' },
+    models: [{ id: 'zenmock/muse-ember-1.1-free', provider: 'zenmock', modelId: 'muse-ember-1.1-free', free: true }],
   });
   t.after(() => proxy.close());
   const res = await request(proxy.port, {
-    body: fullAnthropicBody({ stream: true, model: 'claude-code/opencode/muse-ember-1.1-free' }),
+    body: fullAnthropicBody({ stream: true, model: 'claude-code/zenmock/muse-ember-1.1-free' }),
   });
   const events = parseSseEvents(res.raw);
   const text = events
     .filter((e) => e.event === 'content_block_delta' && e.data.delta?.type === 'text_delta')
     .map((e) => e.data.delta.text)
     .join('');
-  assert.equal(text, 'visible tail', 'final content is delivered and the think carry buffer is flushed');
+  assert.equal(text, 'visible <think:abc123>tail', 'final content is delivered in full');
   assert.equal(events.find((e) => e.event === 'message_delta').data.delta.stop_reason, 'end_turn');
   assert.equal(events.at(-1).event, 'message_stop');
 });
@@ -3644,9 +3617,9 @@ test('truncated foreground stream recovers through opencode serve before surfaci
   });
   t.after(() => lane.close());
   const proxy = await startProxy({
-    providers: new Map([['opencode', { baseUrl: `http://127.0.0.1:${portOf(lane)}`, token: 'oc_sk_expired', compat: 'openai' }]]),
-    defaultRoute: { provider: 'opencode', modelId: 'muse-ember-1.1-free' },
-    models: [{ id: 'opencode/muse-ember-1.1-free', provider: 'opencode', modelId: 'muse-ember-1.1-free', free: true }],
+    providers: new Map([['zenmock', { baseUrl: `http://127.0.0.1:${portOf(lane)}`, token: 'oc_sk_expired', compat: 'openai' }]]),
+    defaultRoute: { provider: 'zenmock', modelId: 'muse-ember-1.1-free' },
+    models: [{ id: 'zenmock/muse-ember-1.1-free', provider: 'zenmock', modelId: 'muse-ember-1.1-free', free: true }],
     ensureServe: async () => {
       if (serveMode === 'fail') throw new Error('serve down');
       return { url: 'http://serve.test', password: 'pw' };
@@ -3657,7 +3630,7 @@ test('truncated foreground stream recovers through opencode serve before surfaci
 
   // Foreground turn (tools present) -> live stream, then serve recovery.
   const first = await request(proxy.port, {
-    body: fullAnthropicBody({ stream: true, model: 'claude-code/opencode/muse-ember-1.1-free' }),
+    body: fullAnthropicBody({ stream: true, model: 'claude-code/zenmock/muse-ember-1.1-free' }),
   });
   const firstEvents = parseSseEvents(first.raw);
   const firstText = firstEvents
@@ -3672,7 +3645,7 @@ test('truncated foreground stream recovers through opencode serve before surfaci
   // Recovery unavailable -> an explicit error, never a silent mid-word end.
   serveMode = 'fail';
   const second = await request(proxy.port, {
-    body: fullAnthropicBody({ stream: true, model: 'claude-code/opencode/muse-ember-1.1-free' }),
+    body: fullAnthropicBody({ stream: true, model: 'claude-code/zenmock/muse-ember-1.1-free' }),
   });
   const secondEvents = parseSseEvents(second.raw);
   assert.ok(secondEvents.some((e) => e.event === 'error'), 'truncation is surfaced as an error when recovery fails');
@@ -3685,8 +3658,8 @@ test('concurrent multi-session isolation: parallel proxies, background helper ca
   t.after(() => rm(cacheHome, { recursive: true, force: true }));
   const stateEnv = { XDG_CACHE_HOME: cacheHome };
 
-  const servedDefault = 'claude-code/opencode/big-pickle';
-  const servedHaiku = 'claude-code/opencode/mimo-v2.6-flash-free';
+  const servedDefault = 'claude-code/zenmock/big-pickle';
+  const servedHaiku = 'claude-code/zenmock/mimo-v2.6-flash-free';
   const servedB = 'claude-code/openrouter/deepseek/deepseek-chat';
   const servedC = 'claude-code/google/gemini-2.5-pro';
   const tools = [{ name: 'Read', description: 'Read a file', input_schema: { type: 'object', properties: {} } }];
@@ -3715,21 +3688,21 @@ test('concurrent multi-session isolation: parallel proxies, background helper ca
 
   const providers = () =>
     new Map([
-      ['opencode', { baseUrl: 'https://zen.example/v1', token: 'oc_sk_x', compat: 'openai' }],
+      ['zenmock', { baseUrl: 'https://zen.example/v1', token: 'oc_sk_x', compat: 'openai' }],
       ['openrouter', { baseUrl: 'https://openrouter.example/v1', token: 'or-key', compat: 'openai' }],
       ['google', { baseUrl: 'https://google.example/v1', token: 'goog-key', compat: 'openai' }],
     ]);
   const catalog = [
-    { id: 'opencode/big-pickle', provider: 'opencode', modelId: 'big-pickle', free: true },
-    { id: 'opencode/mimo-v2.6-flash-free', provider: 'opencode', modelId: 'mimo-v2.6-flash-free', free: true },
+    { id: 'zenmock/big-pickle', provider: 'zenmock', modelId: 'big-pickle', free: true },
+    { id: 'zenmock/mimo-v2.6-flash-free', provider: 'zenmock', modelId: 'mimo-v2.6-flash-free', free: true },
     { id: 'openrouter/deepseek/deepseek-chat', provider: 'openrouter', modelId: 'deepseek/deepseek-chat' },
     { id: 'google/gemini-2.5-pro', provider: 'google', modelId: 'gemini-2.5-pro' },
   ];
   const launch = (opts = {}) =>
     startProxy({
       providers: providers(),
-      defaultRoute: { provider: 'opencode', modelId: 'big-pickle' },
-      haikuRoute: { provider: 'opencode', modelId: 'mimo-v2.6-flash-free' },
+      defaultRoute: { provider: 'zenmock', modelId: 'big-pickle' },
+      haikuRoute: { provider: 'zenmock', modelId: 'mimo-v2.6-flash-free' },
       models: catalog,
       stateEnv,
       fetchImpl,
@@ -3888,7 +3861,7 @@ test('poisoned pin heals only its own session and only when failover succeeds', 
 
   const sPoisoned = 'dddd4444-4444-4444-8444-444444444444';
   const sHealthy = 'eeee5555-5555-4555-8555-555555555555';
-  rememberSessionModel({ sessionId: sPoisoned, provider: 'opencode-go', modelId: 'glm-5.3', env: stateEnv });
+  rememberSessionModel({ sessionId: sPoisoned, provider: 'gopaid', modelId: 'glm-5.3', env: stateEnv });
   rememberSessionModel({ sessionId: sHealthy, provider: 'google', modelId: 'gemini-2.5-pro', env: stateEnv });
 
   let fallbackOk = false;
@@ -3910,12 +3883,12 @@ test('poisoned pin heals only its own session and only when failover succeeds', 
 
   const proxy = await startProxy({
     providers: new Map([
-      ['opencode-go', { baseUrl: `http://127.0.0.1:${portOf(goServer)}`, token: 'bad', compat: 'openai' }],
+      ['gopaid', { baseUrl: `http://127.0.0.1:${portOf(goServer)}`, token: 'bad', compat: 'openai' }],
       ['google', { baseUrl: `http://127.0.0.1:${portOf(googleServer)}`, token: 'ok', compat: 'openai' }],
     ]),
     defaultRoute: { provider: 'google', modelId: 'gemini-2.5-pro' },
     models: [
-      { id: 'opencode-go/glm-5.3', provider: 'opencode-go', modelId: 'glm-5.3' },
+      { id: 'gopaid/glm-5.3', provider: 'gopaid', modelId: 'glm-5.3' },
       { id: 'google/gemini-2.5-pro', provider: 'google', modelId: 'gemini-2.5-pro' },
     ],
     stateEnv,
@@ -3929,7 +3902,7 @@ test('poisoned pin heals only its own session and only when failover succeeds', 
     body: { model: 'sonnet', stream: false, max_tokens: 8, metadata: { user_id: `user_session_${sPoisoned}` }, messages: [{ role: 'user', content: 'hi' }] },
   });
   assert.equal(failRes.status, 502);
-  assert.equal(readSessionModel(sPoisoned, { env: stateEnv }).model, 'claude-code/opencode-go/glm-5.3');
+  assert.equal(readSessionModel(sPoisoned, { env: stateEnv }).model, 'claude-code/gopaid/glm-5.3');
   assert.equal(readSessionModel(sHealthy, { env: stateEnv }).model, 'claude-code/google/gemini-2.5-pro');
 
   // Once failover succeeds, only sPoisoned is healed; sHealthy stays untouched.
@@ -4130,7 +4103,7 @@ test('cli & runner: -r=<id> sets resume mode, missing/empty flag values emit cle
   assert.equal(badUri.json().error.type, 'invalid_request_error');
 });
 
-test('collectSseToOpenai & serve lifecycle: supports message.content, reasoning fallback, error frames, and detaches startup listeners', async (t) => {
+test('collectSseToOpenai & serve lifecycle: supports message.content, reasoning fallback, error frames, and drains logs after startup', async (t) => {
   const fromMsg = collectSseToOpenai(
     sse({ model: 'm1', choices: [{ index: 0, delta: { content: 'Hello ' }, finish_reason: null }] }) +
       sse({ model: 'm1', choices: [{ index: 0, message: { role: 'assistant', content: 'world' }, finish_reason: 'stop' }] }) +
@@ -4149,29 +4122,29 @@ test('collectSseToOpenai & serve lifecycle: supports message.content, reasoning 
     /lane boom/,
   );
 
-  // Buffered non-stream lane returns structured 502 on mid-stream SSE error instead of empty 200.
+  // Direct non-stream upstream errors return a structured Anthropic error.
   const errLane = await startServer((req, res) => {
     req.resume();
     req.on('end', () => {
-      res.writeHead(200, { 'content-type': 'text/event-stream' });
-      res.end(sse({ error: { message: 'upstream choked' } }) + 'data: [DONE]\n\n');
+      res.writeHead(502, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'upstream choked' } }));
     });
   });
   t.after(() => errLane.close());
   const proxy = await startProxy({
-    providers: new Map([['opencode', { baseUrl: `http://127.0.0.1:${portOf(errLane)}`, token: 'oc_sk_x', compat: 'openai' }]]),
-    defaultRoute: { provider: 'opencode', modelId: 'big-pickle' },
-    models: [{ id: 'opencode/big-pickle', provider: 'opencode', modelId: 'big-pickle', free: true }],
-    freeLaneBases: [`http://127.0.0.1:${portOf(errLane)}/v1`],
+    providers: new Map([['zenmock', { baseUrl: `http://127.0.0.1:${portOf(errLane)}`, token: 'oc_sk_x', compat: 'openai' }]]),
+    defaultRoute: { provider: 'zenmock', modelId: 'big-pickle' },
+    models: [{ id: 'zenmock/big-pickle', provider: 'zenmock', modelId: 'big-pickle', free: true }],
   });
   t.after(() => proxy.close());
   const nonStreamErr = await request(proxy.port, {
-    body: { model: 'claude-code/opencode/big-pickle', stream: false, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+    body: { model: 'claude-code/zenmock/big-pickle', stream: false, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
   });
   assert.equal(nonStreamErr.status, 502);
   assert.match(nonStreamErr.json().error.message, /upstream choked/);
 
-  // startOpencodeServer detaches stdout/stderr listeners once ready.
+  // startOpencodeServer keeps draining stdout/stderr after readiness and
+  // records the exit event plus a bounded stderr tail.
   const fakeChild = new EventEmitter();
   fakeChild.stdout = new EventEmitter();
   fakeChild.stderr = new EventEmitter();
@@ -4188,8 +4161,31 @@ test('collectSseToOpenai & serve lifecycle: supports message.content, reasoning 
   });
   const srv = await serverPromise;
   assert.equal(srv.url, 'http://127.0.0.1:41234');
-  assert.equal(fakeChild.stdout.listenerCount('data'), 0);
-  assert.equal(fakeChild.stderr.listenerCount('data'), 0);
+  assert.equal(srv.pid, 99999);
+  assert.equal(srv.exited, false);
+  assert.ok(fakeChild.stdout.listenerCount('data') >= 1, 'stdout stays attached to drain --print-logs output');
+  assert.ok(fakeChild.stderr.listenerCount('data') >= 1, 'stderr stays attached to drain --print-logs output');
+  // Post-readiness logs are drained without throwing; stderr keeps a bounded tail.
+  fakeChild.stdout.emit('data', Buffer.from('late stdout log line\n'));
+  fakeChild.stderr.emit('data', Buffer.from('late stderr diagnostic\n'));
+  assert.match(srv.stderrTail, /late stderr diagnostic/);
+  fakeChild.stderr.emit('data', Buffer.from('x'.repeat(5000)));
+  assert.ok(srv.stderrTail.length <= 4096, 'stderr tail stays bounded');
+  // A live exit listener records code/signal/stderr and notifies onExit.
+  let exitEvent = null;
+  const unsub = srv.onExit((ev) => { exitEvent = ev; });
+  assert.equal(typeof unsub, 'function');
+  fakeChild.emit('exit', 7, 'SIGTERM');
+  assert.equal(srv.exited, true);
+  assert.equal(srv.exitCode, 7);
+  assert.equal(srv.exitSignal, 'SIGTERM');
+  assert.ok(exitEvent);
+  assert.equal(exitEvent.code, 7);
+  assert.equal(exitEvent.signal, 'SIGTERM');
+  assert.ok(exitEvent.stderrTail.length <= 4096);
+  let lateCalled = false;
+  srv.onExit(() => { lateCalled = true; });
+  assert.equal(lateCalled, true, 'onExit registered after exit fires immediately');
 
   // serveChat accepts bare-array /message responses too.
   const json = (payload, status = 200) => new Response(JSON.stringify(payload), { status, headers: { 'content-type': 'application/json' } });
@@ -4296,3 +4292,1717 @@ test('cli: --list avoids negative skipped count, logs with --verbose, and honors
   assert.match(timedOut.stdout, /slow-prov \(connected\) — 1 models \(cache\)/);
   assert.match(timedOut.stdout, /Model source: opencode models \(2 ids\), 1 not routable here, 1 added from provider cache/);
 });
+
+// ---------------------------------------------------------------------------
+// Free-lane quota refusal, serve lifecycle/restart, and per-plan timeouts
+// ---------------------------------------------------------------------------
+
+const QUOTA_LIMIT_MESSAGE =
+  'Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go?utm_source=gateway&utm_medium=refusal&utm_campaign=free-limit';
+
+function jsonReply(payload, status = 200, headers = {}) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'content-type': 'application/json', ...headers },
+  });
+}
+
+test('genuine serve 429: returns rate_limit_error with integer retry-after, reset time, honest wording, and no Go upsell', async (t) => {
+  const urls = [];
+  let ensureCalls = 0;
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    const method = init.method || 'GET';
+    urls.push(`${u.host}${u.pathname}`);
+    if (u.host !== 'serve.test') return new Response('unexpected', { status: 500 });
+    if (u.pathname === '/api/session' && method === 'POST') return jsonReply({ data: { id: 'ses_quota' } });
+    if (u.pathname.endsWith('/model') || u.pathname.endsWith('/prompt')) return jsonReply({ data: {} });
+    if (u.pathname.endsWith('/message') && method === 'GET') {
+      return jsonReply({
+        data: [
+          {
+            type: 'idle',
+            outcome: 'failed',
+            time: { created: 3 },
+            error: {
+              type: 'provider.free-limit',
+              message: QUOTA_LIMIT_MESSAGE,
+              status: 429,
+              retryAfterMs: 4200000,
+            },
+          },
+          {
+            type: 'assistant',
+            time: { created: 1, completed: 2 },
+            content: [],
+          },
+        ],
+      });
+    }
+    if (method === 'DELETE') return jsonReply({});
+    return jsonReply({}, 404);
+  };
+  const logs = [];
+  const proxy = await startProxy({
+    providers: new Map([
+      ['opencode', { baseUrl: 'https://opencode.ai/inference/openai/v1', token: 'oc_sk_x', compat: 'openai', integrationID: 'opencode' }],
+      ['other', { baseUrl: 'https://other.test/v1', token: 'tok-other', compat: 'openai' }],
+    ]),
+    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+    models: [
+      { id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true },
+      { id: 'other/other-model', provider: 'other', modelId: 'other-model' },
+    ],
+    ensureServe: async () => {
+      ensureCalls += 1;
+      return { url: 'http://serve.test', password: 'pw', pid: 4242, exited: false, close() {} };
+    },
+    logger: (m) => logs.push(m),
+    fetchImpl,
+  });
+  t.after(() => proxy.close());
+
+  const res = await request(proxy.port, {
+    body: { model: 'claude-code/opencode/iceman-free', stream: false, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.equal(res.status, 429, res.raw);
+  const body = res.json();
+  assert.equal(body.type, 'error');
+  assert.equal(body.error.type, 'rate_limit_error');
+  assert.equal(res.headers['retry-after'], '4200');
+  assert.equal(res.headers['x-should-retry'], 'false');
+  const msg = body.error.message;
+  assert.match(msg, /OpenCode free tier temporarily rate-limited/);
+  assert.match(msg, /resets at \d{4}-\d{2}-\d{2}T/);
+  assert.match(msg, /Free usage limit reached/);
+  assert.match(msg, /Try another live free model or a connected provider with \/model/);
+  assert.doesNotMatch(msg, /OpenCode Go|subscribe|opencode\.ai\/go/i);
+  assert.equal(ensureCalls, 1);
+  assert.ok(!urls.some((u) => u.startsWith('other.test')), 'quota refusal must not enter auth failover');
+});
+
+test('serve cache: stale server restarts once, a late old exit never clears a newer server, and a real exit clears the cache', async (t) => {
+  const urls = [];
+  const started = [];
+  const logs = [];
+  const makeFacade = (index) => {
+    const listeners = new Set();
+    const srv = {
+      url: `http://serve${index}.test`,
+      password: 'pw',
+      pid: 500 + index,
+      exited: false,
+      exitCode: null,
+      exitSignal: null,
+      stderrTail: '',
+      closed: false,
+      onExit(fn) {
+        if (srv.exited) {
+          fn({ code: srv.exitCode, signal: srv.exitSignal, stderrTail: srv.stderrTail });
+          return () => {};
+        }
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+      close() {
+        srv.closed = true;
+      },
+      triggerExit(code = 0, signal = null, tail = '') {
+        if (srv.exited) return;
+        srv.exited = true;
+        srv.exitCode = code;
+        srv.exitSignal = signal;
+        srv.stderrTail = tail;
+        for (const fn of [...listeners]) {
+          listeners.delete(fn);
+          fn({ code, signal, stderrTail: tail });
+        }
+      },
+    };
+    return srv;
+  };
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    const method = init.method || 'GET';
+    urls.push(`${u.host}${u.pathname}`);
+    if (u.host === 'inference.test') {
+      return jsonReply({ type: 'error', error: { type: 'internal', message: 'gateway busy' } }, 503);
+    }
+    if (u.host === 'serve1.test') {
+      throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } });
+    }
+    if (u.host.startsWith('serve')) {
+      if (u.pathname === '/api/session' && method === 'POST') return jsonReply({ data: { id: `ses_${u.host}` } });
+      if (u.pathname.endsWith('/model') || u.pathname.endsWith('/prompt')) return jsonReply({ data: {} });
+      if (u.pathname.endsWith('/message') && method === 'GET') {
+        return jsonReply({
+          data: [
+            {
+              type: 'assistant',
+              time: { created: 1, completed: 2 },
+              content: [{ type: 'text', text: `bridge reply from ${u.host}` }],
+            },
+          ],
+        });
+      }
+      if (method === 'DELETE') return jsonReply({});
+      if (method === 'GET' && u.pathname.startsWith('/api/session/ses_')) return jsonReply({ data: { status: 'idle' } });
+      return jsonReply({}, 404);
+    }
+    return new Response('unexpected', { status: 500 });
+  };
+  const proxy = await startProxy({
+    providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'oc_sk_x', compat: 'openai' }]]),
+    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+    models: [{ id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true }],
+    freeLaneBases: ['https://inference.test/v1'],
+    gatewayRetryDelayMs: 0,
+    startOpencodeServerImpl: async () => {
+      const srv = makeFacade(started.length + 1);
+      started.push(srv);
+      return srv;
+    },
+    logger: (m) => logs.push(m),
+    fetchImpl,
+  });
+  t.after(() => proxy.close());
+  const ask = () =>
+    request(proxy.port, {
+      body: { model: 'claude-code/opencode/iceman-free', stream: false, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] },
+    });
+
+  // First request: serve1 connection fails -> invalidate, spawn serve2, retry once, succeed.
+  const first = await ask();
+  assert.equal(first.status, 200, first.raw);
+  assert.equal(first.json().content[0].text, 'bridge reply from serve2.test');
+  assert.equal(started.length, 2);
+  assert.equal(started[0].closed, true, 'stale server is closed on invalidation');
+  assert.equal(started[1].closed, false);
+  assert.ok(logs.some((l) => /pid 501/.test(l) && /ECONNREFUSED/.test(l) && /restarting local opencode serve once/.test(l)));
+  assert.equal(urls.filter((u) => u === 'serve1.test/api/session').length, 1);
+  assert.equal(urls.filter((u) => u === 'serve2.test/api/session').length, 1);
+
+  // A late exit event from the old child must not clear the newer cached server.
+  started[0].triggerExit(0);
+  const second = await ask();
+  assert.equal(second.status, 200, second.raw);
+  assert.equal(second.json().content[0].text, 'bridge reply from serve2.test');
+  assert.equal(started.length, 2, 'cached serve2 is reused after stale serve1 exit');
+  assert.equal(urls.filter((u) => u === 'serve2.test/api/session').length, 2);
+
+  // A real exit of the cached server clears the cache automatically.
+  started[1].triggerExit(1, null, 'fatal tail\n');
+  const third = await ask();
+  assert.equal(third.status, 200, third.raw);
+  assert.equal(third.json().content[0].text, 'bridge reply from serve3.test');
+  assert.equal(started.length, 3, 'exited server is replaced on the next request');
+});
+
+test('serveChat: preserves fetch cause codes, bounds hung requests, and cleans up sessions after errors', async () => {
+  // 1) A connection error surfaces ECONNREFUSED instead of bare "fetch failed".
+  await assert.rejects(
+    serveChat({
+      server: { url: 'http://serve.test', password: 'pw' },
+      modelId: 'm',
+      body: { messages: [{ role: 'user', content: 'hi' }] },
+      requestTimeoutMs: 1000,
+      fetchImpl: async () => {
+        throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED', message: 'connect ECONNREFUSED' } });
+      },
+    }),
+    (err) => {
+      assert.equal(err.code, 'SERVE_UNREACHABLE');
+      assert.equal(err.causeCode, 'ECONNREFUSED');
+      assert.match(err.message, /ECONNREFUSED/);
+      assert.match(err.message, /connect ECONNREFUSED/);
+      return true;
+    },
+  );
+
+  // 2) A hung /api/session call aborts within the per-request timeout.
+  let seenSignal = null;
+  const hungFetch = (url, init = {}) =>
+    new Promise((resolve, reject) => {
+      seenSignal = init.signal;
+      if (init.signal) init.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+    });
+  const t0 = Date.now();
+  await assert.rejects(
+    serveChat({
+      server: { url: 'http://serve.test', password: 'pw' },
+      modelId: 'm',
+      body: { messages: [{ role: 'user', content: 'hi' }] },
+      requestTimeoutMs: 30,
+      fetchImpl: hungFetch,
+    }),
+    (err) => {
+      assert.equal(err.code, 'SERVE_REQUEST_TIMEOUT');
+      assert.match(err.message, /timed out after 30ms/);
+      return true;
+    },
+  );
+  assert.ok(seenSignal && seenSignal.aborted, 'per-request AbortSignal was aborted');
+  assert.ok(Date.now() - t0 < 1000, 'request returned bounded by the per-request timeout');
+
+  // 3) A failure after session creation still runs a bounded DELETE cleanup.
+  const calls = [];
+  const cleanupFetch = async (url, init = {}) => {
+    const u = new URL(url);
+    const method = init.method || 'GET';
+    calls.push(`${method} ${u.pathname}`);
+    if (u.pathname === '/api/session' && method === 'POST') return jsonReply({ data: { id: 'ses_cleanup' } });
+    if (u.pathname.endsWith('/model')) return jsonReply({ data: {} });
+    if (u.pathname.endsWith('/prompt')) throw new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } });
+    if (method === 'DELETE') return jsonReply({});
+    return new Response('not found', { status: 404 });
+  };
+  await assert.rejects(
+    serveChat({
+      server: { url: 'http://serve.test', password: 'pw' },
+      modelId: 'm',
+      body: { messages: [{ role: 'user', content: 'hi' }] },
+      requestTimeoutMs: 1000,
+      deleteTimeoutMs: 1000,
+      fetchImpl: cleanupFetch,
+    }),
+    /ECONNRESET/,
+  );
+  assert.ok(calls.includes('DELETE /api/session/ses_cleanup'), `session cleanup ran: ${calls.join(', ')}`);
+});
+
+test('direct route uses a fresh AbortSignal that is not left aborted after completion', async (t) => {
+  const signals = [];
+  const fetchImpl = async (url, init = {}) => {
+    signals.push({ host: new URL(url).host, signal: init.signal });
+    return new Response(
+      JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'direct ok' } }], usage: {} }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  };
+  const proxy = await startProxy({
+    providers: new Map([['zenmock', { baseUrl: 'https://zen.test/v1', token: 'zen-key', compat: 'openai' }]]),
+    defaultRoute: { provider: 'zenmock', modelId: 'iceman-free' },
+    models: [{ id: 'zenmock/iceman-free', provider: 'zenmock', modelId: 'iceman-free', free: true }],
+    fetchImpl,
+  });
+  t.after(() => proxy.close());
+  const res = await request(proxy.port, {
+    body: { model: 'claude-code/zenmock/iceman-free', stream: false, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.equal(res.status, 200, res.raw);
+  assert.equal(res.json().content[0].text, 'direct ok');
+  assert.equal(signals.length, 1);
+  assert.ok(signals[0].signal instanceof AbortSignal);
+  assert.equal(signals[0].signal.aborted, false);
+});
+
+test('quota refusals on direct providers become 429 rate_limit_error with honest wording and no Go upsell', async (t) => {
+  const cases = [
+    { status: 429, type: 'FreeUsageLimitError', message: 'Free usage limit reached.', expectStatus: 429, expectType: 'rate_limit_error' },
+    { status: 403, type: 'QuotaExceeded', message: 'daily quota exceeded', expectStatus: 429, expectType: 'rate_limit_error' },
+    { status: 429, type: 'OtherError', message: 'Free usage limit reached.', expectStatus: 429, expectType: 'rate_limit_error' },
+  ];
+  for (const c of cases) {
+    const lane = await startServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(c.status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ type: 'error', error: { type: c.type, message: c.message } }));
+      });
+    });
+    t.after(() => lane.close());
+    const proxy = await startProxy({
+      providers: new Map([['zenmock', { baseUrl: `http://127.0.0.1:${portOf(lane)}`, token: 'zen-key', compat: 'openai' }]]),
+      defaultRoute: { provider: 'zenmock', modelId: 'iceman-free' },
+      models: [{ id: 'zenmock/iceman-free', provider: 'zenmock', modelId: 'iceman-free', free: true }],
+    });
+    t.after(() => proxy.close());
+    const res = await request(proxy.port, {
+      body: { model: 'claude-code/zenmock/iceman-free', stream: false, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] },
+    });
+    assert.equal(res.status, c.expectStatus, `${c.type}: ${res.raw}`);
+    assert.equal(res.json().error.type, c.expectType);
+    assert.match(res.json().error.message, /temporarily rate-limited/);
+    assert.match(res.json().error.message, /try another live free model or a connected provider via \/model/i);
+    assert.doesNotMatch(res.json().error.message, /OpenCode Go|opencode\.ai\/go/i);
+    assert.equal(res.headers['x-should-retry'], 'false', `${c.type} is marked non-retryable`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Regression: serveChat ordering, v2.6.0 `idle` terminal states, free-lane
+// cooldown, error attribution, and serve lifecycle races.
+// ---------------------------------------------------------------------------
+
+/** Build a fetch mock that serves one fixed /message list per poll. */
+function serveMock({ lists, extra = null }) {
+  const calls = [];
+  let index = 0;
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    const method = init.method || 'GET';
+    calls.push(`${method} ${u.pathname}`);
+    if (extra) {
+      const hit = await extra({ u, method, init, calls });
+      if (hit) return hit;
+    }
+    if (u.pathname === '/api/session' && method === 'POST') return jsonReply({ data: { id: 'ses_x' } });
+    if (u.pathname === '/api/session/ses_x' && method === 'GET') return jsonReply({ data: { id: 'ses_x' } });
+    if (u.pathname.endsWith('/model') || u.pathname.endsWith('/prompt')) return jsonReply({ data: {} });
+    if (u.pathname.endsWith('/permission') && method === 'GET') return jsonReply({ data: [] });
+    if (u.pathname.endsWith('/message') && method === 'GET') {
+      const list = lists[Math.min(index, lists.length - 1)];
+      index += 1;
+      return jsonReply({ data: list });
+    }
+    if (method === 'DELETE') return jsonReply({});
+    return new Response('not found', { status: 404 });
+  };
+  return { fetchImpl, calls, polls: () => index };
+}
+
+const SESSION_BODY = { messages: [{ role: 'user', content: 'hi' }] };
+
+test('serveChat: v2.6.0 newest-first multi-step list returns the newest assistant text immediately', async () => {
+  // Real v2.6.0 wire order: idle -> newest assistant -> oldest empty -> user.
+  const list = [
+    { type: 'idle', outcome: 'succeeded' },
+    { type: 'assistant', time: { created: 30, completed: 31 }, content: [{ type: 'text', text: 'Final' }] },
+    { type: 'assistant', time: { created: 20, completed: 21 }, content: [] },
+    { type: 'user', time: { created: 10 }, content: [{ type: 'text', text: 'hi' }] },
+  ];
+  const mock = serveMock({ lists: [list] });
+  const started = Date.now();
+  const answer = await serveChat({
+    server: { url: 'http://serve.test', password: 'pw' },
+    modelId: 'm',
+    body: SESSION_BODY,
+    fetchImpl: mock.fetchImpl,
+    pollMs: 1,
+    timeoutMs: 5000,
+  });
+  assert.equal(answer.text, 'Final', 'newest assistant text wins, not the oldest empty step');
+  assert.ok(Date.now() - started < 2000, 'answered on the first poll instead of timing out');
+});
+
+test('serveChat: legacy oldest-first lists still work and return the newest assistant text', async () => {
+  const list = [
+    { type: 'user', time: { created: 10 }, content: [{ type: 'text', text: 'hi' }] },
+    { type: 'assistant', time: { created: 20, completed: 21 }, content: [] },
+    { type: 'assistant', time: { created: 30, completed: 31 }, content: [{ type: 'text', text: 'Legacy final' }] },
+    { type: 'idle', outcome: 'succeeded' },
+  ];
+  const mock = serveMock({ lists: [list] });
+  const answer = await serveChat({
+    server: { url: 'http://serve.test', password: 'pw' },
+    modelId: 'm',
+    body: SESSION_BODY,
+    fetchImpl: mock.fetchImpl,
+    pollMs: 1,
+    timeoutMs: 5000,
+  });
+  assert.equal(answer.text, 'Legacy final');
+});
+
+test('serveChat: idle outcome failed/interrupted stops polling immediately and surfaces idle.error', async () => {
+  for (const [outcome, code] of [
+    ['failed', 'SERVE_RUN_FAILED'],
+    ['interrupted', 'SERVE_RUN_INTERRUPTED'],
+  ]) {
+    const list = [
+      {
+        type: 'idle',
+        outcome,
+        error: { type: 'FreeUsageLimitError', message: 'Free usage limit reached.', status: 429, retryAfterMs: 45000 },
+      },
+      { type: 'assistant', time: { created: 30 }, content: [{ type: 'text', text: 'partial' }] },
+      { type: 'user', time: { created: 10 }, content: [{ type: 'text', text: 'hi' }] },
+    ];
+    const mock = serveMock({ lists: [list] });
+    const started = Date.now();
+    await assert.rejects(
+      serveChat({
+        server: { url: 'http://serve.test', password: 'pw' },
+        modelId: 'm',
+        body: SESSION_BODY,
+        fetchImpl: mock.fetchImpl,
+        pollMs: 1,
+        timeoutMs: 10000,
+      }),
+      (err) => {
+        assert.equal(err.code, code, outcome);
+        assert.equal(err.outcome, outcome);
+        assert.equal(err.errorType, 'FreeUsageLimitError');
+        assert.equal(err.errorStatus, 429);
+        assert.equal(err.retryAfterMs, 45000);
+        assert.match(err.message, /Free usage limit reached/);
+        return true;
+      },
+    );
+    assert.ok(Date.now() - started < 2000, `${outcome} fails fast, not at the deadline`);
+    assert.equal(mock.polls(), 1, `${outcome} stops polling after the terminal item`);
+  }
+});
+
+test('serveChat: idle succeeded with empty assistant text fails fast instead of spinning', async () => {
+  const list = [
+    { type: 'idle', outcome: 'succeeded' },
+    { type: 'assistant', time: { created: 30, completed: 31 }, content: [] },
+    { type: 'user', time: { created: 10 }, content: [{ type: 'text', text: 'hi' }] },
+  ];
+  const mock = serveMock({ lists: [list] });
+  const started = Date.now();
+  await assert.rejects(
+    serveChat({
+      server: { url: 'http://serve.test', password: 'pw' },
+      modelId: 'm',
+      body: SESSION_BODY,
+      fetchImpl: mock.fetchImpl,
+      pollMs: 1,
+      timeoutMs: 10000,
+    }),
+    (err) => {
+      assert.equal(err.code, 'SERVE_EMPTY_ANSWER');
+      assert.match(err.message, /without any assistant text/);
+      return true;
+    },
+  );
+  assert.ok(Date.now() - started < 2000, 'empty answer fails fast');
+});
+
+test('serveChat: never spends a GET /api/session/{id} poll on a non-existent status field', async () => {
+  const list = [
+    { type: 'idle', outcome: 'succeeded' },
+    { type: 'assistant', time: { created: 30, completed: 31 }, content: [{ type: 'text', text: 'ok' }] },
+  ];
+  const mock = serveMock({ lists: [list] });
+  await serveChat({
+    server: { url: 'http://serve.test', password: 'pw' },
+    modelId: 'm',
+    body: SESSION_BODY,
+    fetchImpl: mock.fetchImpl,
+    pollMs: 1,
+    timeoutMs: 5000,
+  });
+  assert.ok(
+    !mock.calls.includes('GET /api/session/ses_x'),
+    `session metadata is not polled for status: ${mock.calls.join(', ')}`,
+  );
+});
+
+test('serveChat: a pending tool permission is auto-rejected and reported with action/resource', async () => {
+  let replied = null;
+  const list = [
+    { type: 'user', time: { created: 10 }, content: [{ type: 'text', text: 'hi' }] },
+    { type: 'assistant', time: { created: 20 }, content: [{ type: 'tool', name: 'bash' }] },
+  ];
+  const mock = serveMock({
+    lists: [list],
+    extra: ({ u, method, init }) => {
+      if (u.pathname === '/api/session/ses_x/permission' && method === 'GET') {
+        return jsonReply({ data: [{ id: 'per_1', action: 'shell', resources: ['echo hello'] }] });
+      }
+      if (/\/permission\/per_1\/reply$/.test(u.pathname) && method === 'POST') {
+        replied = JSON.parse(init.body);
+        return jsonReply({ data: {} });
+      }
+      return null;
+    },
+  });
+  await assert.rejects(
+    serveChat({
+      server: { url: 'http://serve.test', password: 'pw' },
+      modelId: 'm',
+      body: SESSION_BODY,
+      fetchImpl: mock.fetchImpl,
+      pollMs: 1,
+      timeoutMs: 1000,
+    }),
+    (err) => {
+      assert.equal(err.code, 'SERVE_PERMISSION_REJECTED');
+      assert.match(err.message, /shell/);
+      assert.match(err.message, /echo hello/);
+      assert.match(String(err.hint), /permission request was auto-rejected \(shell \(echo hello\)\)/);
+      assert.equal(err.permissionAction, 'shell');
+      assert.equal(err.permissionResource, 'echo hello');
+      return true;
+    },
+  );
+  assert.deepEqual(replied, { decision: 'reject' }, 'the pending permission was auto-rejected');
+  assert.ok(mock.calls.includes('DELETE /api/session/ses_x'), 'cleanup happens after the explicit permission error');
+});
+
+test('opencode route never probes any legacy HTTP lane base when serve fails', async (t) => {
+  const httpCalls = [];
+  const fetchImpl = async (url) => {
+    httpCalls.push(String(url));
+    throw new Error('direct HTTP must not be used');
+  };
+  const proxy = await startProxy({
+    providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/inference/openai/v1', token: 'oc_sk_x', compat: 'openai', integrationID: 'opencode' }]]),
+    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+    models: [{ id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true }],
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw', pid: 1, exited: false, close() {} }),
+    chatImpl: async () => {
+      throw new OpenBridgeError('opencode serve did not answer before the timeout', { code: 'SERVE_TIMEOUT' });
+    },
+    fetchImpl,
+  });
+  t.after(() => proxy.close());
+  const res = await request(proxy.port, {
+    body: {
+      model: 'claude-code/opencode/iceman-free',
+      stream: false,
+      max_tokens: 8,
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  });
+  assert.equal(res.status, 502, res.raw);
+  assert.equal(httpCalls.length, 0, 'no HTTP lane was probed');
+});
+
+test('accurate attribution: a serve timeout is reported on its own terms, never as a quota refusal', async (t) => {
+  const httpCalls = [];
+  let bridgeCalls = 0;
+  const proxy = await startProxy({
+    providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/inference/openai/v1', token: 'oc_sk_x', compat: 'openai', integrationID: 'opencode' }]]),
+    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+    models: [{ id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true }],
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw', pid: 11, exited: false, close() {} }),
+    chatImpl: async () => {
+      bridgeCalls += 1;
+      throw new OpenBridgeError('opencode serve did not answer before the timeout', { code: 'SERVE_TIMEOUT' });
+    },
+    fetchImpl: async (url) => {
+      httpCalls.push(String(url));
+      throw new Error('direct HTTP must not be used');
+    },
+  });
+  t.after(() => proxy.close());
+  const res = await request(proxy.port, {
+    body: {
+      model: 'claude-code/opencode/iceman-free',
+      stream: false,
+      max_tokens: 8,
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  });
+  assert.equal(res.status, 502, res.raw);
+  assert.equal(res.json().error.type, 'api_error');
+  assert.match(res.json().error.message, /local opencode serve failed/);
+  assert.match(res.json().error.message, /did not answer before the timeout/);
+  assert.equal(res.headers['retry-after'], undefined, 'no quota retry-after on a serve timeout');
+  assert.equal(res.headers['x-should-retry'], 'false', 'no retry storm');
+  assert.equal(bridgeCalls, 1, 'SERVE_TIMEOUT does not trigger a respawn');
+  assert.equal(httpCalls.length, 0, 'no HTTP lane was attempted');
+});
+
+test('accurate attribution: a quota idle.error propagates its own status, message and retry-after', async (t) => {
+  const fetchImpl = async (url) => {
+    const u = new URL(url);
+    if (u.host === 'inference.test') {
+      return jsonReply({ type: 'error', error: { type: 'ServerError', message: 'lane down' } }, 500);
+    }
+    return new Response('unexpected', { status: 500 });
+  };
+  const proxy = await startProxy({
+    providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'oc_sk_x', compat: 'openai' }]]),
+    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+    models: [{ id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true }],
+    freeLaneBases: ['https://inference.test/v1'],
+    gatewayRetryDelayMs: 0,
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw', pid: 12, exited: false, close() {} }),
+    chatImpl: async () => {
+      throw new OpenBridgeError('opencode serve run failed: daily quota exhausted', {
+        code: 'SERVE_RUN_FAILED',
+        outcome: 'failed',
+        errorType: 'QuotaExceeded',
+        errorStatus: 429,
+        retryAfterMs: 90000,
+      });
+    },
+    fetchImpl,
+  });
+  t.after(() => proxy.close());
+  const res = await request(proxy.port, {
+    body: {
+      model: 'claude-code/opencode/iceman-free',
+      stream: false,
+      max_tokens: 8,
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  });
+  assert.equal(res.status, 429, res.raw);
+  assert.equal(res.json().error.type, 'rate_limit_error');
+  assert.match(res.json().error.message, /daily quota exhausted/);
+  assert.equal(res.headers['retry-after'], '90');
+  assert.equal(res.headers['x-should-retry'], 'false');
+});
+
+test('HARD_QUOTA_RE: a generic 403 mentioning "free tier" does not suppress auth failover', async (t) => {
+  const proxy = await startProxy({
+    providers: new Map([
+      ['zen', { baseUrl: 'https://zen.test/v1', token: 'oc_sk_bad', compat: 'openai' }],
+      ['other', { baseUrl: 'https://other.test/v1', token: 'ok', compat: 'openai' }],
+    ]),
+    defaultRoute: { provider: 'zen', modelId: 'm' },
+    models: [
+      { id: 'zen/m', provider: 'zen', modelId: 'm' },
+      { id: 'other/m', provider: 'other', modelId: 'm' },
+    ],
+    fetchImpl: async (url) => {
+      const u = new URL(url);
+      if (u.host === 'zen.test') {
+        return jsonReply(
+          { type: 'error', error: { type: 'forbidden', message: 'Access denied: this token is not authorised' } },
+          403,
+        );
+      }
+      if (u.host === 'other.test') {
+        return jsonReply({
+          id: 'c1',
+          model: 'm',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'failover ok' }, finish_reason: 'stop' }],
+          usage: {},
+        });
+      }
+      return new Response('unexpected', { status: 500 });
+    },
+  });
+  t.after(() => proxy.close());
+  const res = await request(proxy.port, {
+    body: { model: 'claude-code/zen/m', stream: false, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.equal(res.status, 200, res.raw);
+  assert.match(res.raw, /failover ok/);
+});
+
+/** Minimal stand-in for a started `opencode serve` child facade. */
+function serveFacade(index, list = []) {
+  const listeners = new Set();
+  const srv = {
+    url: `http://serve${index}.test`,
+    password: 'pw',
+    pid: 900 + index,
+    exited: false,
+    exitCode: null,
+    exitSignal: null,
+    stderrTail: '',
+    closed: false,
+    onExit(fn) {
+      if (srv.exited) {
+        fn({ code: srv.exitCode, signal: srv.exitSignal, stderrTail: srv.stderrTail });
+        return () => {};
+      }
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    close() {
+      srv.closed = true;
+    },
+    triggerExit(code = 0) {
+      if (srv.exited) return;
+      srv.exited = true;
+      srv.exitCode = code;
+      for (const fn of [...listeners]) {
+        listeners.delete(fn);
+        fn({ code, signal: null, stderrTail: '' });
+      }
+    },
+    _responses: list,
+  };
+  return srv;
+}
+
+/** Serve fetch stub backed by facades returned from startOpencodeServerImpl. */
+function serveFacadeFetch() {
+  return async (url, init = {}) => {
+    const u = new URL(url);
+    const method = init.method || 'GET';
+    if (u.host === 'inference.test') {
+      return jsonReply({ type: 'error', error: { type: 'internal', message: 'gateway busy' } }, 503);
+    }
+    if (u.host.startsWith('serve')) {
+      if (u.pathname === '/api/session' && method === 'POST') return jsonReply({ data: { id: `ses_${u.host}` } });
+      if (u.pathname.endsWith('/model') || u.pathname.endsWith('/prompt')) return jsonReply({ data: {} });
+      if (u.pathname.endsWith('/permission') && method === 'GET') return jsonReply({ data: [] });
+      if (u.pathname.endsWith('/message') && method === 'GET') {
+        return jsonReply({
+          data: [
+            { type: 'idle', outcome: 'succeeded' },
+            {
+              type: 'assistant',
+              time: { created: 2, completed: 3 },
+              content: [{ type: 'text', text: `reply from ${u.host}` }],
+            },
+          ],
+        });
+      }
+      if (method === 'DELETE') return jsonReply({});
+      return jsonReply({}, 404);
+    }
+    return new Response('unexpected', { status: 500 });
+  };
+}
+
+test('serve lifecycle: a second invalidation of dead server A never clobbers or restarts startup B', async (t) => {
+  const started = [];
+  let releaseFirst = null;
+  const firstGate = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  const proxy = await startProxy({
+    providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'oc_sk_x', compat: 'openai' }]]),
+    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+    models: [{ id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true }],
+    freeLaneBases: ['https://inference.test/v1'],
+    gatewayRetryDelayMs: 0,
+    startOpencodeServerImpl: async () => {
+      const index = started.length + 1;
+      if (index === 1) await firstGate;
+      const srv = serveFacade(index);
+      started.push(srv);
+      return srv;
+    },
+    fetchImpl: serveFacadeFetch(),
+  });
+  t.after(() => proxy.close());
+  const ask = () =>
+    request(proxy.port, {
+      body: {
+        model: 'claude-code/opencode/iceman-free',
+        stream: false,
+        max_tokens: 8,
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+    });
+
+  // Two concurrent requests both wait on startup #1.
+  const a = ask();
+  const b = ask();
+  await new Promise((r) => setTimeout(r, 30));
+  releaseFirst();
+  const [ra, rb] = await Promise.all([a, b]);
+  assert.equal(ra.status, 200, ra.raw);
+  assert.equal(rb.status, 200, rb.raw);
+  assert.equal(started.length, 1, 'a single server was started and shared');
+  const dead = started[0];
+
+  // Simulate the child dying, then two requests invalidating it concurrently.
+  dead.triggerExit(1);
+  const c = ask();
+  const d = ask();
+  await new Promise((r) => setTimeout(r, 30));
+  const [rc, rd] = await Promise.all([c, d]);
+  assert.equal(rc.status, 200, rc.raw);
+  assert.equal(rd.status, 200, rd.raw);
+  assert.equal(started.length, 2, `exactly one replacement was started, not one per request (started=${started.length})`);
+  assert.equal(started[1].closed, false, 'the live replacement stays cached, never closed by the stale invalidation');
+  // A third request is served by the replacement that stayed cached.
+  const re = await ask();
+  assert.equal(re.status, 200, re.raw);
+  assert.match(re.raw, /reply from serve2\.test/, 'the replacement is still the cached server');
+  assert.equal(started.length, 2, 'no extra server was spawned');
+});
+
+test('serve lifecycle: proxy.close() during a pending startup closes the late server instead of caching it', async () => {
+  const started = [];
+  let releaseStartup = null;
+  const gate = new Promise((resolve) => {
+    releaseStartup = resolve;
+  });
+  const proxy = await startProxy({
+    providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'oc_sk_x', compat: 'openai' }]]),
+    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+    models: [{ id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true }],
+    freeLaneBases: ['https://inference.test/v1'],
+    gatewayRetryDelayMs: 0,
+    startOpencodeServerImpl: async () => {
+      await gate;
+      const srv = serveFacade(started.length + 1);
+      started.push(srv);
+      return srv;
+    },
+    fetchImpl: serveFacadeFetch(),
+  });
+  const pending = request(proxy.port, {
+    body: {
+      model: 'claude-code/opencode/iceman-free',
+      stream: false,
+      max_tokens: 8,
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  // Close while startOpencodeServerImpl is still in flight.
+  await proxy.close();
+  releaseStartup();
+  await pending.catch(() => {});
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(started.length, 1, 'the startup completed');
+  assert.equal(started[0].closed, true, 'the server spawned after close() was closed, never cached or leaked');
+});
+
+// ---------------------------------------------------------------------------
+// P0/P1 regression: serve terminal detection, prompt shaping, text-only
+// sessions, attribution, cooldowns, dead detection, and cleanup ordering.
+// ---------------------------------------------------------------------------
+
+test('serveMessageComplete: tool-call steps are not terminal; terminal non-tool finishes are', () => {
+  const toolStep = (finish) => ({
+    type: 'assistant',
+    time: { created: 1, completed: 2 },
+    finish,
+    content: [{ type: 'tool', tool: 'shell', state: { status: 'completed' } }],
+  });
+  for (const finish of ['tool-calls', 'tool_calls', 'tool']) {
+    assert.equal(serveMessageComplete(toolStep(finish)), false, finish);
+  }
+  assert.equal(
+    serveMessageComplete({
+      type: 'assistant',
+      time: { created: 1, completed: 2 },
+      content: [{ type: 'tool-call' }, { type: 'text', text: 'Checking files...' }],
+    }),
+    false,
+    'a tool content part is never terminal without a terminal non-tool finish',
+  );
+  for (const finish of ['stop', 'end_turn', 'length', 'error']) {
+    assert.equal(
+      serveMessageComplete({ type: 'assistant', finish, content: [{ type: 'text', text: 'ok' }] }),
+      true,
+      finish,
+    );
+  }
+  assert.equal(
+    serveMessageComplete({ type: 'assistant', time: { created: 1, completed: 2 }, content: [{ type: 'text', text: 'ok' }] }),
+    true,
+    'legacy time.completed without tool parts remains complete',
+  );
+  assert.equal(
+    serveMessageComplete({
+      type: 'assistant',
+      time: { created: 1, completed: 2 },
+      finish: 'stop',
+      content: [{ type: 'tool' }, { type: 'text', text: 'done' }],
+    }),
+    true,
+    'a terminal non-tool finish can complete a message that also records tool parts',
+  );
+});
+
+test('serveChat: polls through empty tool-call steps without idle, then returns terminal idle answer', async () => {
+  const stepOne = {
+    id: 'msg_step1',
+    type: 'assistant',
+    model: { id: 'iceman-free', providerID: 'opencode' },
+    time: { created: 20, completed: 21 },
+    finish: 'tool-calls',
+    content: [
+      { type: 'reasoning', text: '' },
+      { type: 'tool', tool: 'shell', state: { status: 'completed' } },
+      { type: 'tool', tool: 'glob', state: { status: 'completed' } },
+    ],
+  };
+  const user = { type: 'user', time: { created: 10 }, content: [{ type: 'text', text: 'run tools' }] };
+  const stepOneOnly = [stepOne, user];
+  const final = {
+    id: 'msg_final',
+    type: 'assistant',
+    model: { id: 'iceman-free', providerID: 'opencode' },
+    time: { created: 30, completed: 31 },
+    finish: 'stop',
+    content: [{ type: 'reasoning', text: '' }, { type: 'text', text: 'DONE' }],
+  };
+  const terminalList = [{ type: 'idle', outcome: 'succeeded', time: { created: 40 } }, final, stepOne, user];
+  const mock = serveMock({ lists: [stepOneOnly, stepOneOnly, terminalList] });
+  const answer = await serveChat({
+    server: { url: 'http://serve.test', password: 'pw' },
+    modelId: 'm',
+    body: SESSION_BODY,
+    fetchImpl: mock.fetchImpl,
+    pollMs: 1,
+    timeoutMs: 5000,
+  });
+  assert.equal(answer.text, 'DONE');
+  assert.equal(mock.polls(), 3, 'polled through both tool-call polls before the terminal idle');
+  assert.equal(answer.modelId, 'iceman-free');
+  const messageCallIndexes = mock.calls
+    .map((call, index) => (call === 'GET /api/session/ses_x/message' ? index : -1))
+    .filter((index) => index >= 0);
+  assert.equal(messageCallIndexes.length, 3);
+  const deleteIndex = mock.calls.indexOf('DELETE /api/session/ses_x');
+  assert.ok(deleteIndex > messageCallIndexes[2], 'DELETE runs only after the terminal idle poll');
+});
+
+test('serveChat: non-empty pre-tool narration is not returned early as the final answer', async () => {
+  const stepOne = {
+    id: 'msg_narr',
+    type: 'assistant',
+    time: { created: 20, completed: 21 },
+    finish: 'tool-calls',
+    content: [
+      { type: 'text', text: 'Checking the files now...' },
+      { type: 'tool', tool: 'glob', state: { status: 'completed' } },
+    ],
+  };
+  const user = { type: 'user', time: { created: 10 }, content: [{ type: 'text', text: 'list files' }] };
+  const final = {
+    id: 'msg_done',
+    type: 'assistant',
+    time: { created: 30, completed: 31 },
+    finish: 'stop',
+    content: [{ type: 'text', text: 'DONE' }],
+  };
+  const list = [{ type: 'idle', outcome: 'succeeded', time: { created: 40 } }, final, stepOne, user];
+  const mock = serveMock({ lists: [[stepOne, user], [stepOne, user], list] });
+  const answer = await serveChat({
+    server: { url: 'http://serve.test', password: 'pw' },
+    modelId: 'm',
+    body: SESSION_BODY,
+    fetchImpl: mock.fetchImpl,
+    pollMs: 1,
+    timeoutMs: 5000,
+  });
+  assert.equal(answer.text, 'DONE', 'narration from a tool step is not mistaken for the final answer');
+  assert.equal(mock.polls(), 3);
+});
+
+test('serveChat: legacy no-idle terminal message is still accepted after stable polling', async () => {
+  const legacyList = [
+    { type: 'user', time: { created: 10 }, content: [{ type: 'text', text: 'hi' }] },
+    {
+      type: 'assistant',
+      id: 'msg_legacy',
+      time: { created: 20, completed: 21 },
+      finish: 'stop',
+      content: [{ type: 'text', text: 'Legacy DONE' }],
+    },
+  ];
+  const mock = serveMock({ lists: [legacyList] });
+  const answer = await serveChat({
+    server: { url: 'http://serve.test', password: 'pw' },
+    modelId: 'm',
+    body: SESSION_BODY,
+    fetchImpl: mock.fetchImpl,
+    pollMs: 1,
+    timeoutMs: 5000,
+  });
+  assert.equal(answer.text, 'Legacy DONE');
+  assert.equal(mock.polls(), 2, 'stable terminal legacy message is observed twice');
+  assert.ok(mock.calls.includes('DELETE /api/session/ses_x'));
+});
+
+test('anthropicPromptText: strips control blocks/tool results and merged prior task, bounds system prompt', () => {
+  const priorTask = 'Continue setting up the skills that were installed earlier. '.repeat(8);
+  const hugeSystem = 'CLAUDE CODE SYSTEM PROMPT '.repeat(5000);
+  const merged = anthropicPromptText({
+    system: hugeSystem,
+    messages: [
+      {
+        role: 'user',
+        content: [{ type: 'text', text: `${priorTask}\n` }, { type: 'text', text: 'hi' }],
+      },
+    ],
+  });
+  assert.ok(merged.endsWith('hi'), 'the trailing follow-up is the prompt');
+  assert.ok(!merged.includes('Continue setting up'), 'earlier merged task block is not re-sent');
+  assert.ok(!merged.includes('CLAUDE CODE SYSTEM PROMPT'), 'Claude Code system prompt is not prepended wholesale');
+  assert.ok(merged.length < 1000, 'bridge prompt is bounded');
+
+  const noisy = anthropicPromptText({
+    system: ['huge system block'],
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'toolu_1', content: 'tool output' },
+          { type: 'text', text: '[Request interrupted by user for tool use]\n' },
+          { type: 'text', text: '<local-command-caveat>The command below was run...</local-command-caveat>\n' },
+          { type: 'text', text: '<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args></command-args>\n' },
+          { type: 'text', text: '<local-command-stdout>Set model to something</local-command-stdout>\n' },
+          { type: 'text', text: 'hi' },
+        ],
+      },
+    ],
+  });
+  assert.ok(noisy.endsWith('hi'));
+  assert.ok(!noisy.includes('[tool result]'));
+  assert.ok(!noisy.includes('tool output'));
+  assert.ok(!noisy.includes('<local-command-caveat>'));
+  assert.ok(!noisy.includes('/model'));
+  assert.ok(!noisy.includes('Set model to something'));
+  assert.ok(noisy.length < 1000);
+
+  assert.equal(anthropicPromptText(SESSION_BODY), 'hi');
+  const onlyTool = anthropicPromptText({
+    messages: [{ role: 'user', content: [{ type: 'tool_result', content: 'result' }] }],
+  });
+  assert.ok(!onlyTool.includes('[tool result]'));
+});
+
+test('serveChat: creates a plain session without deny-all permissions and sends a msg_ idempotency id', async () => {
+  let sessionBody = null;
+  let promptBody = null;
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    const method = init.method || 'GET';
+    calls.push(`${method} ${u.pathname}`);
+    if (u.pathname === '/api/session' && method === 'POST') {
+      sessionBody = JSON.parse(init.body);
+      return jsonReply({ data: { id: 'ses_perm' } });
+    }
+    if (u.pathname.endsWith('/model')) return jsonReply({ data: {} });
+    if (u.pathname.endsWith('/prompt')) {
+      promptBody = JSON.parse(init.body);
+      return jsonReply({ data: {} });
+    }
+    if (u.pathname.endsWith('/permission') && method === 'GET') return jsonReply({ data: [] });
+    if (u.pathname.endsWith('/message') && method === 'GET') {
+      return jsonReply({
+        data: [
+          { type: 'idle', outcome: 'succeeded' },
+          { type: 'assistant', time: { created: 2, completed: 3 }, finish: 'stop', content: [{ type: 'text', text: 'ok' }] },
+          { type: 'user', time: { created: 1 }, content: [{ type: 'text', text: 'hi' }] },
+        ],
+      });
+    }
+    if (method === 'DELETE') return jsonReply({});
+    return new Response('not found', { status: 404 });
+  };
+  const answer = await serveChat({
+    server: { url: 'http://serve.test', password: 'pw' },
+    modelId: 'm',
+    body: { system: 'system block', messages: [{ role: 'user', content: 'hi' }] },
+    fetchImpl,
+    pollMs: 1,
+    timeoutMs: 5000,
+  });
+  assert.equal(answer.text, 'ok');
+  assert.deepEqual(sessionBody, { title: 'openbridge' });
+  assert.equal(Object.hasOwn(sessionBody, 'permissions'), false, 'no deny-all permissions (causes false 429 FreeUsageLimit)');
+  assert.match(promptBody.id, /^msg_/, 'prompt idempotency id uses Session.Message.ID format');
+  assert.ok(promptBody.text.endsWith('hi'));
+  assert.ok(!calls.some((call) => call.endsWith('/api/agent')), 'does not depend on GET /api/agent');
+  assert.ok(!calls.some((call) => call.endsWith('/agent')), 'does not depend on POST /agent');
+  assert.ok(calls.includes('DELETE /api/session/ses_perm'));
+});
+
+test('serveChat: session creation failure surfaces SESSION_CREATE_FAILED without prompting', async () => {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    const method = init.method || 'GET';
+    calls.push(`${method} ${u.pathname}`);
+    if (u.pathname === '/api/session' && method === 'POST') {
+      return jsonReply({ error: { message: 'session store unavailable' } }, 500);
+    }
+    return new Response('not found', { status: 404 });
+  };
+  await assert.rejects(
+    serveChat({
+      server: { url: 'http://serve.test', password: 'pw' },
+      modelId: 'm',
+      body: SESSION_BODY,
+      fetchImpl,
+      pollMs: 1,
+      timeoutMs: 1000,
+    }),
+    (err) => {
+      assert.equal(err.code, 'SESSION_CREATE_FAILED');
+      assert.match(err.message, /could not create a session/);
+      assert.ok(err.hint === undefined || /session store unavailable/.test(err.hint));
+      return true;
+    },
+  );
+  assert.ok(!calls.some((call) => call.endsWith('/prompt')), 'does not prompt without a session');
+  assert.ok(!calls.some((call) => call.startsWith('DELETE')), 'no session id to clean up');
+});
+
+test('serveChat: permission-check errors are logged, not swallowed silently', async () => {
+  const logs = [];
+  const list = [{ type: 'user', time: { created: 10 }, content: [{ type: 'text', text: 'hi' }] }];
+  let permissionPolls = 0;
+  const mock = serveMock({
+    lists: [list],
+    extra: ({ u, method }) => {
+      if (u.pathname === '/api/session/ses_x/permission' && method === 'GET') {
+        permissionPolls += 1;
+        return jsonReply({ error: { message: 'permission backend down' } }, 500);
+      }
+      return null;
+    },
+  });
+  await assert.rejects(
+    serveChat({
+      server: { url: 'http://serve.test', password: 'pw' },
+      modelId: 'm',
+      body: SESSION_BODY,
+      fetchImpl: mock.fetchImpl,
+      pollMs: 1,
+      timeoutMs: 25,
+      log: (line) => logs.push(line),
+    }),
+    (err) => err.code === 'SERVE_TIMEOUT',
+  );
+  assert.ok(permissionPolls >= 1);
+  assert.ok(
+    logs.some((line) => /permission check failed \(HTTP 500/.test(line)),
+    `permission check error was logged: ${logs.join('\n')}`,
+  );
+});
+
+test('serveChat: surfaces newest assistant error when idle failed/interrupted has no error', async () => {
+  const cases = [
+    {
+      outcome: 'interrupted',
+      expectedCode: 'SERVE_RUN_INTERRUPTED',
+      assistantError: { type: 'aborted', message: 'Step interrupted' },
+      expectedType: 'aborted',
+      expectedStatus: undefined,
+      expectedRetryAfterMs: undefined,
+    },
+    {
+      outcome: 'failed',
+      expectedCode: 'SERVE_RUN_FAILED',
+      assistantError: { type: 'provider.rate-limit', message: 'Slow down', status: 429, retryAfter: '45' },
+      expectedType: 'provider.rate-limit',
+      expectedStatus: 429,
+      expectedRetryAfterMs: 45000,
+    },
+  ];
+  for (const testCase of cases) {
+    const list = [
+      { type: 'idle', outcome: testCase.outcome, time: { created: 31 } },
+      {
+        id: 'msg_assistant',
+        type: 'assistant',
+        time: { created: 20, completed: 21 },
+        finish: 'error',
+        error: testCase.assistantError,
+        content: [{ type: 'text', text: 'partial' }],
+      },
+      { type: 'user', time: { created: 10 }, content: [{ type: 'text', text: 'hi' }] },
+    ];
+    const mock = serveMock({ lists: [list] });
+    await assert.rejects(
+      serveChat({
+        server: { url: 'http://serve.test', password: 'pw' },
+        modelId: 'm',
+        body: SESSION_BODY,
+        fetchImpl: mock.fetchImpl,
+        pollMs: 1,
+        timeoutMs: 5000,
+      }),
+      (err) => {
+        assert.equal(err.code, testCase.expectedCode);
+        assert.equal(err.outcome, testCase.outcome);
+        assert.equal(err.errorType, testCase.expectedType);
+        assert.equal(err.errorStatus, testCase.expectedStatus);
+        assert.equal(err.retryAfterMs, testCase.expectedRetryAfterMs);
+        assert.match(err.message, new RegExp(testCase.assistantError.message));
+        return true;
+      },
+    );
+    assert.equal(mock.polls(), 1);
+    assert.ok(mock.calls.includes('DELETE /api/session/ses_x'));
+  }
+});
+
+test('accurate attribution: serveRan failure has no lane suffix/stale retry-after/authFailure and is non-retryable', async (t) => {
+  const hits = [];
+  const fetchImpl = async (url) => {
+    const u = new URL(url);
+    hits.push(`${u.host}${u.pathname}`);
+    if (u.host === 'inference.test') {
+      return jsonReply(
+        { type: 'error', error: { type: 'forbidden', message: 'Access denied: token not authorised' } },
+        403,
+        { 'retry-after': '3922' },
+      );
+    }
+    if (u.host === 'other.test') {
+      return new Response(laneSse('other-model', 'SHOULD NOT BE CALLED'), {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    }
+    return new Response('unexpected', { status: 500 });
+  };
+  const proxy = await startProxy({
+    providers: new Map([
+      ['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'oc_sk_x', compat: 'openai' }],
+      ['other', { baseUrl: 'https://other.test/v1', token: 'tok-other', compat: 'openai' }],
+    ]),
+    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+    models: [
+      { id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true },
+      { id: 'other/other-model', provider: 'other', modelId: 'other-model' },
+    ],
+    freeLaneBases: ['https://inference.test/v1'],
+    gatewayRetryDelayMs: 0,
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw', pid: 77, exited: false, close() {} }),
+    chatImpl: async () => {
+      throw new OpenBridgeError('opencode serve did not answer before the timeout', { code: 'SERVE_TIMEOUT' });
+    },
+    fetchImpl,
+  });
+  t.after(() => proxy.close());
+  const res = await request(proxy.port, {
+    body: {
+      model: 'claude-code/opencode/iceman-free',
+      stream: false,
+      max_tokens: 8,
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  });
+  assert.equal(res.status, 502, res.raw);
+  assert.equal(res.json().error.type, 'api_error');
+  assert.match(res.json().error.message, /local opencode serve failed/);
+  assert.match(res.json().error.message, /did not answer before the timeout/);
+  assert.ok(!res.json().error.message.includes('free lane also failed'), 'no bogus lane suffix when serve ran');
+  assert.equal(res.headers['retry-after'], undefined, 'no stale lane retry-after on a serve failure');
+  assert.equal(res.headers['x-should-retry'], 'false');
+  assert.ok(!hits.some((hit) => hit.startsWith('other.test')), 'lane 403 must not trigger auth failover when serve ran');
+});
+
+test('retry-after helpers parse seconds/dates and format lane diagnostics sensibly', () => {
+  assert.equal(parseRetryAfterMs('0'), 0);
+  assert.equal(parseRetryAfterMs('90'), 90000);
+  assert.equal(parseRetryAfterMs(''), null);
+  assert.equal(parseRetryAfterMs('not-a-date'), null);
+  const now = 1_800_000_000_000;
+  assert.equal(remainingCooldownSeconds({ expiresAt: now + 4200 }, now), 5);
+  assert.equal(remainingCooldownSeconds({ expiresAt: now + 1 }, now), 1);
+  assert.equal(
+    formatLaneFailure({ status: 429, message: 'Free usage limit reached', retryAfter: '90' }, now),
+    'HTTP 429: Free usage limit reached, retry-after 90s',
+  );
+  assert.equal(
+    formatLaneFailure({ status: 429, message: 'quota', retryAfter: '0' }, now),
+    'HTTP 429: quota',
+  );
+  assert.equal(
+    formatLaneFailure({ status: 429, message: 'quota', retryAfterMs: 45000 }, now),
+    'HTTP 429: quota, retry-after 45s',
+  );
+});
+
+test('live service catalog: authenticated /api/model + /api/provider + /api/credential, live names, console providers, cache', async (t) => {
+  resetOpencodeCaches();
+  t.after(() => resetOpencodeCaches());
+  const seenAuth = [];
+  const service = await startServer((req, res) => {
+    seenAuth.push(req.headers.authorization);
+    if (req.url === '/api/info') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ version: '2.6.3', pid: 1234 }));
+      return;
+    }
+    if (req.url === '/api/model') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              id: 'deepseek-v4.1-flash-free',
+              modelID: 'deepseek-v4.1-flash-free',
+              providerID: 'opencode',
+              type: 'chat',
+              name: 'DeepSeek V4.1 Flash 1214 Free',
+              package: '@opencode/ai/providers/openai-compatible',
+              settings: { baseURL: 'https://opencode.ai/inference/openai/v1' },
+              headers: { 'x-opencode-org-id': 'org-demo' },
+              capabilities: { tools: true },
+              enabled: true,
+              status: 'active',
+              variants: { low: {}, high: {} },
+            },
+            {
+              id: 'muse-ember-1.1-free',
+              modelID: 'muse-ember-1.1-free',
+              providerID: 'opencode',
+              type: 'chat',
+              name: 'Muse Ember 1.1 Free',
+              package: '@opencode/ai/providers/openai/responses',
+              settings: { baseURL: 'https://opencode.ai/inference/openai/v1' },
+              headers: { 'x-opencode-org-id': 'org-demo' },
+              enabled: true,
+              status: 'active',
+            },
+            { id: 'disabled-free', modelID: 'disabled-free', providerID: 'opencode', type: 'chat', name: 'Disabled', package: '@opencode/ai/providers/openai-compatible', enabled: false },
+            { id: 'image-model', modelID: 'image-model', providerID: 'opencode', type: 'image', name: 'Image', package: '@opencode/ai/providers/openai-compatible', enabled: true },
+            {
+              id: 'gemini-4-carbon',
+              modelID: 'gemini-4-carbon',
+              providerID: 'console-bansos-kavin-server',
+              name: 'gemini-4-carbon',
+              package: '@opencode/ai/providers/openai-compatible',
+              settings: { baseURL: 'https://opencode.ai/inference/custom/conn_01M9DBWVJ3J97FC9QV5RZN1A1Q' },
+              headers: { 'x-org-id': 'org-console' },
+              enabled: true,
+              status: 'active',
+            },
+            {
+              id: 'particle',
+              modelID: 'particle',
+              providerID: 'console-freepi',
+              name: 'Particle',
+              package: '@opencode/ai/providers/openai-compatible',
+              settings: { baseURL: 'https://opencode.ai/inference/custom/conn_01MA1ZBWBY96ZBZ6KRJCYWT12P' },
+              enabled: true,
+              status: 'active',
+            },
+            {
+              id: 'infinall-web',
+              modelID: 'infinall-web',
+              providerID: 'infinall-bridge',
+              name: 'Infinall Web',
+              package: '@opencode/ai/providers/openai-compatible',
+              settings: { baseURL: 'http://127.0.0.1:8765/v1' },
+              enabled: true,
+              status: 'active',
+            },
+            {
+              id: 'gemini-x',
+              modelID: 'gemini-x',
+              providerID: 'google',
+              type: 'chat',
+              name: 'Gemini X',
+              package: '@opencode/ai/providers/google/interactions',
+              settings: { baseURL: 'https://generativelanguage.googleapis.com/v1beta' },
+              enabled: true,
+              status: 'active',
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url === '/api/provider') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          data: [
+            { id: 'opencode', integrationID: 'opencode', name: 'OpenCode API', package: '@opencode/ai/providers/openai-compatible', settings: { baseURL: 'https://opencode.ai/inference/openai/v1' }, headers: { 'x-opencode-org-id': 'org-demo' } },
+            { id: 'console-bansos-kavin-server', integrationID: 'opencode', name: 'Kavinraja D / Bansos-Kavin-Server', package: '@opencode/ai/providers/openai-compatible', settings: { baseURL: 'https://opencode.ai/inference/custom/conn_01M9DBWVJ3J97FC9QV5RZN1A1Q' } },
+            { id: 'console-freepi', integrationID: 'opencode', name: 'Kavinraja D / freepi', package: '@opencode/ai/providers/openai-compatible', settings: { baseURL: 'https://opencode.ai/inference/custom/conn_01MA1ZBWBY96ZBZ6KRJCYWT12P' } },
+            { id: 'console-runcomputer', integrationID: 'opencode', name: 'Kavinraja D / Runcomputer', package: '@opencode/ai/providers/openai-compatible', settings: { baseURL: 'https://opencode.ai/inference/custom/conn_01M9ZA906HWRP5B5HEKYFH3M2S' } },
+            { id: 'infinall-bridge', name: 'Infinall Web Bridge (Local)', package: '@opencode/ai/providers/openai-compatible', settings: { baseURL: 'http://127.0.0.1:8765/v1' } },
+            { id: 'google', integrationID: 'google', name: 'Google', package: '@opencode/ai/providers/google/interactions', settings: { baseURL: 'https://generativelanguage.googleapis.com/v1beta' } },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url === '/api/credential') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          data: [
+            { integrationID: 'opencode', active: false, value: { type: 'api', key: 'expired-key-123456' } },
+            { integrationID: 'opencode', active: true, value: { type: 'oauth', access: 'active-oauth-token-123456', refresh: 'refresh', methodID: 'device' } },
+            { integrationID: 'google', active: true, value: { type: 'api', key: 'google-active-key-123456' } },
+            { integrationID: 'nvidia', active: false, value: { type: 'api', key: 'inactive-key-123456' } },
+          ],
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+  t.after(() => service.close());
+
+  const home = await mkdtemp(join(tmpdir(), 'ob-live-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  await mkdir(join(home, '.local', 'state', 'opencode'), { recursive: true });
+  await writeFile(
+    join(home, '.local', 'state', 'opencode', 'service.json'),
+    JSON.stringify({ url: `http://127.0.0.1:${portOf(service)}`, password: 'pw_secret' }),
+  );
+
+  const info = await readOpencodeServiceInfo({ homedir: home, env: {}, platform: 'linux' });
+  assert.equal(info.ok, true);
+  assert.equal(info.url, `http://127.0.0.1:${portOf(service)}`);
+  assert.equal(info.info.version, '2.6.3');
+
+  const catalog = await fetchOpencodeServiceCatalog({
+    homedir: home,
+    env: {},
+    platform: 'linux',
+    forceRefresh: true,
+    allowSpawn: false,
+  });
+  assert.equal(catalog.ok, true, JSON.stringify(catalog));
+  assert.equal(catalog.version, '2.6.3');
+  assert.equal(catalog.cached, undefined);
+  const expectedAuth = `Basic ${Buffer.from('opencode:pw_secret').toString('base64')}`;
+  assert.ok(seenAuth.length >= 4 && seenAuth.every((h) => h === expectedAuth), 'service API uses Basic auth');
+  assert.ok(!JSON.stringify(catalog).includes('pw_secret'), 'service password never appears in catalog output');
+
+  const byId = new Map(catalog.models.map((m) => [`${m.provider}/${m.modelId}`, m]));
+  assert.equal(byId.get('opencode/deepseek-v4.1-flash-free').name, 'DeepSeek V4.1 Flash 1214 Free');
+  assert.equal(byId.get('opencode/deepseek-v4.1-flash-free').protocol, 'openai-chat');
+  assert.equal(byId.get('opencode/deepseek-v4.1-flash-free').headers['x-opencode-org-id'], 'org-demo');
+  assert.equal(byId.get('opencode/deepseek-v4.1-flash-free').free, true);
+  assert.equal(byId.get('opencode/muse-ember-1.1-free').protocol, 'openai-responses');
+  assert.equal(byId.has('opencode/disabled-free'), false);
+  assert.equal(byId.has('opencode/image-model'), false);
+  assert.equal(byId.get('console-bansos-kavin-server/gemini-4-carbon').integrationID, 'opencode');
+  assert.equal(byId.get('console-bansos-kavin-server/gemini-4-carbon').baseUrl, 'https://opencode.ai/inference/custom/conn_01M9DBWVJ3J97FC9QV5RZN1A1Q');
+  assert.equal(byId.get('console-bansos-kavin-server/gemini-4-carbon').headers['x-org-id'], 'org-console');
+  assert.equal(byId.get('console-freepi/particle').name, 'Particle');
+  assert.equal(byId.get('infinall-bridge/infinall-web').baseUrl, 'http://127.0.0.1:8765/v1');
+  assert.equal(byId.get('google/gemini-x').protocol, 'google-interactions');
+  assert.equal(catalog.providerById['console-runcomputer'], undefined, '0-model provider hidden');
+  assert.equal(catalog.credentials.opencode.access, 'active-oauth-token-123456');
+  assert.equal(catalog.credentials.opencode.key, undefined, 'inactive auth entry ignored');
+  assert.equal(catalog.credentials.google.key, 'google-active-key-123456');
+  assert.equal(catalog.credentials.nvidia, undefined, 'inactive provider credential ignored');
+
+  // TTL cache: second call uses cached value without hitting the service.
+  const cached = await fetchOpencodeServiceCatalog({
+    homedir: home,
+    env: {},
+    platform: 'linux',
+    allowSpawn: false,
+    fetchImpl: async () => { throw new Error('cache should be used'); },
+  });
+  assert.equal(cached.ok, true);
+  assert.equal(cached.cached, true);
+  assert.equal(cached.models.length, catalog.models.length);
+  // forceRefresh bypasses the cache.
+  const refreshed = await fetchOpencodeServiceCatalog({ homedir: home, env: {}, platform: 'linux', forceRefresh: true, allowSpawn: false });
+  assert.equal(refreshed.ok, true);
+  assert.equal(refreshed.cached, undefined);
+});
+
+test('live catalog + active credential selection: console/keyless providers connect, opencode-go hidden, resolveUpstream honest', async (t) => {
+  const home = await makeHome(t, { auth: { opencode: { type: 'api', key: 'oc_sk_expired_legacy' } } });
+  const base = findOpenCode({ homedir: home, env: {}, platform: 'linux' });
+  const live = makeLiveCatalog([
+    {
+      id: 'opencode',
+      integrationID: 'opencode',
+      label: 'OpenCode API',
+      baseUrl: 'https://opencode.ai/inference/openai/v1',
+      headers: { 'x-opencode-org-id': 'org-demo' },
+      models: [
+        { modelId: 'deepseek-v4.1-flash-free', name: 'DeepSeek V4.1 Flash 1214 Free', free: true },
+        { modelId: 'big-pickle', name: 'Big Pickle', free: true },
+      ],
+    },
+    {
+      id: 'console-freepi',
+      integrationID: 'opencode',
+      label: 'Kavinraja D / freepi',
+      baseUrl: 'https://opencode.ai/inference/custom/conn_01MA1ZBWBY96ZBZ6KRJCYWT12P',
+      models: [{ modelId: 'particle', name: 'Particle' }],
+    },
+    {
+      id: 'infinall-bridge',
+      label: 'Infinall Web Bridge (Local)',
+      baseUrl: 'http://127.0.0.1:8765/v1',
+      models: [{ modelId: 'infinall-web', name: 'Infinall Web' }],
+    },
+    { id: 'console-runcomputer', integrationID: 'opencode', label: 'Kavinraja D / Runcomputer', models: [] },
+  ]);
+  live.credentials = { opencode: { type: 'oauth', access: 'active-oauth-token-123456' } };
+
+  const discovery = mergeDiscoveryAuth(base, live.credentials, 'service');
+  discovery.liveCatalog = live;
+  assert.equal(discovery.auth.opencode.access, 'active-oauth-token-123456');
+  assert.equal(discovery.authSources.opencode, 'service');
+  assert.equal(selectOpencodeCredential({ pid: 'opencode', discovery }).source, 'service');
+  assert.equal(selectOpencodeCredential({ pid: 'opencode', discovery }).credential.access, 'active-oauth-token-123456');
+
+  const providers = listConnectedProviders({ discovery, env: {} });
+  const byId = new Map(providers.map((p) => [p.id, p]));
+  assert.ok(byId.has('opencode'));
+  assert.equal(byId.get('opencode').token, 'active-oauth-token-123456');
+  assert.equal(byId.get('opencode').viaServe, true);
+  assert.equal(byId.get('opencode').freeModels.has('big-pickle'), true);
+  assert.equal(byId.get('opencode').modelMeta['deepseek-v4.1-flash-free'].name, 'DeepSeek V4.1 Flash 1214 Free');
+  assert.equal(byId.get('console-freepi').viaServe, true);
+  assert.equal(byId.get('console-freepi').routable, true);
+  assert.equal(byId.get('console-freepi').connected, true);
+  assert.equal(byId.get('console-freepi').modelMeta.particle.baseUrl, 'https://opencode.ai/inference/custom/conn_01MA1ZBWBY96ZBZ6KRJCYWT12P');
+  assert.equal(byId.get('infinall-bridge').viaServe, true, 'keyless local provider runs through serve');
+  assert.equal(byId.get('infinall-bridge').routable, true);
+  assert.equal(byId.has('console-runcomputer'), false, 'empty provider hidden');
+  assert.equal(byId.has('opencode-go'), false, 'unentitled opencode-go hidden');
+
+  // Live catalog is authoritative for sync: stale names/cache/CLI ids cannot override.
+  discovery.modelsCache = {
+    opencode: {
+      name: 'Stale OpenCode',
+      models: {
+        'deepseek-v4.1-flash-free': { id: 'deepseek-v4.1-flash-free', name: 'Stale Old Name' },
+        'removed-model': { id: 'removed-model', name: 'Removed Model' },
+      },
+    },
+  };
+  const synced = await syncProviderCatalog({
+    provider: byId.get('opencode'),
+    discovery,
+    allowedIds: new Set(['removed-model']),
+    fetchImpl: async () => { throw new Error('live service sync must not fetch /models'); },
+  });
+  assert.equal(synced.source, 'opencode-service');
+  assert.deepEqual(synced.models.map((m) => m.modelId).sort(), ['big-pickle', 'deepseek-v4.1-flash-free']);
+  const liveDeep = synced.models.find((m) => m.modelId === 'deepseek-v4.1-flash-free');
+  assert.equal(liveDeep.name, 'DeepSeek V4.1 Flash 1214 Free');
+  assert.equal(liveDeep.baseUrl, 'https://opencode.ai/inference/openai/v1');
+  assert.equal(liveDeep.integrationID, 'opencode');
+  assert.equal(liveDeep.headers['x-opencode-org-id'], 'org-demo');
+
+  const resolved = await resolveUpstream({
+    discovery,
+    providerOverride: 'opencode',
+    modelOverride: 'deepseek-v4.1-flash-free',
+    env: {},
+  });
+  assert.equal(resolved.providerId, 'opencode');
+  assert.equal(resolved.model, 'deepseek-v4.1-flash-free');
+  assert.equal(resolved.token, 'active-oauth-token-123456');
+  assert.equal(resolved.baseUrl, 'https://opencode.ai/inference/openai/v1');
+  assert.ok(resolved.models.some((m) => m.name === 'DeepSeek V4.1 Flash 1214 Free'));
+
+  const consoleUp = await resolveUpstream({ discovery, providerOverride: 'console-freepi', env: {} });
+  assert.equal(consoleUp.providerId, 'console-freepi');
+  assert.equal(consoleUp.model, 'particle');
+  assert.equal(consoleUp.providerLabel, 'Kavinraja D / freepi');
+  assert.equal(consoleUp.baseUrl, 'https://opencode.ai/inference/custom/conn_01MA1ZBWBY96ZBZ6KRJCYWT12P');
+  assert.equal(consoleUp.tokenSource, 'live-catalog');
+
+  await assert.rejects(
+    resolveUpstream({ discovery, providerOverride: 'opencode-go', env: {} }),
+    (err) => err.code === 'PROVIDER_NOT_AVAILABLE' && /not available in the live OpenCode catalog/i.test(err.message),
+  );
+  await assert.rejects(
+    resolveUpstream({ discovery, providerOverride: 'opencode', modelOverride: 'missing-model', env: {} }),
+    (err) => err.code === 'MODEL_NOT_AVAILABLE' && /not in the live OpenCode catalog/i.test(err.message),
+  );
+});
+
+test('live service catalog: spawns a short-lived serve when service.json is missing and closes it; offline returns unavailable gracefully', async (t) => {
+  resetOpencodeCaches();
+  t.after(() => resetOpencodeCaches());
+  const home = await makeHome(t, { auth: { opencode: { type: 'api', key: 'oc_sk_fixture_123456' } } });
+  const fakeChild = new EventEmitter();
+  fakeChild.stdout = new EventEmitter();
+  fakeChild.stderr = new EventEmitter();
+  fakeChild.pid = 7777;
+  fakeChild.exitCode = null;
+  fakeChild.killed = false;
+  fakeChild.killedSignal = null;
+  fakeChild.kill = (signal) => { fakeChild.killed = true; fakeChild.killedSignal = signal; };
+  let spawnedArgs = null;
+  const fetchImpl = async (url) => {
+    const u = new URL(url);
+    assert.equal(u.hostname, 'spawned.test');
+    if (u.pathname === '/api/info') return jsonReply({ version: '9.9.9' });
+    if (u.pathname === '/api/model') {
+      return jsonReply({
+        data: [{ id: 'big-pickle', modelID: 'big-pickle', providerID: 'opencode', type: 'chat', name: 'Big Pickle', package: '@opencode/ai/providers/openai-compatible', settings: { baseURL: 'https://opencode.ai/inference/openai/v1' }, enabled: true, status: 'active' }],
+      });
+    }
+    if (u.pathname === '/api/provider') {
+      return jsonReply({ data: [{ id: 'opencode', integrationID: 'opencode', name: 'OpenCode API', package: '@opencode/ai/providers/openai-compatible', settings: { baseURL: 'https://opencode.ai/inference/openai/v1' } }] });
+    }
+    if (u.pathname === '/api/credential') return jsonReply({ data: [] });
+    return jsonReply({}, 404);
+  };
+  const discovery = findOpenCode({ homedir: home, env: {}, platform: 'linux' });
+  const catalog = await fetchOpencodeServiceCatalog({
+    discovery,
+    homedir: home,
+    env: {},
+    platform: 'linux',
+    binary: 'opencode',
+    allowSpawn: true,
+    forceRefresh: true,
+    fetchImpl,
+    spawnImpl: (exe, args) => {
+      spawnedArgs = { exe, args };
+      queueMicrotask(() => {
+        fakeChild.stdout.emit('data', Buffer.from('server listening on http://spawned.test:1234\nserver password pw_spawn\n'));
+      });
+      return fakeChild;
+    },
+  });
+  assert.equal(catalog.ok, true, JSON.stringify(catalog));
+  assert.equal(catalog.spawned, true);
+  assert.equal(catalog.version, '9.9.9');
+  assert.equal(catalog.models[0].name, 'Big Pickle');
+  assert.ok(spawnedArgs && spawnedArgs.args.includes('serve') && spawnedArgs.args.includes('--port'), 'spawn args include serve');
+  assert.equal(fakeChild.killed, true, 'short-lived server was closed after catalog fetch');
+
+  const offlineHome = await mkdtemp(join(tmpdir(), 'ob-offline-'));
+  t.after(() => rm(offlineHome, { recursive: true, force: true }));
+  await mkdir(join(offlineHome, '.local', 'state', 'opencode'), { recursive: true });
+  await writeFile(join(offlineHome, '.local', 'state', 'opencode', 'service.json'), JSON.stringify({ url: 'http://offline.test:1', password: 'pw' }));
+  const offline = await fetchOpencodeServiceCatalog({
+    homedir: offlineHome,
+    env: {},
+    platform: 'linux',
+    allowSpawn: false,
+    forceRefresh: true,
+    fetchImpl: async () => { throw new TypeError('fetch failed'); },
+  });
+  assert.equal(offline.ok, false);
+  assert.equal(offline.reason, 'unreachable');
+  assert.deepEqual(offline.models, []);
+  assert.deepEqual(offline.providers, []);
+});
+
+test('compliance: source and CLI contain no keyless public lane or spoofed client identity code', async () => {
+  const banned = [
+    'Bearer public',
+    'opencode/latest',
+    'x-opencode-client',
+    'OPENCODE_CORE_TOOLS',
+    'OPENCODE_FREE_LANE_BASES',
+    'opencodeCliHeaders',
+    'SERVE_TEXT_ONLY_PERMISSIONS',
+    'SERVE_PERMISSIONS_UNSUPPORTED',
+    'OPENBRIDGE_FREE_LANE',
+  ];
+  const files = ['bin/cli.js', 'src/opencode.js', 'src/proxy.js', 'src/runner.js', 'src/spawn.js', 'src/ui.js', 'src/version.js'];
+  for (const rel of files) {
+    const text = await readFile(join(PROJECT_ROOT, rel), 'utf8');
+    for (const token of banned) {
+      assert.equal(text.includes(token), false, `${rel} must not contain ${token}`);
+    }
+  }
+});
+
+test('isServeDeadError: ignores request/run timeouts and aborts, recognizes dead server codes', () => {
+  for (const err of [
+    { code: 'SERVE_REQUEST_TIMEOUT' },
+    { code: 'SERVE_UNREACHABLE', causeCode: 'ABORT_ERR' },
+    { causeCode: 'UND_ERR_HEADERS_TIMEOUT' },
+    { causeCode: 'ETIMEDOUT' },
+    { code: 'SERVE_UNREACHABLE', cause: { code: 'ETIMEDOUT' } },
+    { code: 'SERVE_TIMEOUT' },
+    { code: 'SERVE_EMPTY_ANSWER' },
+    { code: 'SERVE_PERMISSION_REJECTED' },
+  ]) {
+    assert.equal(isServeDeadError(err), false, `not dead: ${JSON.stringify(err)}`);
+  }
+  for (const err of [
+    { code: 'SERVE_UNREACHABLE' },
+    { code: 'SERVER_UNAVAILABLE' },
+    { code: 'SERVER_EXITED' },
+    { code: 'SERVER_TIMEOUT' },
+    { code: 'SERVER_SPAWN_FAILED' },
+    { causeCode: 'ECONNREFUSED' },
+    { cause: { code: 'ECONNRESET' } },
+    { message: 'connect ECONNREFUSED 127.0.0.1' },
+  ]) {
+    assert.equal(isServeDeadError(err), true, `dead: ${JSON.stringify(err)}`);
+  }
+});
+

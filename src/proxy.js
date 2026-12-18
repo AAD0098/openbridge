@@ -9,16 +9,14 @@
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import {
-  OPENCODE_CORE_TOOLS,
-  OPENCODE_FREE_LANE_BASES,
-  detectOpencodeCliVersion,
+  formatQuotaResetText,
+  isDirectlyCallableProtocol,
   isFreeOpencodeModel,
-  newOpencodeRequestId,
-  newOpencodeSessionId,
+  modelProtocolFromPackage,
   normalizeServedModel,
-  opencodeCliHeaders,
   readSessionModel,
   rememberSessionModel,
+  sanitizeQuotaDetail,
   serveChat,
   startOpencodeServer,
   userAgent,
@@ -1043,8 +1041,9 @@ const HOP_BY_HOP = new Set([
   'trailer',
 ]);
 
-async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, res, fetchImpl, log, authScheme = 'bearer' }) {
+async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, res, fetchImpl, log, authScheme = 'bearer', extraHeaders = {} }) {
   const headers = {
+    ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}),
     'content-type': 'application/json',
     accept: 'text/event-stream, application/json',
     'user-agent': userAgent(),
@@ -1101,12 +1100,21 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
     timeout.settled();
     const parsed = safeParseJson(text);
     const message = parsed?.error?.message || parsed?.message || text.slice(0, 300) || up.statusText;
+    const quotaRefusal = isHardFreeQuotaFailure({
+      type: parsed?.error?.type || parsed?.type,
+      message,
+    });
+    const retryAfter = up.headers && typeof up.headers.get === 'function' ? up.headers.get('retry-after') : null;
+    const nativeHeaders = {};
+    if (retryAfter && (up.status === 429 || quotaRefusal)) nativeHeaders['retry-after'] = retryAfter;
+    if (quotaRefusal) nativeHeaders['x-should-retry'] = 'false';
     return {
       ok: false,
       status: up.status,
       type: statusToErrorType(up.status),
       message: withFreeTierHint(message, text),
-      authFailure: up.status === 401 || up.status === 403,
+      headers: Object.keys(nativeHeaders).length ? nativeHeaders : undefined,
+      authFailure: (up.status === 401 || up.status === 403) && !quotaRefusal,
     };
   }
 
@@ -1155,12 +1163,12 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
 const JSON_HDR = { 'content-type': 'application/json' };
 const SSE_HDR = { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' };
 
-function sendAnthropicError(res, status, type, message) {
+function sendAnthropicError(res, status, type, message, extraHeaders = null) {
   if (res.headersSent) {
     res.end();
     return;
   }
-  res.writeHead(status, JSON_HDR);
+  res.writeHead(status, extraHeaders ? { ...JSON_HDR, ...extraHeaders } : JSON_HDR);
   res.end(JSON.stringify({ type: 'error', error: { type, message } }));
 }
 
@@ -1175,10 +1183,11 @@ function statusToErrorType(status) {
 }
 
 function withFreeTierHint(message, rawText) {
-  if (/freetiererror|free tier|only be used from within opencode/i.test(rawText || message || '')) {
+  if (/temporarily rate-limited/i.test(message || '')) return message;
+  if (/freetiererror|free tier|free\s*usage|freeusage|quotaexceeded|quota exceeded|only be used from within opencode/i.test(rawText || message || '')) {
     return (
       message +
-      ' (OpenCode Zen restricts its free tier; try a paid Zen/Go model with --model, or run the model inside OpenCode itself)'
+      ' (OpenCode free tier temporarily rate-limited; try another live free model or a connected provider via /model)'
     );
   }
   return message;
@@ -1297,22 +1306,8 @@ async function handleRequest(req, res, opts, log) {
 }
 
 // ---------------------------------------------------------------------------
-// Free-tier lane: keyless public path + local `opencode serve` fallback
+// Local `opencode serve` lane for OpenCode-managed providers
 // ---------------------------------------------------------------------------
-
-/** Merge OpenCode's core tools into the forwarded tools (by name). */
-export function mergeOpencodeCoreTools(tools) {
-  const out = Array.isArray(tools) ? [...tools] : [];
-  const names = new Set(out.map((t) => t && t.function && t.function.name).filter(Boolean));
-  for (const t of OPENCODE_CORE_TOOLS) {
-    if (names.has(t.name)) continue;
-    out.push({
-      type: 'function',
-      function: { name: t.name, description: t.description, parameters: t.input_schema },
-    });
-  }
-  return out;
-}
 
 /** Fold an SSE chat-completion stream into one OpenAI-shaped response. */
 export function collectSseToOpenai(rawText) {
@@ -1385,7 +1380,7 @@ export function collectSseToOpenai(rawText) {
  * Free models never see the personal `oc_sk_...` key: they go to the keyless
  * public lane with the CLI fingerprint, `stream: true`, and OpenCode's core
  * tools. Paid/config models try the personal key first and fall back to the
- * keyless lane on 401/403. When the lane is unavailable (401/403/429 for a free
+ * fallback route on 401/403. When serve is unavailable (401/403/429 for a free
  * model) the request is transparently bridged through a local
  * `opencode serve` instance.
  *
@@ -1393,6 +1388,131 @@ export function collectSseToOpenai(rawText) {
  */
 const GATEWAY_BUSY = new Set([502, 503, 504]);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Only *explicit* free-tier / quota refusals. A generic "free tier" mention in
+// an unrelated 403 must not suppress credential failover or error masking.
+const HARD_QUOTA_RE =
+  /freeusage|free usage limit|quotaexceeded|quota exceeded|only be used from within opencode/i;
+
+/** Parse a `Retry-After` value (delta seconds or HTTP date) into milliseconds. */
+export function parseRetryAfterMs(value) {
+  if (value === null || value === undefined) return null;
+  const text = String(value).trim();
+  if (!text) return null;
+  if (/^-?\d+(\.\d+)?$/.test(text)) {
+    const seconds = Number(text);
+    return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : null;
+  }
+  const at = Date.parse(text);
+  if (!Number.isFinite(at)) return null;
+  const delta = at - Date.now();
+  return delta > 0 ? delta : 0;
+}
+
+/** Whole seconds still left in a timestamped entry (at least 1). */
+export function remainingCooldownSeconds(entry, now = Date.now()) {
+  return Math.max(1, Math.ceil((entry.expiresAt - now) / 1000));
+}
+
+/** Serve failures that mean the run itself was attempted (not a start failure). */
+const SERVE_RUN_FAILURE_CODES = new Set([
+  'SERVE_TIMEOUT',
+  'SERVE_REQUEST_TIMEOUT',
+  'SERVE_RUN_FAILED',
+  'SERVE_RUN_INTERRUPTED',
+  'SERVE_EMPTY_ANSWER',
+  'SERVE_PERMISSION_REJECTED',
+  'PROMPT_FAILED',
+]);
+
+/** Is this failure an explicit free-tier / quota refusal? */
+function isHardFreeQuotaFailure(failure) {
+  if (!failure) return false;
+  return HARD_QUOTA_RE.test(`${failure.type || ''} ${failure.message || ''}`);
+}
+
+/** Is this failure a quota/rate-limit refusal worth surfacing as 429? */
+function isQuotaFailure(failure) {
+  if (!failure) return false;
+  if (failure.status === 429) return true;
+  return isHardFreeQuotaFailure(failure);
+}
+
+function retryAfterSecondsFromFailure(last, now = Date.now()) {
+  if (!last) return null;
+  if (Number.isFinite(last.retryAfterMs) && last.retryAfterMs > 0) {
+    return Math.max(1, Math.ceil(last.retryAfterMs / 1000));
+  }
+  if (last.retryAfter === null || last.retryAfter === undefined || last.retryAfter === '') return null;
+  const parsed = parseRetryAfterMs(last.retryAfter);
+  if (parsed === null || parsed === 0) return null;
+  return Math.max(1, Math.ceil(parsed / 1000));
+}
+
+/** Human-readable, lane-labeled summary of one upstream failure. */
+export function formatLaneFailure(last, now = Date.now()) {
+  if (!last) return 'no response';
+  const message = last.message || 'no response';
+  const statusPart = last.status ? `HTTP ${last.status}: ` : '';
+  const retrySeconds = retryAfterSecondsFromFailure(last, now);
+  const retry = retrySeconds ? `, retry-after ${retrySeconds}s` : '';
+  return `${statusPart}${message}${retry}`;
+}
+
+const SERVE_DEAD_CAUSE_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ECONNABORTED',
+  'EPIPE',
+  'ENOTFOUND',
+  'EHOSTUNREACH',
+  'EAI_AGAIN',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
+]);
+// Request/response timeouts and caller aborts do not prove the server process
+// is dead; respawning on them causes duplicate work and masks the real failure.
+const SERVE_NON_DEAD_CAUSE_CODES = new Set(['ETIMEDOUT', 'UND_ERR_HEADERS_TIMEOUT', 'ABORT_ERR']);
+
+/** Could this serveChat() failure mean the local `opencode serve` process is dead/unreachable? */
+export function isServeDeadError(err) {
+  if (!err) return false;
+  if (err.code === 'SERVE_REQUEST_TIMEOUT' || err.code === 'SERVE_CANCELLED') return false;
+  const causeCode = err.causeCode || (err.cause && err.cause.code) || null;
+  if (causeCode && SERVE_NON_DEAD_CAUSE_CODES.has(causeCode)) return false;
+  if (
+    err.code === 'SERVE_UNREACHABLE' ||
+    err.code === 'SERVER_UNAVAILABLE' ||
+    err.code === 'SERVER_EXITED' ||
+    err.code === 'SERVER_TIMEOUT' ||
+    err.code === 'SERVER_SPAWN_FAILED'
+  ) {
+    return true;
+  }
+  if (causeCode && SERVE_DEAD_CAUSE_CODES.has(causeCode)) return true;
+  return /fetch failed|ECONNREFUSED|ECONNRESET|EPIPE/i.test(String(err.message || ''));
+}
+
+/** Diagnostic suffix for logs: child pid/exit/stderr tail plus full fetch cause. */
+function describeServeFailure(server, err) {
+  const bits = [];
+  if (server && server.pid !== undefined && server.pid !== null) bits.push(`pid ${server.pid}`);
+  if (server && server.exited) {
+    const code = server.exitCode !== null && server.exitCode !== undefined ? ` code ${server.exitCode}` : '';
+    const sig = server.exitSignal ? ` signal ${server.exitSignal}` : '';
+    bits.push(`exited${code}${sig}`);
+  }
+  if (err) {
+    const cause = err.cause;
+    const causeCode = err.causeCode || (cause && cause.code);
+    const causeMsg = cause && cause.message;
+    const causeText = [causeCode, causeMsg && causeMsg !== causeCode ? causeMsg : ''].filter(Boolean).join(': ');
+    if (causeText) bits.push(`cause ${causeText}`);
+  }
+  const tail = server && server.stderrTail ? String(server.stderrTail).trim().split(/\r?\n/).slice(-5).join(' | ') : '';
+  if (tail) bits.push(`stderr: ${tail}`);
+  return bits.length ? ` [${bits.join('; ')}]` : '';
+}
 
 /** Strip leaked reasoning wrappers from a buffered OpenAI-shaped response. */
 function sanitizeOpenaiLike(json) {
@@ -1421,30 +1541,53 @@ function isCredentialRejected(status) {
   return status === 401 || status === 403;
 }
 
-/**
- * The provider's personal OpenCode credential should never be tried for a
- * free/OpenCode model when it is a workspace/zen key: free models must use
- * the keyless lane (`Bearer public`). Custom OpenAI-compatible providers may
- * reuse a provider id with their own token (tests / private gateways), so
- * those keep their token.
- */
-function usesPublicOpencodeLane(providerId, provider, modelId, opts) {
-  if (!provider || routeIsFreeOpencode(providerId, modelId, provider)) return true;
-  const onOpencodeHost = (() => {
-    try {
-      return /(^|\.)opencode\.ai$/i.test(new URL(provider.baseUrl).hostname);
-    } catch {
-      return false;
-    }
-  })();
-  return provider.freeLane === true || (providerId === 'opencode' && onOpencodeHost) || /^oc_sk_|^wrk_/i.test(String(provider.token || ''));
+function routeIsFreeOpencode(providerId, modelId, provider) {
+  const providerIsOpencode = providerId === 'opencode' || provider?.integrationID === 'opencode' || /^console-/.test(providerId || '');
+  if (!providerIsOpencode) return false;
+  const listedFree = provider?.freeModels && typeof provider.freeModels.has === 'function' && provider.freeModels.has(modelId);
+  return isFreeOpencodeModel(modelId, { free: Boolean(listedFree) });
 }
 
-function routeIsFreeOpencode(providerId, modelId, provider) {
-  if (providerId !== 'opencode' && provider?.freeLane !== true) return false;
-  return isFreeOpencodeModel(modelId, {
-    free: provider?.freeModels ? provider.freeModels.has(modelId) : false,
-  });
+function modelMetaFor(provider, modelId) {
+  const meta = provider && provider.modelMeta && typeof provider.modelMeta === 'object' ? provider.modelMeta[modelId] : null;
+  if (meta && typeof meta === 'object') return meta;
+  if (provider && Array.isArray(provider.liveModels)) {
+    const hit = provider.liveModels.find((m) => m && m.modelId === modelId);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function providerBaseUrlFor(provider, modelId) {
+  const meta = modelMetaFor(provider, modelId);
+  return String((meta && meta.baseUrl) || provider?.baseUrl || '').replace(/\/+$/, '');
+}
+
+function explicitRouteProtocol(provider, modelId) {
+  const meta = modelMetaFor(provider, modelId);
+  if (meta && meta.protocol) return meta.protocol;
+  if (meta && meta.package) return modelProtocolFromPackage(meta.package);
+  if (provider && provider.protocol && provider.protocol !== 'serve') return provider.protocol;
+  if (provider && provider.package) return modelProtocolFromPackage(provider.package);
+  return null;
+}
+
+function providerProtocolFor(provider, modelId) {
+  const explicit = explicitRouteProtocol(provider, modelId);
+  if (explicit) return explicit;
+  return provider?.compat === 'anthropic' ? 'anthropic-messages' : 'openai-chat';
+}
+
+function providerExtraHeaders(provider, modelId) {
+  const meta = modelMetaFor(provider, modelId);
+  const out = {};
+  for (const map of [provider?.headers, meta?.headers]) {
+    if (!map || typeof map !== 'object' || Array.isArray(map)) continue;
+    for (const [k, v] of Object.entries(map)) {
+      if (typeof v === 'string' && !/^(authorization|x-api-key|cookie)$/i.test(k)) out[k] = v;
+    }
+  }
+  return out;
 }
 
 /**
@@ -1466,86 +1609,85 @@ async function attemptRoute({
 }) {
   const { fetchImpl } = opts;
   const target = route.modelId;
-  const nativeCapable = provider.nativeAnthropic === true || provider.compat === 'anthropic';
-  const useNative = nativeCapable && modelFamily(target) === 'anthropic' && !opts.forceTranslation;
+  const protocol = providerProtocolFor(provider, target);
+  const usesServe =
+    provider.viaServe === true ||
+    provider.integrationID === 'opencode' ||
+    route.provider === 'opencode' ||
+    route.provider === 'opencode-go' ||
+    /^console-/.test(route.provider || '');
 
-  if (useNative) {
-    const outcome = await relayAnthropicNative({
-      body,
-      targetModel: target,
-      baseUrl: provider.baseUrl,
-      token: provider.token,
-      req,
-      res,
-      fetchImpl,
-      log,
-      authScheme: provider.authScheme || 'bearer',
-    });
-    if (outcome && outcome.ok) return outcome;
-    return outcome || { ok: false, status: 502, type: 'api_error', message: 'native passthrough failed' };
-  }
-
-  const openaiBody = anthropicToOpenai(body, { model: target, haikuModel: target });
-  const free = routeIsFreeOpencode(route.provider, route.modelId, provider);
-  const publicLane = usesPublicOpencodeLane(route.provider, provider, target, opts);
-  const freeLaneEnabled = process.env.OPENBRIDGE_FREE_LANE !== '0';
-  const onOpencodeHost = (() => {
-    try {
-      return /(^|\.)opencode\.ai$/i.test(new URL(provider.baseUrl).hostname);
-    } catch {
-      return false;
-    }
-  })();
-  const laneEligible = publicLane && freeLaneEnabled && (provider.freeLane === true || route.provider === 'opencode' || onOpencodeHost || free);
-
-  if (laneEligible) {
-    const outcome = await handleOpencodeLane({
+  if (usesServe) {
+    const outcome = await handleServeLane({
       res,
       body,
-      openaiBody,
       route,
       provider,
       opts,
       log,
       requestedModel,
       writeEvent,
-      free,
-      publicLane,
       isBackground,
       sessionId,
     });
     if (outcome && outcome.ok) return outcome;
-    return outcome || { ok: false, status: 502, type: 'api_error', message: 'opencode lane failed' };
+    return outcome || { ok: false, status: 502, type: 'api_error', message: 'OpenBridge: opencode serve lane failed' };
   }
 
+  const baseUrl = providerBaseUrlFor(provider, target);
+  if (!isDirectlyCallableProtocol(protocol)) {
+    return {
+      ok: false,
+      status: 400,
+      type: 'invalid_request_error',
+      message: `OpenBridge: ${route.provider}/${target} uses ${protocol || 'an unsupported protocol'}, which OpenBridge cannot call directly. Run it inside OpenCode or pick another model with /model.`,
+      authFailure: false,
+    };
+  }
+
+  const extraHeaders = providerExtraHeaders(provider, target);
+  const nativeCapable = provider.nativeAnthropic === true || provider.compat === 'anthropic';
+  const explicitProtocol = explicitRouteProtocol(provider, target);
+  const useNative =
+    nativeCapable &&
+    (explicitProtocol === 'anthropic-messages' || modelFamily(target) === 'anthropic') &&
+    !opts.forceTranslation;
+
+  if (useNative) {
+    const outcome = await relayAnthropicNative({
+      body,
+      targetModel: target,
+      baseUrl,
+      token: provider.token,
+      req,
+      res,
+      fetchImpl,
+      log,
+      authScheme: provider.authScheme || 'bearer',
+      extraHeaders,
+    });
+    if (outcome && outcome.ok) return outcome;
+    return outcome || { ok: false, status: 502, type: 'api_error', message: 'native passthrough failed' };
+  }
+
+  const openaiBody = anthropicToOpenai(body, { model: target, haikuModel: target });
   const authScheme = provider.authScheme || 'bearer';
   const upstreamAuthHeaders =
     authScheme === 'x-api-key'
       ? { 'x-api-key': provider.token, 'anthropic-version': '2023-06-01' }
       : { authorization: `Bearer ${provider.token}` };
 
-  // The OpenCode Go gateway requires the CLI's session headers to route
-  // requests; without x-opencode-session it rejects them with HTTP 400.
-  const gatewayHeaders =
-    route.provider === 'opencode-go'
-      ? opencodeCliHeaders({
-          version: detectOpencodeCliVersion({ binary: opts.opencodeBinary }),
-          sessionId: sessionAffinityId(opts, '__goSessionIds', sessionId),
-          requestId: newOpencodeRequestId(),
-        })
-      : {};
-
   const timeout = upstreamTimeout();
   let up;
   try {
-    up = await fetchImpl(`${provider.baseUrl}/chat/completions`, {
+    up = await fetchImpl(`${baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
+        ...extraHeaders,
         ...upstreamAuthHeaders,
         'content-type': 'application/json',
         accept: openaiBody.stream ? 'text/event-stream' : 'application/json',
         'user-agent': userAgent(),
-        ...gatewayHeaders,
       },
       body: JSON.stringify(openaiBody),
       signal: timeout.signal,
@@ -1557,7 +1699,7 @@ async function attemptRoute({
       ok: false,
       status: 502,
       type: 'api_error',
-      message: `OpenBridge could not reach ${route.provider} (${provider.baseUrl}): ${err.message}`,
+      message: `OpenBridge could not reach ${route.provider} (${baseUrl}): ${err.message}`,
       authFailure: false,
     };
   }
@@ -1567,36 +1709,44 @@ async function attemptRoute({
     timeout.settled();
     const parsed = safeParseJson(text);
     const message = parsed?.error?.message || parsed?.message || text.slice(0, 300) || up.statusText;
+    const quotaRefusal = isHardFreeQuotaFailure({
+      type: parsed?.error?.type || parsed?.type,
+      message,
+    });
+    const retryAfter = up.headers && typeof up.headers.get === 'function' ? up.headers.get('retry-after') : null;
+    const quotaHeaders = {};
+    if (retryAfter && (up.status === 429 || quotaRefusal)) quotaHeaders['retry-after'] = retryAfter;
+    if (quotaRefusal) quotaHeaders['x-should-retry'] = 'false';
+    const effectiveStatus = quotaRefusal && up.status !== 429 ? 429 : up.status;
     log(`[openbridge] ${route.provider} upstream ${up.status}: ${message}`);
     return {
       ok: false,
-      status: up.status,
-      type: statusToErrorType(up.status),
+      status: effectiveStatus,
+      type: effectiveStatus === 429 ? 'rate_limit_error' : statusToErrorType(up.status),
       message: withFreeTierHint(message, text),
-      authFailure: isCredentialRejected(up.status),
+      headers: Object.keys(quotaHeaders).length ? quotaHeaders : undefined,
+      authFailure: isCredentialRejected(up.status) && !quotaRefusal,
     };
   }
 
   if (openaiBody.stream) {
-    res.writeHead(200, SSE_HDR);
-    try {
-      if (!up.body) {
-        // Some compatible servers answer 200 without a body; treat as JSON.
-        const text = await up.text();
-        const json = safeParseJson(text);
-        if (json) bridgeNonStreamIntoSse(json, requestedModel, writeEvent);
-      } else {
-        await bridgeOpenaiStreamToAnthropic(up.body, writeEvent, log);
-      }
-    } catch (err) {
-      log(`[openbridge] stream bridge failed: ${err.message}`);
-      writeEvent('error', { type: 'error', error: { type: 'api_error', message: `Upstream stream error: ${err.message}` } });
-      writeEvent('message_stop', { type: 'message_stop' });
-    }
+    const served = await writeLaneResponse({
+      res,
+      up,
+      requestedModel,
+      writeEvent,
+      log,
+      wantsStream: true,
+      sanitizeThink: false,
+      bufferForBackground: isBackground,
+    });
     timeout.settled(); // response fully consumed — no pending timer at exit
-    if (res.writableEnded) return { ok: true };
-    if (typeof writeEvent.drain === 'function') await writeEvent.drain();
-    await endResponse(res);
+    if (served && served.truncated) {
+      if (served.buffered || isBackground) {
+        return await recoverTruncatedBuffered({ res, body, route, opts, log, requestedModel, writeEvent });
+      }
+      return await recoverTruncatedStream({ res, body, route, opts, log, writeEvent, nextIndex: served.nextIndex });
+    }
     return { ok: true };
   }
 
@@ -1679,162 +1829,115 @@ function pickFreeOpencodeModel(catalog, providers, fallbackModel = null) {
   return 'big-pickle';
 }
 
-async function handleOpencodeLane({ res, body, openaiBody, route, provider, opts, log, requestedModel, writeEvent, free, publicLane, isBackground, sessionId: claudeSessionId = null }) {
+async function handleServeLane({ res, body, route, provider, opts, log, requestedModel, writeEvent, isBackground = false }) {
+  const chatImpl = typeof opts.chatImpl === 'function' ? opts.chatImpl : serveChat;
   const { fetchImpl } = opts;
-  const wantsStream = body.stream !== false;
-  const sessionId = sessionAffinityId(opts, '__freeSessionIds', claudeSessionId);
-  const version = detectOpencodeCliVersion({ binary: opts.opencodeBinary });
-
-  const payload = { ...openaiBody, stream: true }; // the free lane only streams
-  if (free) {
-    const tools = mergeOpencodeCoreTools(payload.tools);
-    if (tools.length) payload.tools = tools;
-  }
-
-  // Ordered attempts: free -> public lane only; paid -> personal key, then
-  // the keyless lane (the documented 401/403 retry). Any personal key that
-  // returns 401 is immediately treated as expired and the keyless lane is
-  // attempted with `Authorization: Bearer public`.
-  const laneBases = Array.isArray(opts.freeLaneBases) && opts.freeLaneBases.length ? opts.freeLaneBases : OPENCODE_FREE_LANE_BASES;
-  const retryDelayMs = typeof opts.gatewayRetryDelayMs === 'number' ? opts.gatewayRetryDelayMs : 400;
-  const keylessPlans = laneBases.map((base) => ({ base, keyless: true }));
-  const explicitLanes = Array.isArray(opts.freeLaneBases) && opts.freeLaneBases.length > 0;
-  const onOpencodeHost = (() => {
-    try {
-      return /(^|\.)opencode\.ai$/i.test(new URL(provider.baseUrl).hostname);
-    } catch {
-      return false;
-    }
-  })();
-  // Free models use the keyless public lane only on the real OpenCode host or
-  // when the caller opted in with freeLaneBases. A custom/private gateway (or a
-  // test double) keeps its own base URL; its free models are simply free there.
-  // Paid models always try their own credential first, then fall back keyless.
-  const useKeylessOnly = free && (explicitLanes || onOpencodeHost);
-  const plans = useKeylessOnly
-    ? keylessPlans
-    : [{ base: provider.baseUrl, keyless: false }, ...(free ? [] : keylessPlans)];
-
-  let last = null;
-  const timeout = upstreamTimeout();
-  for (const plan of plans) {
-    const headers = {
-      'content-type': 'application/json',
-      accept: 'text/event-stream',
-      ...opencodeCliHeaders({ version, sessionId, requestId: newOpencodeRequestId() }),
-      authorization: plan.keyless ? 'Bearer public' : `Bearer ${provider.token}`,
+  const wantsStream = body.stream === true;
+  if (typeof opts.ensureServe !== 'function') {
+    return {
+      ok: false,
+      status: 502,
+      type: 'api_error',
+      message:
+        'OpenBridge: local opencode serve is not available for this provider. Start OpenCode or pick another model with /model.',
+      headers: { 'x-should-retry': 'false' },
+      authFailure: false,
+      serveFailed: true,
     };
-    let up;
-    try {
-      up = await fetchImpl(`${plan.base}/chat/completions`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(payload),
-        signal: timeout.signal,
-      });
-    } catch (err) {
-      timeout.settled();
-      log(`[openbridge] free-lane fetch failed (${plan.base}): ${err.message}`);
-      last = { status: 0, message: err.message, base: plan.base, keyless: plan.keyless };
-      continue;
-    }
-
-    if (up.ok) {
-      const served = await writeLaneResponse({
-        res,
-        up,
-        requestedModel,
-        writeEvent,
-        log,
-        wantsStream,
-        sanitizeThink: free,
-        bufferForBackground: isBackground,
-      });
-      timeout.settled();
-      if (served && served.truncated) {
-        if (served.buffered || isBackground) {
-          return await recoverTruncatedBuffered({ res, body, route, opts, log, requestedModel, writeEvent });
-        }
-        return await recoverTruncatedStream({ res, body, route, opts, log, writeEvent, nextIndex: served.nextIndex });
-      }
-      return { ok: true };
-    }
-
-    const text = await up.text().catch(() => '');
-    const parsed = safeParseJson(text);
-    const message = (parsed && parsed.error && parsed.error.message) || (parsed && parsed.message) || text.slice(0, 300) || up.statusText;
-    last = { status: up.status, message, base: plan.base, keyless: plan.keyless };
-    log(`[openbridge] ${route.provider} ${plan.keyless ? 'public lane ' : ''}${up.status} via ${plan.base}: ${message}`);
-
-    if (up.status === 404) continue; // wrong endpoint for this deployment
-    if ((up.status === 401 || up.status === 403) && !plan.keyless) continue; // expired/invalid personal key -> keyless lane
-    if (!plan.keyless) break; // never send a paid model to the free lane
-    // 502/503/504 are transient gateway queue hiccups (NATS "no JetStream ack
-    // within 5000 ms"): pause briefly so the alternate endpoint can recover
-    // before Claude Code enters slow exponential backoff.
-    if (GATEWAY_BUSY.has(up.status) && plan !== plans[plans.length - 1] && retryDelayMs > 0) {
-      await sleep(retryDelayMs);
-    }
-    // 401/403/429/5xx on the keyless lane: next plan, then the serve bridge.
   }
-  timeout.settled();
-
-  // Layer 2: local `opencode serve` bridge (free models, plus background
-  // alias requests that must never surface a 401 to the TUI).
-  if ((free || isBackground) && typeof opts.ensureServe === 'function') {
+  let server = null;
+  const attemptServe = async () => {
+    server = await opts.ensureServe();
+    return chatImpl({ server, providerID: route.provider, modelId: route.modelId, body, fetchImpl, log });
+  };
+  try {
+    let answer;
     try {
-      log(`[openbridge] free lane unavailable (${last ? last.status : 'no response'}); bridging through local opencode serve`);
-      const server = await opts.ensureServe();
-      const answer = await serveChat({ server, providerID: route.provider, modelId: route.modelId, body, fetchImpl, log });
-      const synth = {
-        id: `chatcmpl-serve-${Date.now()}`,
-        model: route.modelId,
-        choices: [{ index: 0, message: { role: 'assistant', content: stripThinkTags(answer.text) }, finish_reason: 'stop' }],
-        usage: {},
-      };
-      if (wantsStream) {
-        res.writeHead(200, SSE_HDR);
-        bridgeNonStreamIntoSse(synth, requestedModel, writeEvent);
-        await endResponse(res);
-      } else {
-        res.writeHead(200, JSON_HDR);
-        res.end(JSON.stringify(openaiToAnthropic(synth, requestedModel)));
-      }
-      return { ok: true };
+      answer = await attemptServe();
     } catch (err) {
-      log(`[openbridge] opencode serve bridge failed: ${err.message}`);
+      if (!isServeDeadError(err)) throw err;
+      log(
+        `[openbridge] opencode serve bridge failed${describeServeFailure(server, err)}: ${err.message}; restarting local opencode serve once`,
+      );
+      if (typeof opts.invalidateServe === 'function') {
+        try {
+          opts.invalidateServe(server);
+        } catch {
+          /* best effort */
+        }
+      } else if (server && typeof server.close === 'function' && !server.exited) {
+        try {
+          server.close();
+        } catch {
+          /* best effort */
+        }
+      }
+      answer = await attemptServe();
+    }
+    const synth = {
+      id: `chatcmpl-serve-${Date.now()}`,
+      model: route.modelId,
+      choices: [
+        {
+          index: 0,
+          message: { role: 'assistant', content: stripThinkTags(answer && answer.text ? answer.text : '') },
+          finish_reason: 'stop',
+        },
+      ],
+      usage: {},
+    };
+    if (wantsStream) {
+      res.writeHead(200, SSE_HDR);
+      bridgeNonStreamIntoSse(synth, requestedModel, writeEvent);
+      if (typeof writeEvent.drain === 'function') await writeEvent.drain();
+      await endResponse(res);
+    } else {
+      res.writeHead(200, JSON_HDR);
+      res.end(JSON.stringify(openaiToAnthropic(synth, requestedModel)));
+    }
+    return { ok: true };
+  } catch (err) {
+    const cause = err && err.cause;
+    const causeText = cause ? ` (cause ${[err.causeCode || cause.code, cause.message].filter(Boolean).join(': ')})` : '';
+    log(`[openbridge] opencode serve bridge failed${describeServeFailure(server, err)}: ${err.message}${causeText}`);
+    const headers = { 'x-should-retry': 'false' };
+    const hint = 'Run the model inside OpenCode, or pick another connected provider model with /model.';
+    const serveQuota = isQuotaFailure({
+      status: err && err.errorStatus,
+      type: err && err.errorType,
+      message: err && err.message,
+    });
+    if (serveQuota) {
+      let retryMs = Number.isFinite(err && err.retryAfterMs) ? err.retryAfterMs : null;
+      if (retryMs === null && err && err.retryAfter !== undefined) {
+        const parsed = parseRetryAfterMs(err.retryAfter);
+        if (parsed !== null) retryMs = parsed;
+      }
+      if (retryMs !== null && retryMs > 0) headers['retry-after'] = String(Math.max(1, Math.ceil(retryMs / 1000)));
+      const reset = formatQuotaResetText(retryMs);
+      const detail = sanitizeQuotaDetail((err && err.hint) || (err && err.message) || '');
+      const detailText = detail ? ` ${detail}` : '';
+      const scope = routeIsFreeOpencode(route.provider, route.modelId, provider) ? 'OpenCode free tier' : 'OpenCode';
       return {
         ok: false,
-        status: 502,
-        type: 'api_error',
-        message: `OpenBridge: the free lane and the local opencode server both failed (${err.message}). ${last ? last.message : ''}`.trim(),
-        authFailure: last ? isCredentialRejected(last.status) : false,
+        status: 429,
+        type: 'rate_limit_error',
+        message: `OpenBridge: ${scope} temporarily rate-limited${reset ? `, ${reset}` : ''}.${detailText} Try another live free model or a connected provider with /model.`,
+        headers,
+        authFailure: false,
         serveFailed: true,
       };
     }
-  }
-
-  // Fallback to the session's active model or a working free lane is handled
-  // by handleMessages (structured outcome); never write a raw 401 here for
-  // free/background traffic.
-  if (last && isCredentialRejected(last.status)) {
-    const status = free || isBackground ? 502 : 401;
     return {
       ok: false,
-      status,
-      type: statusToErrorType(status),
-      message: withFreeTierHint(`OpenCode rejected this request (${last.message}).`, ''),
-      authFailure: true,
+      status: 502,
+      type: 'api_error',
+      message: `OpenBridge: local opencode serve failed (${err && err.message ? err.message : 'unknown error'}). ${hint}`,
+      headers,
+      authFailure: false,
+      serveFailed: true,
     };
   }
-  const message = last ? last.message : 'no upstream response';
-  return {
-    ok: false,
-    status: last && last.status >= 400 ? last.status : 502,
-    type: statusToErrorType(last && last.status) || 'api_error',
-    message: withFreeTierHint(message, ''),
-    authFailure: last ? isCredentialRejected(last.status) : false,
-  };
 }
 
 /** Did a raw SSE document contain an explicit terminal marker? */
@@ -2099,21 +2202,6 @@ function lookupSessionModelRef(sessionId, opts) {
   }
 }
 
-function sessionAffinityId(opts, field, sessionId) {
-  const key = sessionId || '__default';
-  let map = opts[field];
-  if (!(map instanceof Map)) {
-    map = new Map();
-    opts[field] = map;
-  }
-  let id = map.get(key);
-  if (!id) {
-    id = newOpencodeSessionId();
-    map.set(key, id);
-  }
-  return id;
-}
-
 function saveSessionModelSelection(opts, payload) {
   try {
     if (typeof opts.rememberSessionModel === 'function') return opts.rememberSessionModel(payload);
@@ -2308,7 +2396,7 @@ async function handleMessages(req, res, opts, log) {
     }
 
     lastOutcome = outcome || { ok: false, status: 502, type: 'api_error', message: 'OpenBridge: no upstream response' };
-    const rejected = lastOutcome.authFailure === true || isCredentialRejected(lastOutcome.status);
+    const rejected = lastOutcome.authFailure === true;
     if (!rejected) break;
 
     invalidProviders.add(current.provider);
@@ -2337,8 +2425,9 @@ async function handleMessages(req, res, opts, log) {
   const freeTraffic =
     routeIsFreeOpencode(current.provider, current.modelId, providers.get(current.provider)) ||
     routeIsFreeOpencode(route.provider, route.modelId, providers.get(route.provider));
-  if ((isBackground || freeTraffic) && lastOutcome && (lastOutcome.authFailure || isCredentialRejected(lastOutcome.status))) {
-    // Never surface a raw 401 for free/background traffic.
+  if ((isBackground || freeTraffic) && lastOutcome && lastOutcome.authFailure === true) {
+    // Never surface a raw 401 for free/background traffic. Classify strictly by
+    // authFailure so quota/refusal responses are not rewritten to 502.
     sendAnthropicError(
       res,
       502,
@@ -2352,6 +2441,7 @@ async function handleMessages(req, res, opts, log) {
     finalStatus,
     lastOutcome?.type || statusToErrorType(finalStatus),
     lastOutcome?.message || 'OpenBridge: upstream request failed',
+    lastOutcome?.headers || null,
   );
 }
 
@@ -2399,13 +2489,20 @@ export function startProxy(opts) {
       if (!id || !cfg) continue;
       providers.set(id, {
         baseUrl: String(cfg.baseUrl || '').replace(/\/+$/, ''),
-        token: cfg.token,
+        token: cfg.token || '',
         authScheme: cfg.authScheme || 'bearer',
         compat: cfg.compat || (cfg.nativeAnthropic ? 'anthropic' : 'openai'),
         nativeAnthropic: cfg.nativeAnthropic === true || cfg.compat === 'anthropic',
-        // Explicit opt-in for the free-tier lane (e.g. a proxied OpenCode host).
-        freeLane: cfg.freeLane === true,
         label: cfg.label || id,
+        integrationID: cfg.integrationID || null,
+        viaServe: cfg.viaServe === true,
+        live: cfg.live === true,
+        protocol: cfg.protocol || null,
+        package: cfg.package || null,
+        headers: cfg.headers && typeof cfg.headers === 'object' ? cfg.headers : {},
+        liveModels: Array.isArray(cfg.liveModels) ? cfg.liveModels : undefined,
+        modelMeta: cfg.modelMeta && typeof cfg.modelMeta === 'object' ? cfg.modelMeta : null,
+        freeModels: cfg.freeModels instanceof Set ? cfg.freeModels : undefined,
       });
     }
   }
@@ -2477,28 +2574,98 @@ export function startProxy(opts) {
 
   // Layer 2: one lazily-started local `opencode serve`, reused for the whole
   // session and torn down with the proxy.
-  const serveState = { server: null, starting: null };
+  // `generation`/`owner` identify *which* startup attempt produced a promise:
+  // an invalidation from an older request must never clear a newer one.
+  const serveState = {
+    server: null,
+    serverGeneration: 0,
+    starting: null,
+    startingGeneration: 0,
+    generation: 0,
+    closed: false,
+  };
   const injectedServe = typeof opts?.ensureServe === 'function' ? opts.ensureServe : null;
+  const startServerImpl = typeof opts?.startOpencodeServerImpl === 'function' ? opts.startOpencodeServerImpl : startOpencodeServer;
+  const closeServerQuietly = (server) => {
+    if (!server || typeof server.close !== 'function' || server.exited) return;
+    try {
+      server.close();
+    } catch {
+      /* best effort */
+    }
+  };
+  const resetServe = (server = null) => {
+    // A late exit from an old child must never clear a newer cached server.
+    if (server && serveState.server && serveState.server !== server) return;
+    const cached = serveState.server;
+    const cachedGeneration = serveState.serverGeneration;
+    serveState.server = null;
+    serveState.serverGeneration = 0;
+    // Only drop a startup promise that is no newer than the invalidated server:
+    // a concurrent request may already be starting its replacement, and that
+    // startup must not be clobbered (nor invalidated) by this one.
+    if (serveState.starting && serveState.startingGeneration <= cachedGeneration) {
+      serveState.starting = null;
+      serveState.startingGeneration = 0;
+    }
+    closeServerQuietly(cached);
+    if (injectedServe) closeServerQuietly(server);
+  };
   const ensureServe = injectedServe || (() => {
-    if (serveState.server) return Promise.resolve(serveState.server);
+    if (serveState.closed) {
+      return Promise.reject(new Error('OpenBridge: the local opencode serve bridge is already closed'));
+    }
+    if (serveState.server && !serveState.server.exited) return Promise.resolve(serveState.server);
+    if (serveState.server && serveState.server.exited) {
+      serveState.server = null;
+      serveState.starting = null;
+      serveState.startingGeneration = 0;
+    }
     if (!serveState.starting) {
-      serveState.starting = startOpencodeServer({ binary: opts?.opencodeBinary, log })
+      const generation = ++serveState.generation;
+      serveState.startingGeneration = generation;
+      serveState.starting = startServerImpl({ binary: opts?.opencodeBinary, log })
         .then((server) => {
+          // `proxy.close()` (or a newer invalidation) landed while the child was
+          // starting: never cache or leak it, close it immediately.
+          if (serveState.closed || serveState.generation !== generation) {
+            closeServerQuietly(server);
+            throw new Error('OpenBridge: the local opencode serve bridge was closed during startup');
+          }
           serveState.server = server;
+          serveState.serverGeneration = generation;
+          serveState.starting = null;
+          if (server && typeof server.onExit === 'function') {
+            server.onExit(() => {
+              if (serveState.server === server) {
+                serveState.server = null;
+                serveState.serverGeneration = 0;
+                serveState.starting = null;
+                serveState.startingGeneration = 0;
+              }
+            });
+          }
           return server;
         })
         .catch((err) => {
-          serveState.starting = null;
+          if (serveState.startingGeneration === generation) {
+            serveState.starting = null;
+            serveState.startingGeneration = 0;
+          }
           throw err;
         });
     }
     return serveState.starting;
   });
   const closeServe = () => {
+    serveState.closed = true;
+    serveState.generation += 1;
     const server = serveState.server;
     serveState.server = null;
+    // Keep a reference to the in-flight startup: its `.then` closes the child.
     serveState.starting = null;
-    if (server && typeof server.close === 'function') server.close();
+    serveState.startingGeneration = 0;
+    closeServerQuietly(server);
   };
 
   const sharedOpts = {
@@ -2511,7 +2678,8 @@ export function startProxy(opts) {
     forceTranslation,
     opencodeBinary: opts?.opencodeBinary,
     ensureServe,
-    freeLaneBases: opts?.freeLaneBases,
+    invalidateServe: resetServe,
+    chatImpl: opts?.chatImpl,
     gatewayRetryDelayMs: opts?.gatewayRetryDelayMs,
     stateEnv: opts?.stateEnv,
     rememberModel: opts?.rememberModel,
