@@ -349,7 +349,7 @@ async function main() {
     return;
   }
   if (flags.help) {
-    process.stderr.write(`${HELP}\n`);
+    process.stdout.write(`${HELP}\n`);
     process.exitCode = 0;
     return;
   }
