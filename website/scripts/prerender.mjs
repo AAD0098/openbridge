@@ -14,7 +14,14 @@ if (!fs.existsSync(serverEntry)) {
 }
 
 const { render } = await import(pathToFileURL(serverEntry).href)
-const appHtml = render()
+// Vite's SSR build resolves the `./` base to `/` for imported assets, so the
+// prerendered app HTML can contain root-relative `/assets/...` URLs. Rewrite
+// them to relative URLs so the same build works under the GitHub Pages
+// project path (/openbridge/) and in local previews.
+const appHtml = render().replace(/(\b(?:src|href)=["'])\/assets\//g, "$1./assets/")
+if (/(\b(?:src|href)=["'])\/assets\//.test(appHtml)) {
+  throw new Error("Prerendered HTML still contains root-relative /assets/ URLs")
+}
 const template = fs.readFileSync(templatePath, "utf8")
 const marker = '<div id="root"></div>'
 if (!template.includes(marker)) {
