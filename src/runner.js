@@ -5,7 +5,7 @@
 // signals, and guarantees proxy shutdown when claude exits.
 
 import { spawnSafe } from './spawn.js';
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir as osHomedir } from 'node:os';
 import { constants as osConstants } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -127,10 +127,54 @@ export function withSettingsFile(args = [], settingsPath) {
   return ['--settings', settingsPath, ...(args || [])];
 }
 
+const LEGACY_LAUNCH_SETTINGS_RE = /^launch-settings-\d+-\d+\.json$/;
+const LAUNCH_SETTINGS_DIR_RE = /^launch-settings-\d+-\d+$/;
+
+export function sweepStaleLaunchSettings({ env = process.env, homedir = osHomedir(), now = Date.now(), maxAgeMs = 86400000 } = {}) {
+  const dir = join(String(env?.XDG_CACHE_HOME || '').trim() || join(homedir, '.cache'), 'openbridge');
+  let removed = 0;
+  try {
+    for (const name of readdirSync(dir)) {
+      const legacyFile = LEGACY_LAUNCH_SETTINGS_RE.test(name);
+      const launchDir = !legacyFile && LAUNCH_SETTINGS_DIR_RE.test(name);
+      if (!legacyFile && !launchDir) continue;
+      const target = join(dir, name);
+      try {
+        const st = lstatSync(target);
+        if (st.isSymbolicLink()) continue;
+        if (legacyFile && !st.isFile()) continue;
+        if (launchDir && !st.isDirectory()) continue;
+        let newest = st.mtimeMs;
+        if (launchDir) {
+          try {
+            for (const child of readdirSync(target)) {
+              const cs = lstatSync(join(target, child));
+              if (cs.mtimeMs > newest) newest = cs.mtimeMs;
+            }
+          } catch {
+            /* unreadable directory: fall back to its own mtime */
+          }
+        }
+        if (now - newest < maxAgeMs) continue;
+        if (launchDir) rmSync(target, { recursive: true, force: true });
+        else unlinkSync(target);
+        removed += 1;
+      } catch {
+        /* best effort: another process may have cleaned or locked it */
+      }
+    }
+  } catch {
+    /* cache directory missing/unreadable */
+  }
+  return removed;
+}
+
 /**
  * Create a session-scoped `--settings` JSON file seeded with the initial model.
- * It lives under `<cache>/openbridge/launch-settings-<pid>-<timestamp>.json`,
- * respects XDG_CACHE_HOME, and must be cleaned up when openbridge exits.
+ * It lives in a dedicated per-launch directory:
+ * `<cache>/openbridge/launch-settings-<pid>-<timestamp>/settings.json`.
+ * The directory is mode 0700 and the file 0600 where supported. It respects
+ * XDG_CACHE_HOME and must be cleaned up when openbridge exits.
  */
 export function createLaunchSettings({
   model,
@@ -143,24 +187,43 @@ export function createLaunchSettings({
   if (!model && !allowEmpty) return null;
   const base = String(env?.XDG_CACHE_HOME || '').trim() || join(homedir, '.cache');
   const dir = join(base, 'openbridge');
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  sweepStaleLaunchSettings({ env, homedir });
   let stamp = Number(now) || Date.now();
-  let file = join(dir, `launch-settings-${pid}-${stamp}.json`);
-  while (existsSync(file)) {
+  let launchDir = join(dir, `launch-settings-${pid}-${stamp}`);
+  while (existsSync(launchDir)) {
     stamp += 1;
-    file = join(dir, `launch-settings-${pid}-${stamp}.json`);
+    launchDir = join(dir, `launch-settings-${pid}-${stamp}`);
   }
+  mkdirSync(launchDir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(launchDir, 0o700);
+  } catch {
+    /* best effort on platforms without POSIX modes */
+  }
+  const file = join(launchDir, 'settings.json');
   const payload = model ? { model } : {};
-  writeFileSync(file, JSON.stringify(payload, null, 2) + '\n');
+  writeFileSync(file, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 });
+  try {
+    chmodSync(file, 0o600);
+  } catch {
+    /* best effort on platforms without POSIX modes */
+  }
   let cleaned = false;
   return {
     path: file,
+    directory: launchDir,
     model,
     cleanup() {
       if (cleaned) return;
       cleaned = true;
       try {
         if (existsSync(file)) unlinkSync(file);
+      } catch {
+        /* best effort */
+      }
+      try {
+        if (existsSync(launchDir)) rmSync(launchDir, { recursive: true, force: true });
       } catch {
         /* best effort */
       }

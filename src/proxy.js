@@ -14,7 +14,7 @@ import {
   isFreeOpencodeModel,
   modelProtocolFromPackage,
   normalizeServedModel,
-  readSessionModel,
+  readSessionModelAsync,
   rememberSessionModel,
   sanitizeQuotaDetail,
   serveChat,
@@ -2038,9 +2038,9 @@ function resolveSafeBackgroundRoute({ defaultRoute, haikuRoute, requestedRoute, 
 }
 
 /** Pick a provider/model failover target for a background/alias 401/403. */
-function selectFailoverRoute({ requestedRoute, defaultRoute, haikuRoute, providers, invalidProviders, catalog, sessionId, opts, log }) {
+async function selectFailoverRoute({ requestedRoute, defaultRoute, haikuRoute, providers, invalidProviders, catalog, sessionId, opts, log }) {
   try {
-    const sessionRef = sessionId ? lookupSessionModelRef(sessionId, opts) : null;
+    const sessionRef = sessionId ? await lookupSessionModelRef(sessionId, opts) : null;
     if (sessionRef) {
       const parsed = parseModelRef(sessionRef, { providers, defaultRoute, haikuRoute, aliasMap: catalog?.aliasMap });
       if (parsed && providers.has(parsed.provider) && !invalidProviders.has(parsed.provider)) return parsed;
@@ -2432,24 +2432,45 @@ async function endResponse(res) {
   }
 }
 
-function resolveRequestSessionId(body, opts) {
-  const meta = body && typeof body.metadata === 'object' ? body.metadata : null;
-  const fromMeta =
-    extractClaudeSessionId(meta && meta.user_id) ||
-    extractClaudeSessionId(meta && meta.session_id) ||
-    extractClaudeSessionId(meta && meta.sessionId);
-  if (fromMeta) return fromMeta;
-  return extractClaudeSessionId(opts && opts.resumeSessionId) || extractClaudeSessionId(opts && opts.sessionId);
+function normalizeSessionId(value) {
+  if (typeof value === 'string' && value.includes(',')) {
+    return normalizeSessionId(value.split(','));
+  }
+  if (Array.isArray(value)) {
+    const uniq = [...new Set(value.map((v) => String(v || '').trim()).filter(Boolean))];
+    return uniq.length === 1 ? normalizeSessionId(uniq[0]) : null;
+  }
+  if (value == null || typeof value === 'object') return null;
+  const hit = extractClaudeSessionId(value);
+  if (hit) return hit;
+  const raw = String(value).trim();
+  return raw && raw !== 'null' && raw !== 'undefined' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{1,127}$/.test(raw) ? raw : null;
 }
 
-function lookupSessionModelRef(sessionId, opts) {
+function resolveRequestSessionId(body, opts, req) {
+  for (const k of ['x-openbridge-session-id', 'x-claude-session-id', 'x-session-id']) {
+    const val = req?.headers?.[k];
+    if (val === undefined || val === null) continue;
+    // An explicit header is authoritative: if it is empty, skip it; if it is
+    // malformed or conflicts with another value, return null (ephemeral) and
+    // never fall through to body metadata/pins from a different identifier.
+    if (typeof val === 'string' && !val.trim()) continue;
+    if (Array.isArray(val) && !val.some((v) => String(v ?? '').trim())) continue;
+    return normalizeSessionId(val);
+  }
+  const meta = body?.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata) ? body.metadata : null;
+  return (
+    normalizeSessionId(meta?.session_id ?? meta?.sessionId ?? body?.session_id ?? body?.sessionId) ||
+    extractClaudeSessionId(meta?.user_id ?? body?.user_id) ||
+    normalizeSessionId(opts?.resumeSessionId ?? opts?.sessionId)
+  );
+}
+
+async function lookupSessionModelRef(sessionId, opts) {
   if (!sessionId) return null;
-  const lookup =
-    typeof opts.readSessionModel === 'function'
-      ? opts.readSessionModel
-      : (sid) => readSessionModel(sid, { env: opts.stateEnv || process.env });
+  const lookup = typeof opts.readSessionModel === 'function' ? opts.readSessionModel : (sid) => readSessionModelAsync(sid, { env: opts.stateEnv || process.env });
   try {
-    const hit = lookup(sessionId);
+    const hit = await lookup(sessionId);
     if (!hit) return null;
     if (typeof hit === 'string') return normalizeServedModel(hit);
     if (hit.model) return normalizeServedModel(hit.model);
@@ -2490,8 +2511,8 @@ async function handleMessages(req, res, opts, log) {
 
   const rawModel = typeof body.model === 'string' ? body.model.trim() : '';
   const requestedModel = rawModel || servedModelId(defaultRoute.provider, defaultRoute.modelId);
-  const sessionId = resolveRequestSessionId(body, opts);
-  const storedSessionModel = lookupSessionModelRef(sessionId, opts);
+  const sessionId = resolveRequestSessionId(body, opts, req);
+  const storedSessionModel = await lookupSessionModelRef(sessionId, opts);
   const parseOpts = { providers, defaultRoute, haikuRoute, aliasMap: catalog.aliasMap };
   const rawNoSuffix = rawModel.split('[')[0];
   const looksServed = rawNoSuffix.startsWith(`${MODEL_ID_PREFIX}/`);
@@ -2659,7 +2680,7 @@ async function handleMessages(req, res, opts, log) {
 
     invalidProviders.add(current.provider);
     warnAuthOnce(current.provider);
-    const next = selectFailoverRoute({
+    const next = await selectFailoverRoute({
       requestedRoute: current,
       defaultRoute,
       haikuRoute,

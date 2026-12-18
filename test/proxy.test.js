@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
-import { access, chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -35,6 +35,7 @@ import {
   readOpencodeServiceInfo,
   readRememberedModel,
   readSessionModel,
+  readSessionModelAsync,
   readSessionModels,
   rememberSessionModel,
   providerConnection,
@@ -85,6 +86,7 @@ import {
   extractResumeSessionId,
   hasResumeFlag,
   runClaude,
+  sweepStaleLaunchSettings,
   withInitialModel,
   withSettingsFile,
 } from '../src/runner.js';
@@ -2166,14 +2168,20 @@ test('launch settings: isolated --settings file, fresh/resume seeds, settings.js
   });
   assert.equal(
     launch.path,
-    join(cacheHome, 'openbridge', 'launch-settings-4242-1700000000000.json'),
+    join(cacheHome, 'openbridge', 'launch-settings-4242-1700000000000', 'settings.json'),
   );
+  assert.equal(launch.directory, join(cacheHome, 'openbridge', 'launch-settings-4242-1700000000000'));
   assert.deepEqual(JSON.parse(await readFile(launch.path, 'utf8')), { model: 'claude-code/nvidia/glm-5.3' });
+  if (process.platform !== 'win32') {
+    assert.equal((await stat(launch.directory)).mode & 0o777, 0o700, 'launch directory is restricted');
+    assert.equal((await stat(launch.path)).mode & 0o777, 0o600, 'launch settings file is restricted');
+  }
   assert.deepEqual(withSettingsFile([], launch.path), ['--settings', launch.path]);
   assert.deepEqual(withSettingsFile(['--settings', 'user.json'], launch.path), ['--settings', 'user.json']);
   launch.cleanup();
   launch.cleanup(); // idempotent
   await assert.rejects(access(launch.path));
+  await assert.rejects(access(launch.directory), 'dedicated launch directory is removed on cleanup');
 
   // ---- settings.json guard: snapshot, strip gateway leak, preserve rest ----
   const userSettings = join(home, '.claude', 'settings.json');
@@ -2301,9 +2309,10 @@ test('launch settings: isolated --settings file, fresh/resume seeds, settings.js
   assert.ok(freshSettingsIdx >= 0, 'fresh session passes isolated --settings');
   const freshSettingsPath = freshArgs[freshSettingsIdx + 1];
   assert.ok(freshSettingsPath.startsWith(join(cacheHome, 'openbridge')), 'settings file lives under cache/openbridge');
-  assert.match(freshSettingsPath, /launch-settings-\d+-\d+\.json$/);
+  assert.match(freshSettingsPath, /launch-settings-\d+-\d+[\\/]settings\.json$/);
   assert.deepEqual(JSON.parse(await readFile(copyFile, 'utf8')), { model: 'claude-code/opencode/big-pickle' });
   await assert.rejects(access(freshSettingsPath), 'temporary launch settings cleaned up on exit');
+  await assert.rejects(access(dirname(freshSettingsPath)), 'dedicated launch settings directory cleaned up on exit');
   const afterFresh = JSON.parse(await readFile(userSettings, 'utf8'));
   assert.equal(afterFresh.model, undefined, 'gateway model leak removed from ~/.claude/settings.json');
   assert.equal(afterFresh.theme, 'dark');
@@ -6290,5 +6299,169 @@ test('isServeDeadError: ignores request/run timeouts and aborts, recognizes dead
   ]) {
     assert.equal(isServeDeadError(err), true, `dead: ${JSON.stringify(err)}`);
   }
+});
+
+test('session identity & launch settings sweep: header contract, ephemeral ambiguity, cache invalidation, stale cleanup', async (t) => {
+  const cacheHome = await mkdtemp(join(tmpdir(), 'ob-issue40-'));
+  t.after(() => rm(cacheHome, { recursive: true, force: true }));
+  const stateEnv = { XDG_CACHE_HOME: cacheHome };
+  const stateFile = join(cacheHome, 'openbridge', 'state.json');
+  const seen = [];
+  const up = http.createServer(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const p = JSON.parse(raw);
+    seen.push(p.model);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ id: 'c1', model: p.model, choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: {} }));
+  });
+  await new Promise((r) => up.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${up.address().port}/v1`;
+  const makeProviders = () => new Map([
+    ['zenmock', { id: 'zenmock', baseUrl: base, apiKey: 'k', compat: 'openai' }],
+    ['google', { id: 'google', baseUrl: base, apiKey: 'k', compat: 'openai' }],
+  ]);
+  const proxyOpts = {
+    defaultRoute: { provider: 'zenmock', modelId: 'm-default' },
+    haikuRoute: { provider: 'zenmock', modelId: 'm-default' },
+    models: [{ id: 'zenmock/m-default' }, { id: 'google/m-alt' }, { id: 'google/m-alt2' }],
+    stateEnv,
+  };
+  const proxy = await startProxy({ ...proxyOpts, providers: makeProviders() });
+  t.after(async () => { await proxy.close(); up.close(); });
+  const send = (body, headers = {}) => fetch(`http://127.0.0.1:${proxy.port}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: JSON.stringify({ stream: false, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }], tools: [{ name: 't', input_schema: { type: 'object' } }], ...body }),
+  });
+
+  // Explicit header saves and restores a pin, and wins over body metadata.
+  await send({ model: 'claude-code/google/m-alt' }, { 'x-openbridge-session-id': 'hdr-1' });
+  await send({ model: 'sonnet', metadata: { user_id: 'plain-user' } }, { 'x-openbridge-session-id': 'hdr-1' });
+  assert.equal(seen.at(-1), 'm-alt');
+
+  // Missing/altered metadata is ephemeral: it must not attach another pin.
+  await send({ model: 'sonnet', metadata: { user_id: 'plain-user' } });
+  assert.equal(seen.at(-1), 'm-default');
+  await send({ model: 'sonnet', metadata: { user_id: 'altered-user' } });
+  assert.equal(seen.at(-1), 'm-default');
+
+  // Conflicting/ambiguous explicit headers must stay ephemeral and never fall
+  // through to body metadata that points at a saved session pin.
+  await send({ model: 'sonnet', metadata: { session_id: 'hdr-1' } }, { 'x-session-id': ['a', 'b'] });
+  assert.equal(seen.at(-1), 'm-default');
+  await send({ model: 'sonnet', metadata: { session_id: 'hdr-1' } }, { 'x-session-id': 'a, b' });
+  assert.equal(seen.at(-1), 'm-default');
+  await send({ model: 'sonnet', metadata: { session_id: 'hdr-1' } }, { 'x-session-id': 'not a valid id!' });
+  assert.equal(seen.at(-1), 'm-default');
+
+  // Multiple concurrent sessions keep separate pins and do not cross-contaminate.
+  await send({ model: 'claude-code/google/m-alt' }, { 'x-openbridge-session-id': 'sess-a' });
+  await send({ model: 'claude-code/google/m-alt2' }, { 'x-openbridge-session-id': 'sess-b' });
+  await send({ model: 'claude-code/google/m-alt2' }, { 'x-openbridge-session-id': 'sess-resume' });
+  await send({ model: 'sonnet', metadata: { session_id: 'sess-b' } }, { 'x-openbridge-session-id': 'sess-a' });
+  assert.equal(seen.at(-1), 'm-alt');
+  await send({ model: 'sonnet' }, { 'x-session-id': ['sess-a', 'sess-a'] });
+  assert.equal(seen.at(-1), 'm-alt', 'duplicate identical header values still identify the session');
+  await send({ model: 'sonnet', metadata: { session_id: 'hdr-1' } }, { 'x-openbridge-session-id': 'sess-b' });
+  assert.equal(seen.at(-1), 'm-alt2');
+
+  // Resume fallback (no headers/metadata) still restores the resumed session.
+  const resumeProxy = await startProxy({ ...proxyOpts, providers: makeProviders(), resumeMode: true, resumeSessionId: 'sess-resume' });
+  try {
+    const resumed = await fetch(`http://127.0.0.1:${resumeProxy.port}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'sonnet', stream: false, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }], tools: [{ name: 't', input_schema: { type: 'object' } }] }),
+    });
+    assert.equal(resumed.status, 200);
+    assert.equal(seen.at(-1), 'm-alt2');
+  } finally {
+    await resumeProxy.close();
+  }
+
+  // Async state cache reflects updates written by another process.
+  assert.equal((await readSessionModelAsync('hdr-1', { env: stateEnv })).model, 'claude-code/google/m-alt');
+  await new Promise((r) => setTimeout(r, 25));
+  await writeFile(stateFile, JSON.stringify({ sessions: { 'hdr-1': { model: 'claude-code/zenmock/m-default', updatedAt: new Date().toISOString() } } }));
+  assert.equal((await readSessionModelAsync('hdr-1', { env: stateEnv })).model, 'claude-code/zenmock/m-default');
+
+  // Stale legacy files and per-launch dirs are swept; fresh ones and state survive.
+  const [stale, fresh] = ['launch-settings-101-1.json', 'launch-settings-202-2.json'].map((n) => join(cacheHome, 'openbridge', n));
+  await Promise.all([writeFile(stale, '{}'), writeFile(fresh, '{}')]);
+  const old = new Date(Date.now() - 172800000);
+  await utimes(stale, old, old);
+  assert.equal(sweepStaleLaunchSettings({ env: stateEnv }), 1);
+  await assert.rejects(access(stale));
+  await access(fresh);
+
+  const staleDir = join(cacheHome, 'openbridge', 'launch-settings-303-3');
+  const freshDir = join(cacheHome, 'openbridge', 'launch-settings-404-4');
+  await Promise.all([mkdir(staleDir, { recursive: true }), mkdir(freshDir, { recursive: true })]);
+  const staleFile = join(staleDir, 'settings.json');
+  const freshFile = join(freshDir, 'settings.json');
+  await Promise.all([writeFile(staleFile, '{}'), writeFile(freshFile, '{}')]);
+  await Promise.all([utimes(staleFile, old, old), utimes(staleDir, old, old)]);
+  const launch = createLaunchSettings({ model: 'claude-code/zenmock/m', env: stateEnv });
+  await assert.rejects(access(staleDir));
+  await Promise.all([access(fresh), access(freshFile), access(stateFile)]);
+  assert.ok(launch.path.startsWith(join(cacheHome, 'openbridge')));
+  assert.match(launch.path, /launch-settings-\d+-\d+[\\/]settings\.json$/);
+  await access(launch.path);
+  launch.cleanup();
+  await assert.rejects(access(launch.path));
+  await assert.rejects(access(launch.directory));
+});
+
+test('session failover uses the saved session model after a 401', async (t) => {
+  const hits = [];
+  const remembered = [];
+  const startMock = async (handler) => {
+    const server = http.createServer(handler);
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    t.after(() => new Promise((resolve) => server.close(resolve)));
+    return `http://127.0.0.1:${server.address().port}/v1`;
+  };
+  const okMock = (tag) => async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const p = JSON.parse(raw);
+    hits.push(`${tag}:${p.model}`);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ id: 'c1', model: p.model, choices: [{ index: 0, message: { role: 'assistant', content: tag }, finish_reason: 'stop' }], usage: {} }));
+  };
+  const badUrl = await startMock((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      hits.push('bad:m-bad');
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'expired key' } }));
+    });
+  });
+  const sessionUrl = await startMock(okMock('session'));
+  const defaultUrl = await startMock(okMock('default'));
+  const proxy = await startProxy({
+    providers: new Map([
+      ['defaultp', { id: 'defaultp', baseUrl: defaultUrl, apiKey: 'k', compat: 'openai' }],
+      ['sessionp', { id: 'sessionp', baseUrl: sessionUrl, apiKey: 'k', compat: 'openai' }],
+      ['badp', { id: 'badp', baseUrl: badUrl, apiKey: 'k', compat: 'openai' }],
+    ]),
+    defaultRoute: { provider: 'defaultp', modelId: 'm-default' },
+    haikuRoute: { provider: 'defaultp', modelId: 'm-default' },
+    models: [{ id: 'defaultp/m-default' }, { id: 'sessionp/m-sess' }, { id: 'badp/m-bad' }],
+    readSessionModel: (id) => (id === 'sess-fail' ? { sessionId: id, model: 'claude-code/sessionp/m-sess' } : null),
+    rememberSessionModel: (payload) => { remembered.push(payload); return true; },
+  });
+  t.after(async () => { await proxy.close(); });
+  const res = await fetch(`http://127.0.0.1:${proxy.port}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-openbridge-session-id': 'sess-fail' },
+    body: JSON.stringify({ model: 'claude-code/badp/m-bad', stream: false, max_tokens: 8, tools: [{ name: 't', input_schema: { type: 'object' } }], messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  const text = await res.text();
+  assert.equal(res.status, 200, text);
+  assert.deepEqual(hits, ['bad:m-bad', 'session:m-sess'], 'failover targets the session saved provider/model');
+  const healed = remembered.filter((p) => p.provider === 'sessionp' && p.modelId === 'm-sess');
+  assert.equal(healed.length, 1, 'the session pin is healed to the route that served the answer');
 });
 

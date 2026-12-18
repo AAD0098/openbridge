@@ -7,6 +7,7 @@
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { readFile as readFileAsync, stat as statAsync } from 'node:fs/promises';
 import { homedir as osHomedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { resolveExecutablePath, spawnSafe, spawnSyncSafe } from './spawn.js';
@@ -2445,6 +2446,7 @@ export function detectOpencodeCliVersion({ binary, env = process.env, platform =
 export function resetOpencodeCaches() {
   cachedCliVersion = null;
   liveCatalogCache = null;
+  stateCache.clear();
 }
 
 const SERVER_STDERR_TAIL_MAX = 4096;
@@ -3286,9 +3288,17 @@ export function openbridgeStatePath({ homedir = osHomedir(), env = process.env }
   return join(base, 'openbridge', 'state.json');
 }
 
+const stateCache = new Map();
+const cacheHit = (f, st) => { const c = stateCache.get(f); return c && Date.now() - c.at < 5000 && c.mtimeMs === st.mtimeMs && c.ctimeMs === st.ctimeMs && c.size === st.size ? c.data : null; };
+const cacheSet = (f, st, data) => st && data ? stateCache.set(f, { mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, data, at: Date.now() }) : stateCache.delete(f);
+
 export function readOpenbridgeState({ homedir, env = process.env, platform = process.platform } = {}) {
-  const raw = readJsonFile(openbridgeStatePath({ homedir, env, platform }));
-  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
+  const file = openbridgeStatePath({ homedir, env, platform });
+  try { const hit = cacheHit(file, statSync(file)); if (hit) return hit; } catch { stateCache.delete(file); return null; }
+  const raw = readJsonFile(file);
+  const data = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
+  try { cacheSet(file, data ? statSync(file) : null, data); } catch { stateCache.delete(file); }
+  return data;
 }
 
 const STATE_LOCK_TIMEOUT_MS = 15000;
@@ -3386,6 +3396,7 @@ export function writeOpenbridgeState(state, { homedir, env = process.env, platfo
     for (let attempt = 0; attempt < 25; attempt++) {
       try {
         renameSync(tmp, file);
+        try { cacheSet(file, statSync(file), state); } catch { stateCache.delete(file); }
         return true;
       } catch (err) {
         // Windows: a concurrent reader/writer briefly locks the target, so the
@@ -3497,6 +3508,24 @@ export function readSessionModel(sessionId, { homedir, env = process.env, platfo
   const model = normalizeServedModel(raw);
   if (!model) return null;
   return { sessionId: sid, model, updatedAt: (entry && entry.updatedAt) || null };
+}
+
+export async function readSessionModelAsync(sessionId, opts = {}) {
+  const sid = String(sessionId || '').trim();
+  if (!sid) return null;
+  const file = openbridgeStatePath(opts);
+  let state;
+  try { state = cacheHit(file, await statAsync(file)); } catch { stateCache.delete(file); return null; }
+  if (!state) {
+    for (let i = 0; i < 4 && !state; i++) {
+      try { const raw = JSON.parse(await readFileAsync(file, 'utf8')); state = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null; }
+      catch (err) { if (err?.code === 'ENOENT' || i === 3) break; await new Promise((r) => setTimeout(r, 10)); }
+    }
+    try { cacheSet(file, state ? await statAsync(file) : null, state); } catch { stateCache.delete(file); }
+  }
+  const entry = state?.sessions?.[sid];
+  const model = entry ? normalizeServedModel(typeof entry === 'string' ? entry : entry.model) : null;
+  return model ? { sessionId: sid, model, updatedAt: entry.updatedAt || null } : null;
 }
 
 export const readSessionModelSelection = readSessionModel;
