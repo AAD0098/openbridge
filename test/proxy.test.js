@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
-import { access, chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -35,6 +35,7 @@ import {
   readOpencodeServiceInfo,
   readRememberedModel,
   readSessionModel,
+  readSessionModelAsync,
   readSessionModels,
   rememberSessionModel,
   providerConnection,
@@ -6260,5 +6261,33 @@ test('isServeDeadError: ignores request/run timeouts and aborts, recognizes dead
   ]) {
     assert.equal(isServeDeadError(err), true, `dead: ${JSON.stringify(err)}`);
   }
+});
+
+test('session identity & launch settings sweep: header contract, ephemeral ambiguity, cache invalidation, stale cleanup', async (t) => {
+  const cacheHome = await mkdtemp(join(tmpdir(), 'ob-issue40-'));
+  t.after(() => rm(cacheHome, { recursive: true, force: true }));
+  const stateEnv = { XDG_CACHE_HOME: cacheHome }, seen = [];
+  const up = http.createServer(async (req, res) => { let raw = ''; for await (const c of req) raw += c; const p = JSON.parse(raw); seen.push(p.model); res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ id: 'c1', model: p.model, choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: {} })); });
+  await new Promise((r) => up.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${up.address().port}/v1`;
+  const proxy = await startProxy({ providers: new Map([['zenmock', { id: 'zenmock', baseUrl: base, apiKey: 'k', compat: 'openai' }], ['google', { id: 'google', baseUrl: base, apiKey: 'k', compat: 'openai' }]]), defaultRoute: { provider: 'zenmock', modelId: 'm-default' }, haikuRoute: { provider: 'zenmock', modelId: 'm-default' }, models: [{ id: 'zenmock/m-default' }, { id: 'google/m-alt' }], stateEnv });
+  t.after(async () => { await proxy.close(); up.close(); });
+  const send = (body, headers = {}) => fetch(`http://127.0.0.1:${proxy.port}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ stream: false, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }], tools: [{ name: 't', input_schema: { type: 'object' } }], ...body }) });
+  await send({ model: 'claude-code/google/m-alt' }, { 'x-openbridge-session-id': 'hdr-1' });
+  await send({ model: 'sonnet', metadata: { user_id: 'plain-user' } }, { 'x-openbridge-session-id': 'hdr-1' });
+  assert.equal(seen.at(-1), 'm-alt');
+  await send({ model: 'sonnet', metadata: { user_id: 'plain-user' } }, { 'x-session-id': ['a', 'b'] });
+  assert.equal(seen.at(-1), 'm-default');
+  assert.equal((await readSessionModelAsync('hdr-1', { env: stateEnv })).model, 'claude-code/google/m-alt');
+  await new Promise((r) => setTimeout(r, 25));
+  await writeFile(join(cacheHome, 'openbridge', 'state.json'), JSON.stringify({ sessions: { 'hdr-1': { model: 'claude-code/zenmock/m-default', updatedAt: new Date().toISOString() } } }));
+  assert.equal((await readSessionModelAsync('hdr-1', { env: stateEnv })).model, 'claude-code/zenmock/m-default');
+  const [stale, fresh] = ['launch-settings-101-1.json', 'launch-settings-202-2.json'].map((n) => join(cacheHome, 'openbridge', n));
+  await Promise.all([writeFile(stale, '{}'), writeFile(fresh, '{}')]);
+  await utimes(stale, new Date(Date.now() - 172800000), new Date(Date.now() - 172800000));
+  const launch = createLaunchSettings({ model: 'claude-code/zenmock/m', env: stateEnv });
+  await assert.rejects(access(stale));
+  await Promise.all([access(fresh), access(join(cacheHome, 'openbridge', 'state.json'))]);
+  launch.cleanup();
 });
 

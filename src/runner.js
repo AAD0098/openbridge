@@ -5,7 +5,7 @@
 // signals, and guarantees proxy shutdown when claude exits.
 
 import { spawnSafe } from './spawn.js';
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir as osHomedir } from 'node:os';
 import { constants as osConstants } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -127,6 +127,19 @@ export function withSettingsFile(args = [], settingsPath) {
   return ['--settings', settingsPath, ...(args || [])];
 }
 
+export function sweepStaleLaunchSettings({ env = process.env, homedir = osHomedir(), now = Date.now(), maxAgeMs = 86400000 } = {}) {
+  const dir = join(String(env?.XDG_CACHE_HOME || '').trim() || join(homedir, '.cache'), 'openbridge');
+  let removed = 0;
+  try {
+    for (const name of readdirSync(dir)) {
+      if (!/^launch-settings-\d+-\d+\.json$/.test(name)) continue;
+      const file = join(dir, name);
+      try { if (now - statSync(file).mtimeMs >= maxAgeMs) { unlinkSync(file); removed += 1; } } catch {}
+    }
+  } catch {}
+  return removed;
+}
+
 /**
  * Create a session-scoped `--settings` JSON file seeded with the initial model.
  * It lives under `<cache>/openbridge/launch-settings-<pid>-<timestamp>.json`,
@@ -143,7 +156,8 @@ export function createLaunchSettings({
   if (!model && !allowEmpty) return null;
   const base = String(env?.XDG_CACHE_HOME || '').trim() || join(homedir, '.cache');
   const dir = join(base, 'openbridge');
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  sweepStaleLaunchSettings({ env, homedir });
   let stamp = Number(now) || Date.now();
   let file = join(dir, `launch-settings-${pid}-${stamp}.json`);
   while (existsSync(file)) {
@@ -151,7 +165,7 @@ export function createLaunchSettings({
     file = join(dir, `launch-settings-${pid}-${stamp}.json`);
   }
   const payload = model ? { model } : {};
-  writeFileSync(file, JSON.stringify(payload, null, 2) + '\n');
+  writeFileSync(file, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 });
   let cleaned = false;
   return {
     path: file,
