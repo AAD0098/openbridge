@@ -49,6 +49,7 @@ import {
 } from '../src/opencode.js';
 import {
   anthropicToOpenai,
+  bridgeOpenaiStreamToAnthropic,
   buildModelCatalog,
   collectSseToOpenai,
   estimateTokens,
@@ -660,6 +661,31 @@ test('integration: count_tokens answers locally, upstream errors and outages map
 // ---------------------------------------------------------------------------
 // 3. SSE streaming translation
 // ---------------------------------------------------------------------------
+
+test('SSE preserves first-seen block order across interleaved tools and text', async () => {
+  const deltas = [
+    { tool_calls: [{ index: 0, id: 'a', function: { name: 'write_file', arguments: '{"path":' } }] },
+    { content: 'between' },
+    { tool_calls: [{ index: 1, id: 'b', function: { name: 'list', arguments: '{}' } }] },
+    { content: 'after' },
+    { tool_calls: [{ index: 0, function: { arguments: '"a.txt"}' } }] },
+  ];
+  const raw = deltas.map((delta) => sse({ choices: [{ delta }] })).join('') + sse('[DONE]');
+  const events = [];
+  await bridgeOpenaiStreamToAnthropic(new Response(raw).body, (_, data) => events.push(data));
+
+  assert.deepEqual(events.map((e) => [e.type, e.index]), [
+    ['message_start', undefined], ['ping', undefined],
+    ...[0, 1, 2, 3].flatMap((i) => [
+      ['content_block_start', i], ['content_block_delta', i], ['content_block_stop', i],
+    ]),
+    ['message_delta', undefined], ['message_stop', undefined],
+  ]);
+  const blocks = events.filter((e) => e.content_block).map((e) => e.content_block);
+  assert.deepEqual(blocks.map((b) => b.id ?? b.type), ['a', 'text', 'b', 'text']);
+  const parts = events.filter((e) => e.type === 'content_block_delta').map((e) => e.delta);
+  assert.deepEqual(parts.map((d) => d.text ?? JSON.parse(d.partial_json)), [{ path: 'a.txt' }, 'between', {}, 'after']);
+});
 
 test('integration: SSE streaming with fragmented tool-call arguments', async (t) => {
   const seen = [];
@@ -3637,6 +3663,8 @@ test('truncated foreground stream recovers through opencode serve before surfaci
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const tool_calls = [{ index: 0, id: 'partial', function: { name: 'write_file', arguments: '{' } }];
+      res.write(sse({ choices: [{ delta: { tool_calls } }] }));
       res.write(sse({ choices: [{ index: 0, delta: { content: "I'm running as **SubQ Sav" }, finish_reason: null }] }));
       res.end(); // truncated: no finish_reason, no [DONE]
     });
@@ -3659,6 +3687,8 @@ test('truncated foreground stream recovers through opencode serve before surfaci
     body: fullAnthropicBody({ stream: true, model: 'claude-code/opencode/muse-ember-1.1-free' }),
   });
   const firstEvents = parseSseEvents(first.raw);
+  const starts = firstEvents.filter((e) => e.event === 'content_block_start');
+  assert.deepEqual(starts.map((e) => [e.data.index, e.data.content_block.type]), [[0, 'text'], [1, 'text']]);
   const firstText = firstEvents
     .filter((e) => e.event === 'content_block_delta' && e.data.delta?.type === 'text_delta')
     .map((e) => e.data.delta.text)
