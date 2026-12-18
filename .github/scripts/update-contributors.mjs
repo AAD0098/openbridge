@@ -58,7 +58,7 @@ export function replaceContributorsBlock(readme, block) {
   return `${readme.slice(0, start + START_MARKER.length)}\n${block}\n${readme.slice(end)}`;
 }
 
-async function fetchContributors() {
+function apiHeaders() {
   const token = String(process.env.GITHUB_TOKEN || '').trim();
   const headers = {
     Accept: 'application/vnd.github+json',
@@ -66,19 +66,32 @@ async function fetchContributors() {
     'X-GitHub-Api-Version': '2022-11-28',
   };
   if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
+}
 
+async function fetchApiPage(url, headers, label) {
+  const res = await fetch(url, { headers });
+  if (!res.ok) {
+    const detail = (await res.text()).replace(/\s+/g, ' ').slice(0, 300);
+    throw new Error(`${label} failed (${res.status}): ${detail}`);
+  }
+  const payload = await res.json();
+  if (!Array.isArray(payload)) {
+    throw new Error(`${label} returned an unexpected response`);
+  }
+  return payload;
+}
+
+async function fetchContributors() {
+  const headers = apiHeaders();
   const byLogin = new Map();
+
   for (let page = 1; page <= MAX_PAGES; page += 1) {
-    const url = `https://api.github.com/repos/${REPO}/contributors?per_page=100&page=${page}`;
-    const res = await fetch(url, { headers });
-    if (!res.ok) {
-      const detail = (await res.text()).replace(/\s+/g, ' ').slice(0, 300);
-      throw new Error(`GitHub contributors API failed (${res.status}): ${detail}`);
-    }
-    const payload = await res.json();
-    if (!Array.isArray(payload)) {
-      throw new Error('GitHub contributors API returned an unexpected response');
-    }
+    const payload = await fetchApiPage(
+      `https://api.github.com/repos/${REPO}/contributors?per_page=100&page=${page}`,
+      headers,
+      'GitHub contributors API',
+    );
     for (const item of payload) {
       if (!item || !item.login || item.type === 'Bot' || /\[bot\]$/i.test(item.login)) continue;
       const contributions = Number(item.contributions) || 0;
@@ -89,6 +102,7 @@ async function fetchContributors() {
         byLogin.set(key, {
           login: String(item.login),
           contributions,
+          prCount: previous?.prCount || 0,
           avatar_url: String(item.avatar_url || ''),
           html_url: String(item.html_url || `https://github.com/${item.login}`),
         });
@@ -97,9 +111,42 @@ async function fetchContributors() {
     if (payload.length < 100) break;
   }
 
-  return [...byLogin.values()].sort(
-    (a, b) => b.contributions - a.contributions || a.login.localeCompare(b.login),
-  );
+  // Include authors of merged PRs whose commits are not linked to their GitHub
+  // account (for example, a PR authored from a different commit email).
+  for (let page = 1; page <= MAX_PAGES; page += 1) {
+    const payload = await fetchApiPage(
+      `https://api.github.com/repos/${REPO}/pulls?state=closed&per_page=100&page=${page}`,
+      headers,
+      'GitHub pulls API',
+    );
+    for (const pull of payload) {
+      const login = pull?.user?.login;
+      if (!pull?.merged_at || !login || pull.user.type === 'Bot' || /\[bot\]$/i.test(login)) continue;
+      const key = String(login).toLowerCase();
+      const previous = byLogin.get(key);
+      if (previous) {
+        previous.prCount += 1;
+        if (!previous.avatar_url && pull.user.avatar_url) previous.avatar_url = String(pull.user.avatar_url);
+      } else {
+        byLogin.set(key, {
+          login: String(login),
+          contributions: 0,
+          prCount: 1,
+          avatar_url: String(pull.user.avatar_url || ''),
+          html_url: String(pull.user.html_url || `https://github.com/${login}`),
+        });
+      }
+    }
+    if (payload.length < 100) break;
+  }
+
+  return [...byLogin.values()]
+    .map((contributor) => ({
+      ...contributor,
+      contributions: Math.max(contributor.contributions, contributor.prCount || 0),
+    }))
+    .filter((contributor) => contributor.contributions > 0)
+    .sort((a, b) => b.contributions - a.contributions || a.login.localeCompare(b.login));
 }
 
 async function main() {
