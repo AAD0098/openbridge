@@ -249,6 +249,7 @@ More detail, including the session state machine and truncation recovery:
 | `OPENBRIDGE_SYNC_TIMEOUT_MS` | Per-provider `/models` timeout in ms (default 2000) |
 | `OPENBRIDGE_TRANSLATION=always-openai` | Force OpenAI translation for Claude-family ids |
 | `OPENCODE_ZEN_API_KEY` / `OPENCODE_API_KEY` | Credential override for the Zen gateway |
+| `OPENCODE_GO_BASE_URL` | OpenCode Go gateway override; applies to both discovery and chat routing, and wins over the models cache and `OPENBRIDGE_UPSTREAM_URL` for `opencode-go` |
 | `OPENCODE_AUTH_JSON` | Alternate `auth.json` path |
 | `OPENBRIDGE_NO_UI=1`, `NO_COLOR` | Disable the animated preflight / ANSI colors |
 | `CLAUDE_PATH` | Explicit path to the `claude` executable |

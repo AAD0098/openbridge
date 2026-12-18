@@ -117,6 +117,22 @@ function firstEnv(env, names) {
 }
 
 /**
+ * Base URL for a provider whose endpoint can be overridden from the
+ * environment, or null when the provider has no such override. This is the
+ * single resolution chain shared by discovery (`providerConnection`) and
+ * chat routing (`resolveProviderUpstream`), so the two can never disagree:
+ * for `opencode-go`, `OPENCODE_GO_BASE_URL` wins over the built-in Go
+ * gateway, and neither the models cache nor `OPENBRIDGE_UPSTREAM_URL`
+ * applies to it.
+ */
+function envBaseUrlFor(pid, env) {
+  if (pid === 'opencode-go') {
+    return (firstEnv(env, ['OPENCODE_GO_BASE_URL']) || OPENCODE_GO_BASE_URL).replace(/\/+$/, '');
+  }
+  return null;
+}
+
+/**
  * Candidate OpenCode directories on this machine, in preference order.
  * OpenCode respects XDG_*_HOME; on macOS/Windows it also uses the platform
  * app-data locations, and `~/.opencode` is supported as a legacy fallback.
@@ -715,7 +731,9 @@ async function resolveProviderUpstream({ pid, discovery, auth, config, configMod
     tokenSource = custom.apiKey ? `opencode.json provider.${pid}` : auth[pid] ? 'auth.json' : 'env';
   } else {
     const directory = PROVIDER_DIRECTORY[pid] || {};
-    baseUrl = cacheEntry?.api || directory.baseUrl || firstEnv(env, ['OPENBRIDGE_UPSTREAM_URL']) || null;
+    // Providers with an env-overridable endpoint (opencode-go) resolve the
+    // same way as in providerConnection; see envBaseUrlFor for precedence.
+    baseUrl = envBaseUrlFor(pid, env) || cacheEntry?.api || directory.baseUrl || firstEnv(env, ['OPENBRIDGE_UPSTREAM_URL']) || null;
     if (!baseUrl) {
       throw new OpenBridgeError(`Unknown provider "${pid}": no API base URL found in OpenCode's models cache or OpenBridge's directory.`, {
         hint: `Built-in providers: ${Object.keys(PROVIDER_DIRECTORY).join(', ')}. For anything else, add a custom provider with a baseURL to opencode.json, or set OPENBRIDGE_UPSTREAM_URL.`,
@@ -1061,14 +1079,17 @@ export function findOpenCodeBinary({ env = process.env, platform = process.platf
 }
 
 /**
- * Step 1 gate: is OpenCode installed? True when the binary is on PATH and/or
- * OpenCode's own config/data directories exist.
+ * Step 1 gate: is OpenCode installed? True only with positive evidence of a
+ * usable installation: the binary on PATH, or an auth/config file found by
+ * discovery. A leftover config/data directory on its own (stale or empty,
+ * e.g. after uninstalling) does not count — `dirsFound` is reported only
+ * as a diagnostic for the installation guide.
  */
 export function detectInstallation({ homedir, env = process.env, platform = process.platform } = {}) {
   const binary = findOpenCodeBinary({ env, platform });
   const discovery = findOpenCode({ homedir, env, platform });
   const dirsFound = [...discovery.dirs.data, ...discovery.dirs.config].some((d) => existsSync(d));
-  const installed = Boolean(binary || discovery.found || dirsFound);
+  const installed = Boolean(binary || discovery.found);
   return { installed, binary, discovery, dirsFound };
 }
 
@@ -1087,7 +1108,7 @@ export function providerConnection({ pid, discovery, env = process.env }) {
   }
   if (pid === 'opencode-go') {
     return {
-      baseUrl: (firstEnv(env, ['OPENCODE_GO_BASE_URL']) || OPENCODE_GO_BASE_URL).replace(/\/+$/, ''),
+      baseUrl: envBaseUrlFor(pid, env),
       compat: 'openai',
       authScheme: 'bearer',
       nativeAnthropic: false,

@@ -1060,6 +1060,31 @@ test('resolveUpstream: anthropic provider gets native passthrough with x-api-key
   assert.equal(up.baseUrl, 'https://api.anthropic.com/v1'); // built-in directory fallback
 });
 
+test('resolveUpstream: OPENCODE_GO_BASE_URL routes opencode-go chat to the same URL as discovery', async () => {
+  const discovery = {
+    found: true,
+    auth: { opencode: { type: 'api', key: 'oc_sk_go_1234567890' } },
+    config: {},
+    modelsCache: {
+      'opencode-go': {
+        api: 'https://stale-cache.example/v1',
+        npm: '@ai-sdk/openai-compatible',
+        models: { 'glm-5.3': { id: 'glm-5.3', tool_call: true } },
+      },
+    },
+  };
+  const env = { OPENCODE_GO_BASE_URL: 'https://my-proxy.example/v1/', OPENBRIDGE_UPSTREAM_URL: 'https://generic.example/v1' };
+  const up = await resolveUpstream({ discovery, providerOverride: 'opencode-go', env });
+  assert.equal(up.baseUrl, 'https://my-proxy.example/v1');
+  // Discovery resolves the identical URL (same precedence chain).
+  assert.equal(providerConnection({ pid: 'opencode-go', discovery, env }).baseUrl, up.baseUrl);
+
+  // Unset: built-in Go gateway, unchanged from before (cache/generic env ignored).
+  const fallback = await resolveUpstream({ discovery, providerOverride: 'opencode-go', env: {} });
+  assert.equal(fallback.baseUrl, 'https://opencode.ai/zen/go/v1');
+  assert.equal(providerConnection({ pid: 'opencode-go', discovery, env: {} }).baseUrl, fallback.baseUrl);
+});
+
 test('resolveUpstream: unknown provider and missing credentials fail with actionable hints', async () => {
   const emptyDiscovery = { found: true, auth: {}, config: {}, modelsCache: {} };
   await assert.rejects(
@@ -1375,6 +1400,17 @@ test('installation: detects opencode binary on PATH, config dirs, or nothing', a
   const dirsOnly = detectInstallation({ homedir: cfgHome, env: {}, platform: 'linux' });
   assert.equal(dirsOnly.installed, true);
   assert.equal(dirsOnly.binary, null);
+
+  // stale/empty config+data dirs with no binary and no auth/config file:
+  // not installed (the guide must not be skipped), dirs still reported
+  const staleHome = await mkdtemp(join(tmpdir(), 'ob-stale-'));
+  t.after(() => rm(staleHome, { recursive: true, force: true }));
+  await mkdir(join(staleHome, '.config', 'opencode'), { recursive: true });
+  await mkdir(join(staleHome, '.local', 'share', 'opencode'), { recursive: true });
+  const stale = detectInstallation({ homedir: staleHome, env: {}, platform: 'linux' });
+  assert.equal(stale.installed, false);
+  assert.equal(stale.binary, null);
+  assert.equal(stale.dirsFound, true);
 
   // nothing at all -> install guide with auth login instructions
   const emptyHome = await mkdtemp(join(tmpdir(), 'ob-empty-'));
