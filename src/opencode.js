@@ -3412,9 +3412,13 @@ function withStateLock(file, fn) {
         sleepSync(10);
         continue;
       }
-      if (err && (err.code === 'EACCES' || err.code === 'EROFS' || err.code === 'EPERM')) {
-        return false;
+      if (err && (err.code === 'EACCES' || err.code === 'EPERM' || err.code === 'EBUSY')) {
+        // Windows can surface a transient access/sharing error while another
+        // writer is releasing the lock; retry until the acquisition deadline.
+        sleepSync(10);
+        continue;
       }
+      if (err && err.code === 'EROFS') return false;
       break;
     }
   }
@@ -3485,6 +3489,10 @@ async function withStateLockAsync(file, fn) {
       try { await fd.writeFile(`${token}\n`); } finally { await fd.close(); }
       break;
     } catch (err) {
+      if (err && (err.code === 'EACCES' || err.code === 'EPERM' || err.code === 'EBUSY')) {
+        await delay(10);
+        continue;
+      }
       if (err?.code !== 'EEXIST') return false;
       try {
         const st = await statAsync(lockFile);
