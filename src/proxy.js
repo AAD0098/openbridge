@@ -2038,9 +2038,9 @@ function resolveSafeBackgroundRoute({ defaultRoute, haikuRoute, requestedRoute, 
 }
 
 /** Pick a provider/model failover target for a background/alias 401/403. */
-function selectFailoverRoute({ requestedRoute, defaultRoute, haikuRoute, providers, invalidProviders, catalog, sessionId, opts, log }) {
+async function selectFailoverRoute({ requestedRoute, defaultRoute, haikuRoute, providers, invalidProviders, catalog, sessionId, opts, log }) {
   try {
-    const sessionRef = sessionId ? lookupSessionModelRef(sessionId, opts) : null;
+    const sessionRef = sessionId ? await lookupSessionModelRef(sessionId, opts) : null;
     if (sessionRef) {
       const parsed = parseModelRef(sessionRef, { providers, defaultRoute, haikuRoute, aliasMap: catalog?.aliasMap });
       if (parsed && providers.has(parsed.provider) && !invalidProviders.has(parsed.provider)) return parsed;
@@ -2433,6 +2433,9 @@ async function endResponse(res) {
 }
 
 function normalizeSessionId(value) {
+  if (typeof value === 'string' && value.includes(',')) {
+    return normalizeSessionId(value.split(','));
+  }
   if (Array.isArray(value)) {
     const uniq = [...new Set(value.map((v) => String(v || '').trim()).filter(Boolean))];
     return uniq.length === 1 ? normalizeSessionId(uniq[0]) : null;
@@ -2447,7 +2450,13 @@ function normalizeSessionId(value) {
 function resolveRequestSessionId(body, opts, req) {
   for (const k of ['x-openbridge-session-id', 'x-claude-session-id', 'x-session-id']) {
     const val = req?.headers?.[k];
-    if (val !== undefined) { const id = normalizeSessionId(val); if (id || Array.isArray(val)) return id; }
+    if (val === undefined || val === null) continue;
+    // An explicit header is authoritative: if it is empty, skip it; if it is
+    // malformed or conflicts with another value, return null (ephemeral) and
+    // never fall through to body metadata/pins from a different identifier.
+    if (typeof val === 'string' && !val.trim()) continue;
+    if (Array.isArray(val) && !val.some((v) => String(v ?? '').trim())) continue;
+    return normalizeSessionId(val);
   }
   const meta = body?.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata) ? body.metadata : null;
   return (
@@ -2671,7 +2680,7 @@ async function handleMessages(req, res, opts, log) {
 
     invalidProviders.add(current.provider);
     warnAuthOnce(current.provider);
-    const next = selectFailoverRoute({
+    const next = await selectFailoverRoute({
       requestedRoute: current,
       defaultRoute,
       haikuRoute,

@@ -171,6 +171,17 @@ mid-conversation without restarting.
   `~/.cache/openbridge/state.json` (honours `XDG_CACHE_HOME`), and resuming that
   session restores it — even if other sessions chose different models since.
   Only the 100 most recent sessions are kept.
+- Session identity is resolved in order: explicit `x-openbridge-session-id`,
+  `x-claude-session-id`, or `x-session-id` headers; then body
+  `metadata.session_id` / `session_id` (or camelCase); then Claude
+  `metadata.user_id` / `user_id` extraction patterns; then the
+  `--resume <id>` / proxy session-id fallback. A malformed or conflicting explicit
+  header is treated as an ephemeral session and never falls through to another
+  session's saved pin; missing or ambiguous identity is ephemeral too.
+- Temporary launch settings live in a dedicated per-launch directory under
+  `~/.cache/openbridge/` (directory mode `0700`, `settings.json` mode `0600`
+  where supported). They are removed on normal exit and signals, and stale
+  entries older than 24 hours are swept at launch after crashes.
 - Resume from your terminal (`openbridge claude --resume`). Claude Code's
   in-session `/resume` uses a background daemon that cannot reach the local
   proxy, so it will not restore the model.

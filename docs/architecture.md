@@ -119,8 +119,24 @@ Claude-family ids.
 
 ## Session model memory
 
-Claude Code sessions are identified from the request metadata (or an explicit
-resume id). A `/model` pick is stored in:
+Claude Code sessions are identified with a stable contract, in this order:
+
+1. Explicit headers: `x-openbridge-session-id`, then `x-claude-session-id`, then
+   `x-session-id`.
+2. Body metadata: `metadata.session_id` / `metadata.sessionId`, then
+   `session_id` / `sessionId`.
+3. Existing Claude extraction patterns from `metadata.user_id` / `user_id`.
+4. The CLI `--resume <id>` / proxy `resumeSessionId` / `sessionId` fallback.
+
+A malformed or conflicting explicit header is authoritative but invalid: it is
+rejected as an ephemeral session and never falls through to body metadata or
+another session's pin. Missing or ambiguous identity is likewise ephemeral
+(`null`), so unrelated requests never share a saved pin. The session lookup on
+the request path uses an async state read with a 5-second stat-validated cache
+(and immediate post-write updates); other processes' writes invalidate it via
+file metadata changes.
+
+A `/model` pick is stored in:
 
 ```
 ~/.cache/openbridge/state.json          # honours XDG_CACHE_HOME
@@ -138,9 +154,10 @@ environment, so the model cannot be restored that way.
 
 If a stored session pin points at a provider that now returns 401/403 (expired
 key, revoked access), the proxy records the provider as invalid for the rest of
-the process, fails over to a working route, and rewrites the session entry to the
-route that actually served the answer. A poisoned pin therefore heals instead of
-breaking every future resume.
+the process, fails over to the session's saved working route (or the default
+route when that is unusable), and rewrites the session entry to the route that
+actually served the answer. A poisoned pin therefore heals instead of breaking
+every future resume.
 
 ## Streaming and truncation recovery
 
@@ -186,6 +203,13 @@ cmd.exe /d /s /c "<quoted command>"
 with `shell: false`, `windowsVerbatimArguments: true`, and MSVCRT-style argument
 quoting. This removes the DEP0190 warning, avoids command injection through
 model names or user paths, and keeps behavior identical on macOS and Linux.
+
+Temporary Claude `--settings` files are created in a dedicated per-launch
+directory (`<cache>/openbridge/launch-settings-<pid>-<timestamp>/settings.json`)
+with restricted permissions (`0700` directory, `0600` file where supported).
+They are removed on normal exit and signal shutdown; a startup sweep removes
+stale launch-settings files/directories older than 24 hours left by crashes
+while preserving fresh ones and `state.json`.
 
 ## Testing
 

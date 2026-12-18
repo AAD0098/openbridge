@@ -764,6 +764,9 @@ async function main() {
     note(`could not create isolated Claude settings: ${err.message}`);
   }
   process.once('exit', cleanupLaunchFiles);
+  // Observation-only hook: cleans up on fatal uncaught exceptions/unhandled
+  // rejections without changing Node's default crash behavior.
+  process.on('uncaughtExceptionMonitor', cleanupLaunchFiles);
   if (resumeMode && !explicitModel) {
     note("resuming: keeping the session's own model (use openbridge -m to override)");
   }
@@ -799,6 +802,7 @@ async function main() {
     cleanupUi();
     cleanupLaunchFiles();
     process.removeListener('exit', cleanupLaunchFiles);
+    process.removeListener('uncaughtExceptionMonitor', cleanupLaunchFiles);
   }
   // No forced process.exit: let the event loop drain so fetch/undici sockets
   // close cleanly (a forced exit on Windows can trip libuv's UV_HANDLE_CLOSING
