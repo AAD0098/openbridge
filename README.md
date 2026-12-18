@@ -347,31 +347,16 @@ to GitHub Releases — the package is not published to the npm registry. See
 Thanks to everyone who has contributed to **OpenBridge**!
 
 <!-- contributors:start -->
-<p align="center">
-  <a href="https://github.com/d-kavinraja" title="d-kavinraja (33 contributions)">
-    <img src="https://avatars.githubusercontent.com/u/119875375?v=4" width="64" height="64" alt="d-kavinraja" loading="lazy">
-  </a>
-  <a href="https://github.com/kanalia7355" title="kanalia7355 (2 contributions)">
-    <img src="https://avatars.githubusercontent.com/u/176662401?v=4" width="64" height="64" alt="kanalia7355" loading="lazy">
-  </a>
-  <a href="https://github.com/SANTHAN-KUMAR" title="SANTHAN-KUMAR (2 contributions)">
-    <img src="https://avatars.githubusercontent.com/u/74782855?v=4" width="64" height="64" alt="SANTHAN-KUMAR" loading="lazy">
-  </a>
-  <a href="https://github.com/cyber-suraj" title="cyber-suraj (1 contribution)">
-    <img src="https://avatars.githubusercontent.com/u/227524624?v=4" width="64" height="64" alt="cyber-suraj" loading="lazy">
-  </a>
-  <a href="https://github.com/jay23606" title="jay23606 (1 contribution)">
-    <img src="https://avatars.githubusercontent.com/u/4602056?v=4" width="64" height="64" alt="jay23606" loading="lazy">
-  </a>
-  <a href="https://github.com/mikemikimike" title="mikemikimike (1 contribution)">
-    <img src="https://avatars.githubusercontent.com/u/186855910?v=4" width="64" height="64" alt="mikemikimike" loading="lazy">
-  </a>
-  <a href="https://github.com/Phantom6Paradise7" title="Phantom6Paradise7 (1 contribution)">
-    <img src="https://avatars.githubusercontent.com/u/246823359?v=4" width="64" height="64" alt="Phantom6Paradise7" loading="lazy">
-  </a>
-  <a href="https://github.com/zt90nqm" title="zt90nqm (1 contribution)">
-    <img src="https://avatars.githubusercontent.com/u/180528325?v=4" width="64" height="64" alt="zt90nqm" loading="lazy">
-  </a>
+<p align="left">
+  <a href="https://github.com/d-kavinraja" title="d-kavinraja (39 contributions)"><img src="assets/contributors/d-kavinraja.svg" width="64" height="64" alt="d-kavinraja"></a>
+  <a href="https://github.com/kanalia7355" title="kanalia7355 (2 contributions)"><img src="assets/contributors/kanalia7355.svg" width="64" height="64" alt="kanalia7355"></a>
+  <a href="https://github.com/SANTHAN-KUMAR" title="SANTHAN-KUMAR (2 contributions)"><img src="assets/contributors/SANTHAN-KUMAR.svg" width="64" height="64" alt="SANTHAN-KUMAR"></a>
+  <a href="https://github.com/cyber-suraj" title="cyber-suraj (1 contribution)"><img src="assets/contributors/cyber-suraj.svg" width="64" height="64" alt="cyber-suraj"></a>
+  <a href="https://github.com/jay23606" title="jay23606 (1 contribution)"><img src="assets/contributors/jay23606.svg" width="64" height="64" alt="jay23606"></a>
+  <a href="https://github.com/mikemikimike" title="mikemikimike (1 contribution)"><img src="assets/contributors/mikemikimike.svg" width="64" height="64" alt="mikemikimike"></a>
+  <a href="https://github.com/mnhimnhi" title="mnhimnhi (1 contribution)"><img src="assets/contributors/mnhimnhi.svg" width="64" height="64" alt="mnhimnhi"></a>
+  <a href="https://github.com/Phantom6Paradise7" title="Phantom6Paradise7 (1 contribution)"><img src="assets/contributors/Phantom6Paradise7.svg" width="64" height="64" alt="Phantom6Paradise7"></a>
+  <a href="https://github.com/zt90nqm" title="zt90nqm (1 contribution)"><img src="assets/contributors/zt90nqm.svg" width="64" height="64" alt="zt90nqm"></a>
 </p>
 <!-- contributors:end -->
 
