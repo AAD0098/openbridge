@@ -117,7 +117,7 @@ are completely untouched.
 `;
 
 export function parseCli(argv) {
-  const flags = { model: null, haikuModel: null, provider: null, list: false, verbose: false, help: false, version: false };
+  const flags = { model: null, haikuModel: null, provider: null, list: false, refresh: false, verbose: false, help: false, version: false };
   const claudeArgs = [];
   let command = null;
 
@@ -149,15 +149,15 @@ export function parseCli(argv) {
       flags.version = true;
       continue;
     }
-    if (a === '--') continue;
+    if (a === '--') { claudeArgs.push(...argv.slice(i + 1)); break; }
     if (a === '--list') { flags.list = true; continue; }
     if (a === '--refresh') { flags.refresh = true; continue; }
     if (a === '--verbose') { flags.verbose = true; continue; }
     if (a === '--help' || a === '-h') { flags.help = true; continue; }
     if (a === '--version' || a === '-v') { flags.version = true; continue; }
-    if (a === '--model' || a === '-m') { flags.model = argv[++i] || needValue(a); continue; }
-    if (a === '--haiku-model') { flags.haikuModel = argv[++i] || needValue(a); continue; }
-    if (a === '--provider' || a === '-p') { flags.provider = argv[++i] || needValue(a); continue; }
+    if (a === '--model' || a === '-m') { if (!argv[i + 1] || argv[i + 1].startsWith('-')) needValue(a); flags.model = argv[++i]; continue; }
+    if (a === '--haiku-model') { if (!argv[i + 1] || argv[i + 1].startsWith('-')) needValue(a); flags.haikuModel = argv[++i]; continue; }
+    if (a === '--provider' || a === '-p') { if (!argv[i + 1] || argv[i + 1].startsWith('-')) needValue(a); flags.provider = argv[++i]; continue; }
     if (a.startsWith('--model=')) { flags.model = a.slice('--model='.length) || needValue('--model'); continue; }
     if (a.startsWith('--haiku-model=')) { flags.haikuModel = a.slice('--haiku-model='.length) || needValue('--haiku-model'); continue; }
     if (a.startsWith('--provider=')) { flags.provider = a.slice('--provider='.length) || needValue('--provider'); continue; }
@@ -349,7 +349,7 @@ async function main() {
     return;
   }
   if (flags.help) {
-    process.stdout.write(`${HELP}\n`);
+    process.stderr.write(`${HELP}\n`);
     process.exitCode = 0;
     return;
   }

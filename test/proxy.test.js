@@ -4377,6 +4377,7 @@ test('cli & runner: -r=<id> sets resume mode, missing/empty flag values emit cle
   assert.equal(hasResumeFlag(['-p', 'hi']), false);
 
   assert.throws(() => parseCli(['--provider']), (err) => err.usageError === true && /requires a value/.test(err.message));
+  assert.throws(() => parseCli(['--model', '--list']), (err) => err.usageError === true && /requires a value/.test(err.message));
   assert.throws(() => parseCli(['--model=']), (err) => err.usageError === true && /requires a value/.test(err.message));
   assert.throws(() => parseCli(['--provider=']), (err) => err.usageError === true && /requires a value/.test(err.message));
 
