@@ -264,6 +264,11 @@ More detail, including the session state machine and truncation recovery:
 | `OPENBRIDGE_NO_UI=1`, `NO_COLOR` | Disable the animated preflight / ANSI colors |
 | `CLAUDE_PATH` | Explicit path to the `claude` executable |
 
+## Local API
+
+- **`GET /v1/models`** returns the Anthropic-shaped model catalog (`data`, `has_more`, `first_id`, `last_id`, `next_cursor`). It accepts `limit` (integer `1`–`1000`, default `1000`), `after_id` and `before_id` cursors (mutually exclusive), `search`/`q`/`query` substring matching, `provider`, `free=true|false`, `lifecycle=active|deprecated|retired`, and `capability=chat|text`. Invalid values return `400 invalid_request_error`; unknown cursors also return `400`. `next_cursor` is the id to pass as `after_id` (or `before_id` when paging backwards) for the next page. Model metadata has no reliable creation timestamp, so `created_at` is omitted unless a provider supplies one; OpenBridge does not fabricate a constant date. When normalized served ids collide, OpenBridge keeps the explicit/default or canonical raw route, drops the shadowed duplicate, and warns.
+- **Anthropic-native passthrough** preserves safe upstream response metadata (`request-id`, `x-request-id`, `retry-after`, `anthropic-ratelimit-*`, `x-ratelimit-*`, and equivalents) while stripping hop-by-hop headers. Transparent OpenAI translation preserves Anthropic-style `msg_` ids without double-prefixing.
+
 ## Design constraints
 
 OpenBridge is deliberately small:
