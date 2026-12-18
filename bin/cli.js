@@ -48,11 +48,16 @@ import {
 import { createPreflight, isPrintMode, supportsAnsi } from '../src/ui.js';
 import { VERSION } from '../src/version.js';
 
+let activeUiCleanup = null;
+
 const HELP = `openbridge — run Claude Code on your local OpenCode models (incl. free Zen models)
 
 USAGE
   openbridge [flags] claude [claude-flags...]
   openbridge [flags] --claude [claude-flags...]   # --claude is an exact alias
+  openbridge [flags] -- [claude-flags...]        # -- ends OpenBridge flag parsing
+
+Running openbridge without a command prints this usage to stderr and exits 1.
 
 FLAGS (must come before the "claude" subcommand)
   -m, --model <id>        OpenCode model id to use (e.g. big-pickle, claude-sonnet-5,
@@ -63,7 +68,10 @@ FLAGS (must come before the "claude" subcommand)
   --haiku-model <id>      Model for Claude Code's lightweight background/sub-agent calls
                           (default: same as --model, or opencode.json "small_model")
   --list                  List the active provider's chat-capable models, then exit
+  --refresh               Refresh the catalog via "opencode models --refresh"
+                          (falls back cleanly when OpenCode lacks the flag)
   --verbose               Log proxy translation + model routing to stderr
+  --                      Stop OpenBridge option parsing; forward the rest to claude
   -h, --help              Show this help
   -v, --version           Show version
 
@@ -77,14 +85,17 @@ to that provider automatically. Your
 opencode.json "model" (or the best model of your highest-priority connected
 provider) becomes the default, never a hardcoded free id.
 
-  --refresh               Refresh the catalog via "opencode models --refresh"
-                          (falls back cleanly when OpenCode lacks the flag)
+ALIASES
+  claude, --claude, claude-code   Launch Claude Code; arguments after it are forwarded
+  help                            Same as --help
+  version                         Same as --version
 
 EXAMPLES
   openbridge claude                       # zero-config session (auto default model)
   openbridge claude --resume              # resume a bridged session with its saved /model pick
   openbridge claude -r <session-id>       # resume a specific session and restore its model
   openbridge claude --continue            # flags after "claude" are forwarded untouched
+  openbridge -- --help                    # forward --help to Claude without OpenBridge parsing
   openbridge -m big-pickle claude -p "explain this repo"
   openbridge --provider openrouter claude # use your openrouter credentials instead
   openbridge --provider openrouter --list # inspect that provider's models
@@ -117,7 +128,7 @@ are completely untouched.
 `;
 
 export function parseCli(argv) {
-  const flags = { model: null, haikuModel: null, provider: null, list: false, verbose: false, help: false, version: false };
+  const flags = { model: null, haikuModel: null, provider: null, list: false, refresh: false, verbose: false, help: false, version: false };
   const claudeArgs = [];
   let command = null;
 
@@ -149,15 +160,23 @@ export function parseCli(argv) {
       flags.version = true;
       continue;
     }
-    if (a === '--') continue;
+    if (a === '--') {
+      // OpenBridge flags end here. With no explicit subcommand, `--` implies
+      // `claude`; a first token that is itself a claude alias is consumed.
+      const rest = argv.slice(i + 1);
+      command = 'claude';
+      if (rest[0] === 'claude' || rest[0] === '--claude' || rest[0] === 'claude-code') claudeArgs.push(...rest.slice(1));
+      else claudeArgs.push(...rest);
+      break;
+    }
     if (a === '--list') { flags.list = true; continue; }
     if (a === '--refresh') { flags.refresh = true; continue; }
     if (a === '--verbose') { flags.verbose = true; continue; }
     if (a === '--help' || a === '-h') { flags.help = true; continue; }
     if (a === '--version' || a === '-v') { flags.version = true; continue; }
-    if (a === '--model' || a === '-m') { flags.model = argv[++i] || needValue(a); continue; }
-    if (a === '--haiku-model') { flags.haikuModel = argv[++i] || needValue(a); continue; }
-    if (a === '--provider' || a === '-p') { flags.provider = argv[++i] || needValue(a); continue; }
+    if (a === '--model' || a === '-m') { if (!argv[i + 1] || argv[i + 1].startsWith('-')) needValue(a); flags.model = argv[++i]; continue; }
+    if (a === '--haiku-model') { if (!argv[i + 1] || argv[i + 1].startsWith('-')) needValue(a); flags.haikuModel = argv[++i]; continue; }
+    if (a === '--provider' || a === '-p') { if (!argv[i + 1] || argv[i + 1].startsWith('-')) needValue(a); flags.provider = argv[++i]; continue; }
     if (a.startsWith('--model=')) { flags.model = a.slice('--model='.length) || needValue('--model'); continue; }
     if (a.startsWith('--haiku-model=')) { flags.haikuModel = a.slice('--haiku-model='.length) || needValue('--haiku-model'); continue; }
     if (a.startsWith('--provider=')) { flags.provider = a.slice('--provider='.length) || needValue('--provider'); continue; }
@@ -359,7 +378,7 @@ async function main() {
   }
   if (!command) {
     process.stderr.write('Hint: run `openbridge claude` to start Claude Code.\n\n');
-    process.stdout.write(`${HELP}\n`);
+    process.stderr.write(`${HELP}\n`);
     process.exitCode = 1;
     return;
   }
@@ -403,7 +422,9 @@ async function main() {
     uiCleaned = true;
     detachSignals();
     ui.cleanup();
+    if (activeUiCleanup === cleanupUi) activeUiCleanup = null;
   };
+  activeUiCleanup = cleanupUi;
   const onSignal = (sig) => {
     cleanupUi();
     const exitCode = sig === 'SIGINT' ? 130 : 143;
@@ -830,14 +851,23 @@ function invokedAsEntry() {
   }
 }
 
+export function handleEntrypointError(err, cleanup = null) {
+  // The top-level catch is the last chance to restore the terminal after an
+  // unexpected startup error, so run the active preflight cleanup first.
+  try {
+    if (typeof cleanup === 'function') cleanup();
+  } catch {
+    /* best effort: never hide the original startup error */
+  }
+  if (err && err.usageError) {
+    // CLI usage mistakes get a clean, actionable message (no stack trace).
+    process.stderr.write(`${err.message}\n`);
+  } else {
+    process.stderr.write(`openbridge: unexpected error: ${err.stack || err.message}\n`);
+  }
+  process.exitCode = 1;
+}
+
 if (invokedAsEntry()) {
-  main().catch((err) => {
-    if (err && err.usageError) {
-      // CLI usage mistakes get a clean, actionable message (no stack trace).
-      process.stderr.write(`${err.message}\n`);
-    } else {
-      process.stderr.write(`openbridge: unexpected error: ${err.stack || err.message}\n`);
-    }
-    process.exitCode = 1;
-  });
+  main().catch((err) => handleEntrypointError(err, activeUiCleanup));
 }
