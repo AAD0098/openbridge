@@ -159,6 +159,30 @@ route when that is unusable), and rewrites the session entry to the route that
 actually served the answer. A poisoned pin therefore heals instead of breaking
 every future resume.
 
+### Aliases and pin concurrency
+
+`opencode.json[c]` can define `aliases` and `background_model`;
+`OPENBRIDGE_ALIASES` (JSON or `name=provider/model` pairs) supplies per-launch
+aliases. Targets are validated against the connected chat catalog before the
+proxy starts: a missing target raises `INVALID_ALIAS_TARGET`, while a malformed
+map raises `INVALID_ALIAS_CONFIG`. Aliases resolve before built-in tier names,
+so a configured alias wins. Tier detection is anchored to the whole model id
+(`haiku`, `sonnet`, `opus`, `small-fast`, `background`, etc.); a provider model
+such as `acme/opus-coder-v2` is not misclassified.
+
+Background/alias routing checks the session's usable active route first (the
+`preferredRoute`), then the requested/background route, haiku route, and default
+route, skipping providers whose credentials failed in this process. If there is
+no usable session route, the configured background alias or `background_model`
+is used before the default.
+
+State writes are optimistic: `state.json` carries an overall `revision`, and
+each session entry carries its own `revision`. Normal and heal writes pass the
+revision and expected model they read; `rememberSessionModel` compares both
+inside the state lock before writing and returns `false` on a conflict. A stale
+writer therefore cannot overwrite a newer user pick, and a heal cannot regress a
+pin that changed while the request was in flight.
+
 ## Streaming and truncation recovery
 
 Two failure modes are handled explicitly:
