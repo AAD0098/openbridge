@@ -3631,7 +3631,7 @@ export function rememberSessionModel({ sessionId, provider = null, modelId = nul
     if (expectedRevision !== undefined && currentRev !== expectedRevision) return false;
     if (expectedModel !== undefined && currentModel !== (expectedModel ? normalizeServedModel(expectedModel) : null)) return false;
     const sessions = { ...previous, [sid]: { model: served, updatedAt: new Date(now).toISOString(), revision: currentRev + 1 } };
-    return writeOpenbridgeState({ revision: (Number.isInteger(state.revision) ? state.revision : 0) + 1, sessions: prunedSessions(sessions) }, opts);
+    return writeOpenbridgeState({ ...state, revision: (Number.isInteger(state.revision) ? state.revision : 0) + 1, sessions: prunedSessions(sessions) }, opts);
   });
 }
 
@@ -3656,6 +3656,7 @@ export async function rememberSessionModelAsync({ sessionId, provider = null, mo
       revision: currentRev + 1,
     } };
     return writeOpenbridgeStateForWrite({
+      ...state,
       revision: (Number.isInteger(state.revision) ? state.revision : 0) + 1,
       sessions: prunedSessions(sessions),
     }, file);
@@ -3706,7 +3707,12 @@ export const readSessionModelSelection = readSessionModel;
  */
 export function rememberModelSelection({ provider, modelId, now = Date.now(), ...opts } = {}) {
   if (!provider || !modelId) return false;
-  return writeOpenbridgeState({ lastModel: provider + '/' + modelId, updatedAt: new Date(now).toISOString() }, opts);
+  const file = openbridgeStatePath(opts);
+  return withStateLock(file, () => {
+    const raw = readJsonFile(file);
+    const state = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    return writeOpenbridgeState({ ...state, lastModel: provider + '/' + modelId, updatedAt: new Date(now).toISOString() }, opts);
+  });
 }
 
 /** Legacy global remembered pick, if any (normalized without `claude-code/`). */

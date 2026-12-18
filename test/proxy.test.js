@@ -3742,6 +3742,20 @@ test('session state: stores claude-code ids, collapses doubled providers, prunes
   assert.equal(readSessionModel('unknown-session', { env: stateEnv }), null);
 });
 
+test('session state: preserves unknown top-level keys when updating a session', async (t) => {
+  const cacheHome = await mkdtemp(join(tmpdir(), 'ob-state-merge-'));
+  t.after(() => rm(cacheHome, { recursive: true, force: true }));
+  const env = { XDG_CACHE_HOME: cacheHome };
+  const file = join(cacheHome, 'openbridge', 'state.json');
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, JSON.stringify({ favorites: ['model-a'], stats: { count: 4 }, sessions: { existing: { model: 'google/model-b', custom: true } } }));
+  rememberSessionModel({ sessionId: 'new', provider: 'google', modelId: 'model-c', env });
+  const state = JSON.parse(await readFile(file, 'utf8'));
+  assert.deepEqual(state.favorites, ['model-a'], 'expected favorites to survive session update');
+  assert.deepEqual(state.stats, { count: 4 });
+  assert.equal(state.sessions.existing.custom, true);
+});
+
 test('model ids: /v1/models serves claude-code/<provider>/<model-id>, collapses nvidia/nvidia and forwards the raw upstream id', async (t) => {
   const rawNvidia = 'nvidia/nemotron-3-ultra-550b-a55b';
   const servedNvidia = 'claude-code/nvidia/nemotron-3-ultra-550b-a55b';
