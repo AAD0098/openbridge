@@ -1405,7 +1405,6 @@ let liveCatalogCache = null;
 async function serviceApiFetch(baseUrl, password, apiPath, { fetchImpl = fetch, timeoutMs = 2500 } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  if (typeof timer.unref === 'function') timer.unref();
   try {
     const headers = { accept: 'application/json' };
     if (password) {
@@ -2949,7 +2948,6 @@ export async function serveChat({
   const call = async (method, path, payload, callTimeoutMs = requestTimeoutMs, ignoreCallerSignal = false) => {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), callTimeoutMs);
-    if (typeof timer.unref === 'function') timer.unref();
     const callerSignal = !ignoreCallerSignal && signal && typeof signal.addEventListener === 'function' ? signal : null;
     const onCallerAbort = () => {
       if (!ctrl.signal.aborted) ctrl.abort();
@@ -3001,8 +2999,7 @@ export async function serveChat({
   const waitPoll = (ms) =>
     new Promise((resolve) => {
       if (!signal || typeof signal.addEventListener !== 'function') {
-        const timer = setTimeout(resolve, ms);
-        if (typeof timer.unref === 'function') timer.unref();
+        setTimeout(resolve, ms);
         return;
       }
       if (signal.aborted) {
@@ -3017,7 +3014,6 @@ export async function serveChat({
         resolve();
       };
       timer = setTimeout(finish, ms);
-      if (typeof timer.unref === 'function') timer.unref();
       signal.addEventListener('abort', onAbort, { once: true });
     });
 
