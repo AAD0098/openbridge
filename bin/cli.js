@@ -20,6 +20,7 @@ import {
   detectInstallation,
   detectOpencodeCliVersion,
   fetchOpencodeServiceCatalog,
+  formatStats,
   installationGuide,
   listConnectedProviders,
   mergeDiscoveryAuth,
@@ -28,7 +29,9 @@ import {
   normalizeServedModel,
   readFavorites,
   readSessionModel,
+  readStats,
   removeFavorite,
+  resetStats,
   resolveModelAliases,
   resolveUpstream,
   runOpencodeModels,
@@ -94,6 +97,7 @@ provider) becomes the default, never a hardcoded free id.
 ALIASES
   claude, --claude, claude-code   Launch Claude Code; arguments after it are forwarded
   favorites <add|remove|list>     Manage favorite/pinned models (also pin/unpin)
+  stats [--json] [--reset] [--since <window>]  Show or reset local usage/latency/failover stats
   help                            Same as --help
   version                         Same as --version
 
@@ -139,6 +143,7 @@ export function parseCli(argv) {
   const flags = { model: null, haikuModel: null, provider: null, list: false, favorites: false, refresh: false, verbose: false, help: false, version: false };
   const claudeArgs = [];
   let favoritesArgs = [];
+  let statsArgs = [];
   let command = null;
 
   const needValue = (name) => {
@@ -162,6 +167,7 @@ export function parseCli(argv) {
       continue;
     }
     if (a === 'favorites') { command = 'favorites'; favoritesArgs = argv.slice(i + 1); break; }
+    if (a === 'stats') { command = 'stats'; statsArgs = argv.slice(i + 1); break; }
     if (a === 'pin' || a === 'unpin') {
       command = 'favorites';
       favoritesArgs = [a === 'pin' ? 'add' : 'remove', ...argv.slice(i + 1)];
@@ -205,7 +211,7 @@ export function parseCli(argv) {
     unknownCmd.usageError = true;
     throw unknownCmd;
   }
-  return { flags, command, claudeArgs, favoritesArgs };
+  return { flags, command, claudeArgs, favoritesArgs, statsArgs };
 }
 
 /**
@@ -298,6 +304,27 @@ async function doFavorites([rawAction = 'list', target] = [], flags = {}) {
     process.exitCode = ok ? 0 : 1; return;
   }
   throw Object.assign(new Error(`Unknown favorites subcommand: ${rawAction}\n\nUsage: openbridge favorites <add|remove|list> [provider/model] (aliases: pin, unpin)`), { usageError: true });
+}
+
+function doStats(args = []) {
+  let json = false, reset = false, since = null;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--json') json = true;
+    else if (a === '--reset') reset = true;
+    else if (a === '--since') { if (!args[i + 1] || args[i + 1].startsWith('-')) throw Object.assign(new Error('Flag --since requires a value'), { usageError: true }); since = args[++i]; }
+    else if (a.startsWith('--since=')) { since = a.slice('--since='.length); if (!since) throw Object.assign(new Error('Flag --since requires a value'), { usageError: true }); }
+    else if (a === '--help' || a === '-h') { process.stdout.write('Usage: openbridge stats [--json] [--reset] [--since <24h|7d|YYYY-MM-DD|all>]\n'); process.exitCode = 0; return; }
+    else throw Object.assign(new Error(`Unknown stats flag: ${a}`), { usageError: true });
+  }
+  if (reset) {
+    const ok = resetStats({ env: process.env });
+    process.stdout.write(json ? `${JSON.stringify({ reset: ok })}\n` : (ok ? 'Reset local OpenBridge stats.\n' : 'Failed to reset local OpenBridge stats.\n'));
+    process.exitCode = ok ? 0 : 1; return;
+  }
+  const summary = readStats({ since, env: process.env });
+  process.stdout.write(json ? `${JSON.stringify(summary, null, 2)}\n` : formatStats(summary));
+  process.exitCode = 0;
 }
 
 async function doList(flags) {
@@ -410,7 +437,7 @@ async function doList(flags) {
 }
 
 async function main() {
-  const { flags, command, claudeArgs, favoritesArgs } = parseCli(process.argv.slice(2));
+  const { flags, command, claudeArgs, favoritesArgs, statsArgs } = parseCli(process.argv.slice(2));
 
   if (flags.version) {
     process.stdout.write(`openbridge ${VERSION}\n`);
@@ -423,6 +450,7 @@ async function main() {
     return;
   }
   if (command === 'favorites') { await doFavorites(favoritesArgs, flags); return; }
+  if (command === 'stats') { doStats(statsArgs); return; }
   if (flags.list) {
     await doList(flags);
     return;
@@ -723,6 +751,7 @@ async function main() {
       resumeSessionId: resumeSessionId || null,
       resumeMode,
       lockModel: explicitModel,
+      recordStats: true,
     });
   } catch (err) {
     stepProxy.fail(err.message);

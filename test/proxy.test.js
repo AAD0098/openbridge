@@ -39,11 +39,11 @@ import {
   readRememberedModel,
   readSessionModel,
   readSessionModelAsync,
-  readSessionModels,
+  readSessionModels, readStats, recordStats, recordStatsAsync,
   rememberModelSelection,
   rememberSessionModel,
   rememberSessionModelAsync,
-  removeFavorite,
+  removeFavorite, resetStats,
   resolveModelAliases,
   providerConnection,
   resolveUpstream,
@@ -6891,5 +6891,28 @@ test('favorites: state preservation, dedupe/cap, /v1/models, auto-selection, and
   assert.ok((await run('favorites', 'remove', 'beta/beta-model')).status === 0 && (await run('favorites', 'remove', 'beta/beta-model')).status === 1);
   assert.ok(/Pinned claude-code\/beta\/beta-model/.test((await run('pin', 'beta/beta-model')).stdout));
   assert.ok((await run('unpin', 'beta/beta-model')).status === 0);
+});
+
+test('stats: aggregation, bucket pruning, concurrent writes, proxy flush, and CLI flags', async (t) => {
+  const cacheHome = await mkdtemp(join(tmpdir(), 'ob-stats-')); t.after(() => rm(cacheHome, { recursive: true, force: true }));
+  const sEnv = { XDG_CACHE_HOME: cacheHome }, now = Date.UTC(2026, 11, 18, 12, 0, 0);
+  await mkdir(join(cacheHome, 'openbridge'), { recursive: true });
+  await writeFile(join(cacheHome, 'openbridge', 'state.json'), JSON.stringify({ customKey: 'keep-me' }));
+  for (let i = 0; i < 32; i++) recordStats({ provider: 'p0', modelId: 'm0', ok: true, latencyMs: 10, inputTokens: 1, outputTokens: 1, ts: now - i * 86400e3 }, { env: sEnv });
+  assert.equal(Object.keys(readOpenbridgeState({ env: sEnv }).stats.buckets).length, 30); resetStats({ env: sEnv });
+  await Promise.all(Array.from({ length: 6 }, (_, i) => recordStatsAsync({ provider: 'p1', modelId: 'm1', ok: true, latencyMs: (i + 1) * 10, free: true, inputTokens: 100, outputTokens: 20, cacheReadTokens: 25, cacheWriteTokens: 5, ts: now }, { env: sEnv })));
+  recordStats({ provider: 'p2', modelId: 'm2', ok: false, status: 401, authFailure: true, latencyMs: 5, ts: now - 3 * 86400e3 }, { env: sEnv });
+  const all = readStats({ now, env: sEnv }), d1 = readStats({ since: '24h', now, env: sEnv });
+  assert.ok(all.totals.requests === 7 && all.totals.ok === 6 && all.totals.errors === 1 && all.totals.free === 6 && all.totals.paid === 1 && all.tokens.input === 600 && all.cache.read === 150 && all.cache.hitRate === 0.2 && all.latency.minMs === 5 && all.latency.maxMs === 60 && d1.totals.requests === 6);
+  const bad = await startServer((req, res) => { res.writeHead(401, { 'content-type': 'application/json' }); res.end('{"error":{"message":"bad"}}'); });
+  const good = await startServer((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":12,"completion_tokens":4}}'); });
+  const proxy = await startProxy({ providers: new Map([['badp', { baseUrl: `http://127.0.0.1:${portOf(bad)}`, token: 'x', compat: 'openai' }], ['goodp', { baseUrl: `http://127.0.0.1:${portOf(good)}`, token: 'y', compat: 'openai' }]]), defaultRoute: { provider: 'badp', modelId: 'm-bad' }, haikuRoute: { provider: 'goodp', modelId: 'm-good' }, models: [{ id: 'badp/m-bad', provider: 'badp', modelId: 'm-bad' }, { id: 'goodp/m-good', provider: 'goodp', modelId: 'm-good' }], stateEnv: sEnv });
+  t.after(() => { bad.close(); good.close(); });
+  assert.equal((await request(proxy.port, { body: { model: 'sonnet', stream: false, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] } })).status, 200);
+  await proxy.close();
+  const runCli = (...args) => new Promise((res, rej) => { const c = spawn(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), ...args], { env: { ...process.env, ...sEnv }, timeout: 12000 }); let stdout = '', stderr = ''; c.stdout.on('data', (d) => (stdout += d)); c.stderr.on('data', (d) => (stderr += d)); c.once('error', rej); c.once('close', (status) => res({ status, stdout, stderr })); });
+  const parsed = JSON.parse((await runCli('stats', '--json')).stdout);
+  assert.ok(parsed.failover.attempts === 1 && parsed.failover.authFailures === 2 && parsed.tokens.input === 612 && /goodp\/m-good/.test((await runCli('stats')).stdout));
+  assert.ok((await runCli('stats', '--reset')).status === 0 && JSON.parse((await runCli('stats', '--json')).stdout).totals.requests === 0 && JSON.parse(await readFile(join(cacheHome, 'openbridge', 'state.json'), 'utf8')).customKey === 'keep-me');
 });
 
