@@ -827,7 +827,7 @@ function ClosingCta() {
         window.clearTimeout(timer.current)
         timer.current = window.setTimeout(() => setCopied(false), 1600)
       },
-      () => {},
+      () => { },
     )
   }
   return (
@@ -1014,7 +1014,7 @@ export default function OpenBridgeLanding({
           </h1>
           <div className="ob-side" data-quiet>
             <p className="ob-lede ob-in" style={{ "--d": "0.15s" } as React.CSSProperties}>
-              Run OpenCode models in Claude Code directly (including free models) and connected providers. OpenBridge is a free, open-source local gateway that starts a short-lived proxy on <code>127.0.0.1</code>, points Claude Code at it, and tears it down when Claude Code exits. Every provider shows up in <code>/model</code>.
+              Run OpenCode models in Claude Code directly (including free models) and connected providers. OpenBridge is a free, open-source local gateway that starts a short-lived proxy, points Claude Code.
             </p>
             <div className="ob-hero-actions ob-in" style={{ "--d": "0.2s" } as React.CSSProperties}>
               <a className="ob-cta" href="#install">
