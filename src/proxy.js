@@ -592,6 +592,7 @@ export function anthropicToOpenai(body, { model, haikuModel } = {}) {
     stream: Boolean(body.stream),
     max_tokens: typeof body.max_tokens === 'number' ? body.max_tokens : 8192,
   };
+  if (out.stream) out.stream_options = { include_usage: true };
 
   const systemText = sanitizeModelIdentityText(systemToText(body.system), target);
   if (systemText) out.messages.push({ role: 'system', content: systemText });
@@ -713,9 +714,43 @@ export function estimateTokens(body) {
   return Math.max(1, tokens);
 }
 
+const tokenCount = (value) => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+
+// Usage frames carry cumulative counts. A partial update can omit earlier totals.
+function mergeUsage(previous, update) {
+  if (!update) return previous;
+  const mergeCounts = (before, after) => {
+    const merged = { ...before, ...after };
+    for (const [key, count] of Object.entries(before || {})) {
+      if (tokenCount(count) != null && tokenCount(merged[key]) == null) merged[key] = count;
+    }
+    return merged;
+  };
+  const usage = mergeCounts(previous, update);
+  if (previous?.prompt_tokens_details) {
+    usage.prompt_tokens_details = mergeCounts(previous.prompt_tokens_details, update.prompt_tokens_details);
+  }
+  return usage;
+}
+
+function streamUsage(usage, requestBody, outputChars) {
+  const prompt = tokenCount(usage?.prompt_tokens) ?? (requestBody ? estimateTokens(requestBody) : 0);
+  const cached = tokenCount(usage?.prompt_tokens_details?.cached_tokens);
+  const written = tokenCount(usage?.prompt_tokens_details?.cache_write_tokens);
+  // OpenAI includes cache reads and writes in the prompt total. Anthropic counts them separately.
+  return {
+    input_tokens: Math.max(0, prompt - (cached ?? 0) - (written ?? 0)),
+    ...(cached !== undefined && { cache_read_input_tokens: cached }),
+    ...(written !== undefined && { cache_creation_input_tokens: written }),
+    output_tokens: tokenCount(usage?.completion_tokens) ?? Math.ceil(outputChars() / 4),
+  };
+}
+
 /** Emit a complete Anthropic SSE document for one OpenAI JSON completion. */
-export function bridgeNonStreamIntoSse(openaiResp, requestedModel, writeEvent) {
+export function bridgeNonStreamIntoSse(openaiResp, requestedModel, writeEvent, requestBody) {
   const anthropic = openaiToAnthropic(openaiResp, requestedModel);
+  const usage = streamUsage(openaiResp?.usage, requestBody, () =>
+    anthropic.content.reduce((sum, block) => sum + (block.text ?? safeStringify(block.input)).length, 0));
   writeEvent('message_start', {
     type: 'message_start',
     message: {
@@ -726,7 +761,7 @@ export function bridgeNonStreamIntoSse(openaiResp, requestedModel, writeEvent) {
       content: [],
       stop_reason: null,
       stop_sequence: null,
-      usage: { ...anthropic.usage, output_tokens: 1 },
+      usage,
     },
   });
   writeEvent('ping', { type: 'ping' });
@@ -742,7 +777,7 @@ export function bridgeNonStreamIntoSse(openaiResp, requestedModel, writeEvent) {
   writeEvent('message_delta', {
     type: 'message_delta',
     delta: { stop_reason: anthropic.stop_reason, stop_sequence: null },
-    usage: { output_tokens: anthropic.usage.output_tokens },
+    usage,
   });
   writeEvent('message_stop', { type: 'message_stop' });
 }
@@ -833,11 +868,13 @@ export function stripThinkTags(text) {
   return stripper.push(text) + stripper.flush();
 }
 
-export function createAnthropicSseSink(writeEvent, { sanitizeThink = false } = {}) {
+export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requestBody } = {}) {
   const stripper = sanitizeThink ? createThinkStripper() : null;
   let started = false;
   let finishReason = null;
-  let outTokens = 0;
+  let usage;
+  let outputChars = 0;
+  const currentUsage = () => streamUsage(usage, requestBody, () => outputChars);
   const msgId = `msg_${randomUUID().replace(/-/g, '').slice(0, 24)}`;
   let blockIndex = 0;
   let textBlockIndex = -1;
@@ -857,7 +894,7 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false } = {
         content: [],
         stop_reason: null,
         stop_sequence: null,
-        usage: { input_tokens: 0, output_tokens: 1 },
+        usage: currentUsage(),
       },
     });
     writeEvent('ping', { type: 'ping' });
@@ -879,6 +916,7 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false } = {
   };
 
   const emitText = (text) => {
+    outputChars += text.length;
     if (textBlockIndex < 0) openText();
     writeEvent('content_block_delta', {
       type: 'content_block_delta',
@@ -889,7 +927,6 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false } = {
 
   const appendText = (text) => {
     if (!text) return;
-    outTokens += Math.ceil(text.length / 4);
     // Late argument fragments update their original tool, not the position
     // where new text belongs. Only a newly seen tool advances this boundary.
     if (lastTool) lastTool.followingText += text;
@@ -906,6 +943,7 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false } = {
       content_block: { type: 'tool_use', id: tb.id, name: tb.name || 'unknown_tool', input: {} },
     });
     if (tb.rawArgs.length) {
+      outputChars += tb.rawArgs.length;
       writeEvent('content_block_delta', {
         type: 'content_block_delta',
         index,
@@ -929,6 +967,7 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false } = {
 
   return {
     handleDelta(chunk) {
+      usage = mergeUsage(usage, chunk?.usage);
       const choice = chunk?.choices?.[0];
       if (!choice) return;
       const delta = choice.delta || {};
@@ -962,7 +1001,6 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false } = {
             if (!tb.name && tc.function?.name) tb.name = tc.function.name;
             if (tc.function?.arguments) {
               tb.rawArgs += tc.function.arguments;
-              outTokens += Math.ceil(tc.function.arguments.length / 4);
             }
           }
         }
@@ -987,7 +1025,7 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false } = {
       flushToolBlocks(false);
       if (textBlockIndex < 0 && blockIndex === 0) openText();
       closeText();
-      return { hadToolBlocks, nextIndex: blockIndex };
+      return { hadToolBlocks, nextIndex: blockIndex, usage: currentUsage() };
     },
 
     finish() {
@@ -1007,7 +1045,7 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false } = {
       writeEvent('message_delta', {
         type: 'message_delta',
         delta: { stop_reason: mapFinishReason(finishReason, hadTools), stop_sequence: null },
-        usage: { input_tokens: 0, output_tokens: Math.max(1, outTokens) },
+        usage: currentUsage(),
       });
       writeEvent('message_stop', { type: 'message_stop' });
     },
@@ -1015,8 +1053,8 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false } = {
 }
 
 /** Consume an OpenAI SSE response body and emit Anthropic SSE events. */
-export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = () => {}, { sanitizeThink = false, requireFinish = false } = {}) {
-  const sink = createAnthropicSseSink(writeEvent, { sanitizeThink });
+export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = () => {}, { sanitizeThink = false, requireFinish = false, requestBody } = {}) {
+  const sink = createAnthropicSseSink(writeEvent, { sanitizeThink, requestBody });
   const reader = readable.getReader();
   const decoder = new TextDecoder();
   const drain = async () => {
@@ -1586,7 +1624,7 @@ export function collectSseToOpenai(rawText) {
     if (!d || typeof d !== 'object') continue;
     if (d.error) throw new Error(d.error.message || 'upstream stream error');
     if (typeof d.model === 'string') model = d.model;
-    if (d.usage) usage = d.usage;
+    usage = mergeUsage(usage, d.usage);
     for (const choice of d.choices || []) {
       if (choice.finish_reason) finish = choice.finish_reason;
       const delta = choice.delta || {};
@@ -1857,6 +1895,28 @@ function providerExtraHeaders(provider, modelId) {
   return out;
 }
 
+// Validation errors can echo the original prompt under input or request.
+function validationReason(text) {
+  const parsed = safeParseJson(text) ?? text;
+  const errors = [parsed, parsed?.error, parsed?.detail, parsed?.error?.detail].flat();
+  return errors
+    .flatMap((item) => typeof item === 'string' ? item : [item?.type, item?.code, item?.param, item?.message, item?.msg, item?.loc])
+    .flat()
+    .filter((value) => typeof value === 'string')
+    .join(' ');
+}
+
+/** Retry only a validation error naming the optional usage parameter. */
+export function streamUsageRetryBody(body, status, text) {
+  if (!body.stream_options?.include_usage || ![400, 422].includes(status)) return null;
+  const reason = validationReason(text);
+  if (!/\b(?:stream_options|include_usage)\b/i.test(reason)) return null;
+  const normalized = reason.replace(/[_-]/g, ' ');
+  if (HARD_QUOTA_RE.test(normalized) || /insufficient quota|rate limit/i.test(normalized)) return null;
+  const { stream_options, ...retry } = body;
+  return retry;
+}
+
 /**
  * Execute one route attempt. Returns a structured outcome so handleMessages
  * can fail over on auth failures before any bytes were written to `res`.
@@ -1946,9 +2006,8 @@ async function attemptRoute({
       : { authorization: `Bearer ${provider.token}` };
 
   const timeout = upstreamTimeout();
-  let up;
-  try {
-    up = await fetchImpl(`${baseUrl}/chat/completions`, {
+  const send = async (payload) => {
+    const response = await fetchImpl(`${baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
         ...extraHeaders,
@@ -1957,9 +2016,17 @@ async function attemptRoute({
         accept: openaiBody.stream ? 'text/event-stream' : 'application/json',
         'user-agent': userAgent(),
       },
-      body: JSON.stringify(openaiBody),
+      body: JSON.stringify(payload),
       signal: timeout.signal,
     });
+    const errorText = response.ok ? '' : await response.text().catch(() => '');
+    return { response, errorText };
+  };
+  let result;
+  try {
+    result = await send(openaiBody);
+    const retry = streamUsageRetryBody(openaiBody, result.response.status, result.errorText);
+    if (retry) result = await send(retry);
   } catch (err) {
     timeout.settled();
     log(`[openbridge] upstream fetch failed (${route.provider}): ${err.message}`);
@@ -1972,8 +2039,9 @@ async function attemptRoute({
     };
   }
 
+  const up = result.response;
   if (!up.ok) {
-    const text = await up.text().catch(() => '');
+    const text = result.errorText;
     timeout.settled();
     const parsed = safeParseJson(text);
     const message = parsed?.error?.message || parsed?.message || text.slice(0, 300) || up.statusText;
@@ -2001,6 +2069,7 @@ async function attemptRoute({
     const served = await writeLaneResponse({
       res,
       up,
+      requestBody: body,
       requestedModel,
       writeEvent,
       log,
@@ -2013,7 +2082,7 @@ async function attemptRoute({
       if (served.buffered || isBackground) {
         return await recoverTruncatedBuffered({ res, body, route, opts, log, requestedModel, writeEvent });
       }
-      return await recoverTruncatedStream({ res, body, route, opts, log, writeEvent, nextIndex: served.nextIndex });
+      return await recoverTruncatedStream({ res, body, route, opts, log, writeEvent, nextIndex: served.nextIndex, usage: served.usage });
     }
     return { ok: true };
   }
@@ -2157,7 +2226,7 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
     };
     if (wantsStream) {
       res.writeHead(200, SSE_HDR);
-      bridgeNonStreamIntoSse(synth, requestedModel, writeEvent);
+      bridgeNonStreamIntoSse(synth, requestedModel, writeEvent, body);
       if (typeof writeEvent.drain === 'function') await writeEvent.drain();
       await endResponse(res);
     } else {
@@ -2263,7 +2332,7 @@ async function recoverTruncatedBuffered({ res, body, route, opts, log, requested
         usage: {},
       };
       res.writeHead(200, SSE_HDR);
-      bridgeNonStreamIntoSse(synth, requestedModel, writeEvent);
+      bridgeNonStreamIntoSse(synth, requestedModel, writeEvent, body);
       if (typeof writeEvent.drain === 'function') await writeEvent.drain();
       await endResponse(res);
       return { ok: true };
@@ -2284,7 +2353,7 @@ async function recoverTruncatedBuffered({ res, body, route, opts, log, requested
  * instead of silently ending the turn mid-word. Only if that retry fails is a
  * truncation error surfaced.
  */
-async function recoverTruncatedStream({ res, body, route, opts, log, writeEvent, nextIndex }) {
+async function recoverTruncatedStream({ res, body, route, opts, log, writeEvent, nextIndex, usage }) {
   log('[openbridge] upstream stream ended before completion; retrying through opencode serve');
   if (typeof opts.ensureServe === 'function') {
     try {
@@ -2311,7 +2380,7 @@ async function recoverTruncatedStream({ res, body, route, opts, log, writeEvent,
       writeEvent('message_delta', {
         type: 'message_delta',
         delta: { stop_reason: 'end_turn', stop_sequence: null },
-        usage: { output_tokens: 1 },
+        usage: { ...usage, output_tokens: usage.output_tokens + Math.ceil(text.length / 4) },
       });
       writeEvent('message_stop', { type: 'message_stop' });
       if (typeof writeEvent.drain === 'function') await writeEvent.drain();
@@ -2335,9 +2404,9 @@ async function recoverTruncatedStream({ res, body, route, opts, log, writeEvent,
  * Write an upstream lane response as Anthropic SSE or JSON.
  * `bufferForBackground` folds a streamed answer into one complete message:
  * background/alias helpers must never receive a truncated fragment.
- * Returns `{ truncated, nextIndex }` when a foreground stream ended early.
+ * Returns `{ truncated, nextIndex, usage }` when a foreground stream ended early.
  */
-async function writeLaneResponse({ res, up, requestedModel, writeEvent, log, wantsStream, sanitizeThink = false, bufferForBackground = false }) {
+async function writeLaneResponse({ res, up, requestBody, requestedModel, writeEvent, log, wantsStream, sanitizeThink = false, bufferForBackground = false }) {
   const ctype = (up.headers && typeof up.headers.get === 'function' ? up.headers.get('content-type') : '') || '';
   const isSse = ctype.includes('text/event-stream');
   const drain = async () => {
@@ -2360,7 +2429,7 @@ async function writeLaneResponse({ res, up, requestedModel, writeEvent, log, wan
     if (streamErr) {
       writeSseError(writeEvent, `Upstream stream error: ${streamErr.message}`);
     } else if (json) {
-      bridgeNonStreamIntoSse(json, requestedModel, writeEvent);
+      bridgeNonStreamIntoSse(json, requestedModel, writeEvent, requestBody);
     } else {
       writeEvent('error', { type: 'error', error: { type: 'api_error', message: 'OpenBridge: background lane returned a non-JSON response' } });
       writeEvent('message_stop', { type: 'message_stop' });
@@ -2374,15 +2443,15 @@ async function writeLaneResponse({ res, up, requestedModel, writeEvent, log, wan
     res.writeHead(200, SSE_HDR);
     try {
       if (isSse && up.body) {
-        const bridged = await bridgeOpenaiStreamToAnthropic(up.body, writeEvent, log, { sanitizeThink, requireFinish: true });
-        if (bridged.complete === false) return { truncated: true, nextIndex: bridged.nextIndex };
+        const bridged = await bridgeOpenaiStreamToAnthropic(up.body, writeEvent, log, { sanitizeThink, requireFinish: true, requestBody });
+        if (bridged.complete === false) return { truncated: true, nextIndex: bridged.nextIndex, usage: bridged.usage };
         await drain();
         await endResponse(res);
         return { truncated: false };
       }
       let json = safeParseJson(await up.text());
       if (json && sanitizeThink) json = sanitizeOpenaiLike(json);
-      if (json) bridgeNonStreamIntoSse(json, requestedModel, writeEvent);
+      if (json) bridgeNonStreamIntoSse(json, requestedModel, writeEvent, requestBody);
       await drain();
       await endResponse(res);
       return { truncated: false };

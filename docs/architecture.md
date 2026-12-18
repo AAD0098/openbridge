@@ -185,6 +185,24 @@ pin that changed while the request was in flight.
 
 ## Streaming and truncation recovery
 
+Translated chat-completions streams request `stream_options.include_usage`.
+If a provider returns HTTP 400 or 422 and names that option in a validation
+error, the proxy retries once without the option before writing any events.
+
+Foreground text streams immediately. `message_start` uses the counts available
+at that point, estimating missing input from the request and starting missing
+output at zero. The proxy keeps the latest reported value for each count,
+including zeroes and usage-only chunks after `finish_reason`. The final
+`message_delta` reports those totals. Buffered streams and JSON completions
+converted to SSE have the full counts available for both events.
+
+Cache reads (`cached_tokens`) and writes (`cache_write_tokens`) in
+`prompt_tokens_details` are deducted from `prompt_tokens` and reported as
+`cache_read_input_tokens` and `cache_creation_input_tokens` respectively.
+Only missing output counts are estimated from text and tool argument lengths.
+After a foreground truncation, the proxy adds an estimate for the recovered
+text to the partial answer's output count.
+
 Two failure modes are handled explicitly:
 
 - **Background / alias requests** (`claude-haiku-*` and internal alias traffic)
