@@ -150,9 +150,13 @@ Two failure modes are handled explicitly:
   are buffered until the upstream stream finishes. Nothing is emitted to the
   client until a complete answer exists, so a dropped stream cannot inject a
   half sentence into Claude Code's screen.
-- **Foreground requests** stream live. If the stream ends before a finish
-  reason arrives, the proxy retries the request through `serveChat` and only
-  surfaces an error if that recovery also fails.
+- **Foreground requests** stream text live until the first tool call. Tool
+  arguments can arrive in fragments interleaved with other calls. JSON repair
+  needs the complete input, so the bridge holds each tool and the text that
+  follows it until the stream finishes. It emits blocks in first-seen order,
+  assigning an index only when a block opens. On truncation it drops unfinished
+  tools, emits the buffered text and retries through `serveChat` at the next
+  consecutive index. It surfaces an error if that recovery also fails.
 
 `serveChat` polls an `opencode serve` session until the latest assistant message
 is terminal (its `idle` item, or a stable completed legacy message), rejects on

@@ -771,7 +771,7 @@ export function parseSseEvents(rawText) {
 
 /**
  * Stateful translator: OpenAI chat-completion stream chunks -> compliant
- * Anthropic SSE events. Text deltas stream live; tool-call arguments are
+ * Anthropic SSE events. Leading text streams live; tool-call arguments are
  * buffered per tool index and flushed (repaired) when the call completes so
  * malformed JSON from free-tier models never breaks Claude Code's tool loop.
  */
@@ -836,6 +836,7 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false } = {
   let blockIndex = 0;
   let textBlockIndex = -1;
   const toolBlocks = new Map(); // OpenAI tool index -> Anthropic tool block state
+  let lastTool = null;
 
   const ensureStarted = (model) => {
     if (started) return;
@@ -871,42 +872,53 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false } = {
     textBlockIndex = -1;
   };
 
-  /** Flush the think-stripper carry buffer into the open text block. */
-  const flushCarry = () => {
-    if (!stripper) return;
-    const tail = stripper.flush();
-    if (!tail) return;
+  const emitText = (text) => {
     if (textBlockIndex < 0) openText();
-    outTokens += Math.ceil(tail.length / 4);
     writeEvent('content_block_delta', {
       type: 'content_block_delta',
       index: textBlockIndex,
-      delta: { type: 'text_delta', text: tail },
+      delta: { type: 'text_delta', text },
     });
   };
 
-  /** Emit every buffered tool block (complete input only, never mid-stream). */
-  const flushToolBlocks = () => {
+  const appendText = (text) => {
+    if (!text) return;
+    outTokens += Math.ceil(text.length / 4);
+    // Late argument fragments update their original tool, not the position
+    // where new text belongs. Only a newly seen tool advances this boundary.
+    if (lastTool) lastTool.followingText += text;
+    else emitText(text);
+  };
+
+  const flushCarry = () => appendText(stripper?.flush());
+
+  const emitTool = (tb) => {
+    const index = blockIndex++;
+    writeEvent('content_block_start', {
+      type: 'content_block_start',
+      index,
+      content_block: { type: 'tool_use', id: tb.id, name: tb.name || 'unknown_tool', input: {} },
+    });
+    if (tb.rawArgs.length) {
+      writeEvent('content_block_delta', {
+        type: 'content_block_delta',
+        index,
+        delta: { type: 'input_json_delta', partial_json: safeStringify(repairJson(tb.rawArgs)) },
+      });
+    }
+    writeEvent('content_block_stop', { type: 'content_block_stop', index });
+  };
+
+  const flushToolBlocks = (complete) => {
     for (const tb of toolBlocks.values()) {
-      if (!tb.started) {
-        tb.name = tb.name || 'unknown_tool';
-        writeEvent('content_block_start', {
-          type: 'content_block_start',
-          index: tb.block,
-          content_block: { type: 'tool_use', id: tb.id, name: tb.name, input: {} },
-        });
+      if (complete) emitTool(tb);
+      if (tb.followingText) {
+        emitText(tb.followingText);
+        closeText();
       }
-      if (tb.rawArgs.length) {
-        const repaired = repairJson(tb.rawArgs);
-        writeEvent('content_block_delta', {
-          type: 'content_block_delta',
-          index: tb.block,
-          delta: { type: 'input_json_delta', partial_json: safeStringify(repaired) },
-        });
-      }
-      writeEvent('content_block_stop', { type: 'content_block_stop', index: tb.block });
     }
     toolBlocks.clear();
+    lastTool = null;
   };
 
   return {
@@ -926,16 +938,7 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false } = {
       if (content || toolCalls) {
         ensureStarted(chunk.model || 'unknown');
         if (content) {
-          const text = stripper ? stripper.push(content) : content;
-          if (text) {
-            if (textBlockIndex < 0) openText();
-            outTokens += Math.max(1, Math.ceil(text.length / 4));
-            writeEvent('content_block_delta', {
-              type: 'content_block_delta',
-              index: textBlockIndex,
-              delta: { type: 'text_delta', text },
-            });
-          }
+          appendText(stripper ? stripper.push(content) : content);
         }
         if (toolCalls) {
           // Tool calls are buffered and only emitted once complete: a stream
@@ -946,8 +949,9 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false } = {
             const idx = typeof tc.index === 'number' ? tc.index : 0;
             let tb = toolBlocks.get(idx);
             if (!tb) {
-              tb = { block: blockIndex++, id: tc.id || `toolu_${randomUUID()}`, name: tc.function?.name || null, rawArgs: '' };
+              tb = { id: tc.id || `toolu_${randomUUID()}`, name: tc.function?.name || null, rawArgs: '', followingText: '' };
               toolBlocks.set(idx, tb);
+              lastTool = tb;
             }
             if (!tb.name && tc.function?.name) tb.name = tc.function.name;
             if (tc.function?.arguments) {
@@ -973,10 +977,10 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false } = {
     finishPartial() {
       if (!started) ensureStarted('unknown');
       flushCarry();
+      const hadToolBlocks = toolBlocks.size > 0;
+      flushToolBlocks(false);
       if (textBlockIndex < 0 && blockIndex === 0) openText();
       closeText();
-      const hadToolBlocks = toolBlocks.size > 0;
-      toolBlocks.clear(); // never expose an incomplete tool call
       return { hadToolBlocks, nextIndex: blockIndex };
     },
 
@@ -984,7 +988,7 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false } = {
       flushCarry();
       closeText();
       const hadTools = toolBlocks.size > 0;
-      flushToolBlocks();
+      flushToolBlocks(true);
 
       if (!started) {
         ensureStarted('unknown');
