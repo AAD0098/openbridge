@@ -14,6 +14,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  addFavorite,
   anthropicPromptText,
   applyConfigFilters,
   candidateDirs,
@@ -31,14 +32,17 @@ import {
   modelProtocolFromPackage,
   noProvidersGuide,
   parseOpencodeModelsOutput,
+  readFavorites,
   readJsoncFile,
   readOpencodeServiceInfo,
   readRememberedModel,
   readSessionModel,
   readSessionModelAsync,
   readSessionModels,
+  rememberModelSelection,
   rememberSessionModel,
   rememberSessionModelAsync,
+  removeFavorite,
   resolveModelAliases,
   providerConnection,
   resolveUpstream,
@@ -1492,7 +1496,7 @@ test('cli args: --provider/-p before claude is openbridge\'s; -p after claude is
 
   const defaults = parseCli([]);
   assert.deepEqual(Object.keys(defaults.flags).sort(), [
-    'haikuModel', 'help', 'list', 'model', 'provider', 'refresh', 'verbose', 'version',
+    'favorites', 'haikuModel', 'help', 'list', 'model', 'provider', 'refresh', 'verbose', 'version',
   ]);
   assert.equal(defaults.flags.refresh, false);
 
@@ -6751,5 +6755,41 @@ test('routing hardening: custom models, aliases, preferredRoute, CAS, and invali
   t.after(() => { up.close(); proxy.close(); bad.close(); ok.close(); healProxy.close(); });
   assert.equal((await request(healProxy.port, { body: { model: 'sonnet', stream: false, max_tokens: 8, metadata: { user_id: 'user_session_s-heal' }, messages: [{ role: 'user', content: 'hi' }] } })).status, 200);
   assert.equal(readSessionModel('s-heal', { env }).model, 'claude-code/p2/m-new');
+});
+
+test('favorites: state preservation, dedupe/cap, /v1/models, auto-selection, and CLI', async (t) => {
+  const cacheHome = await mkdtemp(join(tmpdir(), 'ob-fav-'));
+  t.after(() => rm(cacheHome, { recursive: true, force: true }));
+  const sEnv = { XDG_CACHE_HOME: cacheHome };
+  await mkdir(join(cacheHome, 'openbridge'), { recursive: true });
+  await writeFile(join(cacheHome, 'openbridge', 'state.json'), JSON.stringify({ customKey: 'keep-me' }));
+  assert.equal(addFavorite({ model: 'invalid-no-provider', env: sEnv }), false);
+  assert.ok(addFavorite({ provider: 'nvidia', modelId: 'nvidia/nemotron-a', env: sEnv }) && addFavorite({ model: 'claude-code/NVIDIA/nemotron-a', env: sEnv }));
+  assert.equal(readFavorites({ env: sEnv }).length, 1);
+  assert.ok(rememberSessionModel({ sessionId: 's1', provider: 'p1', modelId: 'm1', env: sEnv }) && await rememberSessionModelAsync({ sessionId: 's2', provider: 'p1', modelId: 'm2', env: sEnv }) && rememberModelSelection({ provider: 'p1', modelId: 'm3', env: sEnv }));
+  const raw = JSON.parse(await readFile(join(cacheHome, 'openbridge', 'state.json'), 'utf8'));
+  assert.ok(raw.customKey === 'keep-me' && raw.favorites.length === 1 && raw.sessions.s1 && raw.sessions.s2);
+  for (let i = 0; i < 55; i++) addFavorite({ provider: 'p2', modelId: `m-${i}`, env: sEnv });
+  assert.ok(readFavorites({ env: sEnv }).length === 50 && removeFavorite({ model: 'p2/m-54', env: sEnv }) && !removeFavorite({ model: 'p2/m-54', env: sEnv }));
+  const models = [{ id: 'p1/m1', provider: 'p1', modelId: 'm1' }, { id: 'p2/m-10', provider: 'p2', modelId: 'm-10' }];
+  assert.ok(selectInitialModel({ models, providerIds: ['p1', 'p2'] }).modelId === 'm1' && selectInitialModel({ models, providerIds: ['p1', 'p2'], preferFavorites: true, favorites: [{ provider: 'p2', modelId: 'm-10' }] }).modelId === 'm-10');
+  const proxy = await startProxy({ providers: new Map([['p1', { baseUrl: 'http://127.0.0.1:1/v1', token: 'k', compat: 'openai' }], ['p2', { baseUrl: 'http://127.0.0.1:1/v1', token: 'k', compat: 'openai' }]]), defaultRoute: { provider: 'p1', modelId: 'm1' }, models, favorites: [{ provider: 'p2', modelId: 'm-10' }] });
+  const srv = await startServer((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ data: [{ id: `${req.url.split('/')[1]}-model` }] })); });
+  t.after(() => { proxy.close(); srv.close(); });
+  const all = (await request(proxy.port, { method: 'GET', path: '/v1/models' })).json();
+  assert.ok(all.data[1].id === 'claude-code/p2/m-10' && all.data[1].is_favorite === true && all.data[0].is_favorite === false);
+  assert.deepEqual((await request(proxy.port, { method: 'GET', path: '/v1/models?favorite=true' })).json().data.map((m) => m.id), ['claude-code/p2/m-10']);
+
+  const home = await makeHome(t, { config: { provider: { alpha: { options: { baseURL: `http://127.0.0.1:${portOf(srv)}/alpha/v1`, apiKey: 'k' } }, beta: { options: { baseURL: `http://127.0.0.1:${portOf(srv)}/beta/v1`, apiKey: 'k' } } }, model: 'alpha/alpha-model' } });
+  await mkdir(join(home, 'bin'));
+  await writeFile(join(home, 'fake.cjs'), `if (process.argv[2] === 'models') console.log('alpha/alpha-model\\nbeta/beta-model'); else if (process.argv[2] === '--version') console.log('2.5.1');`);
+  const shim = join(home, 'bin', process.platform === 'win32' ? 'opencode.cmd' : 'opencode');
+  await writeFile(shim, process.platform === 'win32' ? `@echo off\r\n"${process.execPath}" "${join(home, 'fake.cjs')}" %*\r\n` : `#!/bin/sh\nexec "${process.execPath}" "${join(home, 'fake.cjs')}" "$@"\n`);
+  if (process.platform !== 'win32') await chmod(shim, 0o755);
+  const env = { ...process.env, PATH: join(home, 'bin'), HOME: home, USERPROFILE: home, APPDATA: join(home, 'appdata'), LOCALAPPDATA: join(home, 'local'), XDG_DATA_HOME: join(home, '.local', 'share'), XDG_CONFIG_HOME: join(home, '.config'), XDG_CACHE_HOME: join(home, '.cache') };
+  const run = (...args) => new Promise((res, rej) => { const c = spawn(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), ...args], { cwd: home, env, timeout: 12000 }); let stdout = '', stderr = ''; c.stdout.on('data', (d) => (stdout += d)); c.stderr.on('data', (d) => (stderr += d)); c.once('error', rej); c.once('close', (status) => res({ status, stdout, stderr })); });
+  assert.ok(/Pinned claude-code\/beta\/beta-model/.test((await run('favorites', 'add', 'beta/beta-model')).stdout) && (await run('favorites', 'add', 'nope/bad')).status === 1);
+  assert.ok(/claude-code\/beta\/beta-model/.test((await run('favorites', 'list')).stdout) && /Models \(1 favorite across providers\):\n  claude-code\/beta\/beta-model \[favorite\]/.test((await run('--list', '--favorites')).stdout));
+  assert.ok((await run('favorites', 'remove', 'beta/beta-model')).status === 0 && (await run('favorites', 'remove', 'beta/beta-model')).status === 1);
 });
 
