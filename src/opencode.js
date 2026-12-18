@@ -7,7 +7,15 @@
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { readFile as readFileAsync, stat as statAsync } from 'node:fs/promises';
+import {
+  mkdir as mkdirAsync,
+  open as openAsync,
+  readFile as readFileAsync,
+  rename as renameAsync,
+  stat as statAsync,
+  unlink as unlinkAsync,
+  writeFile as writeFileAsync,
+} from 'node:fs/promises';
 import { homedir as osHomedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { resolveExecutablePath, spawnSafe, spawnSyncSafe } from './spawn.js';
@@ -3302,7 +3310,9 @@ export function readOpenbridgeState({ homedir, env = process.env, platform = pro
 }
 
 const STATE_LOCK_TIMEOUT_MS = 15000;
-const STATE_LOCK_STALE_MS = 10000;
+// A live holder must outlive the acquisition timeout before age alone can
+// reclaim it. Dead owners are still reclaimed immediately.
+const STATE_LOCK_STALE_MS = 60000;
 
 function pidAlive(pid) {
   if (!pid || !Number.isFinite(pid) || pid <= 0) return false;
@@ -3385,6 +3395,84 @@ function withStateLock(file, fn) {
     }
   }
   return result;
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function readOpenbridgeStateForWrite(file) {
+  try {
+    const raw = JSON.parse(await readFileAsync(file, 'utf8'));
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
+  } catch (err) {
+    if (err?.code === 'ENOENT') return null;
+    return null;
+  }
+}
+
+async function writeOpenbridgeStateForWrite(state, file) {
+  const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  try {
+    await writeFileAsync(tmp, JSON.stringify(state, null, 2) + String.fromCharCode(10));
+    for (let attempt = 0; attempt < 25; attempt += 1) {
+      try {
+        await renameAsync(tmp, file);
+        try { cacheSet(file, await statAsync(file), state); } catch { stateCache.delete(file); }
+        return true;
+      } catch (err) {
+        if (err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES') && attempt < 24) {
+          await delay(5 + Math.min(40, attempt * 3));
+          continue;
+        }
+        return false;
+      }
+    }
+    return false;
+  } finally {
+    try { await unlinkAsync(tmp); } catch { /* best effort */ }
+  }
+}
+
+async function withStateLockAsync(file, fn) {
+  const lockFile = `${file}.lock`;
+  try { await mkdirAsync(dirname(file), { recursive: true }); } catch { return false; }
+  const deadline = Date.now() + STATE_LOCK_TIMEOUT_MS;
+  let token = null;
+  while (Date.now() < deadline) {
+    try {
+      const fd = await openAsync(lockFile, 'wx');
+      token = `${process.pid} ${randomUUID()}`;
+      try { await fd.writeFile(`${token}\n`); } finally { await fd.close(); }
+      break;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') return false;
+      try {
+        const st = await statAsync(lockFile);
+        const raw = (await readFileAsync(lockFile, 'utf8')).trim();
+        const pid = Number.parseInt(raw.split(/\s+/)[0], 10);
+        const ownerGone = Number.isFinite(pid) && pid > 0 && !pidAlive(pid);
+        if (ownerGone || Date.now() - st.mtimeMs > STATE_LOCK_STALE_MS) {
+          const tombstone = `${lockFile}.${process.pid}.${randomUUID()}.stale`;
+          try {
+            await renameAsync(lockFile, tombstone);
+            await unlinkAsync(tombstone);
+          } catch { /* another contender won the race */ }
+          continue;
+        }
+      } catch { /* released or unreadable; retry */ }
+      await delay(10);
+    }
+  }
+  if (!token) return false;
+  try {
+    return await fn();
+  } finally {
+    try {
+      const raw = (await readFileAsync(lockFile, 'utf8')).trim();
+      if (raw === token) await unlinkAsync(lockFile);
+    } catch { /* already removed */ }
+  }
 }
 
 export function writeOpenbridgeState(state, { homedir, env = process.env, platform = process.platform } = {}) {
@@ -3494,8 +3582,26 @@ export function rememberSessionModel({ sessionId, provider = null, modelId = nul
   });
 }
 
+/** Async state write used by request handlers so lock contention never blocks the event loop. */
+export async function rememberSessionModelAsync({ sessionId, provider = null, modelId = null, model = null, now = Date.now(), ...opts } = {}) {
+  const sid = String(sessionId || '').trim();
+  if (!sid) return false;
+  const served = model ? normalizeServedModel(model) : normalizeServedModel(null, provider, modelId);
+  if (!served) return false;
+  const file = openbridgeStatePath(opts);
+  return withStateLockAsync(file, async () => {
+    const previous = await readOpenbridgeStateForWrite(file);
+    const sessions = { ...(previous?.sessions && typeof previous.sessions === 'object' ? previous.sessions : {}), [sid]: {
+      model: served,
+      updatedAt: new Date(now).toISOString(),
+    } };
+    return writeOpenbridgeStateForWrite({ sessions: prunedSessions(sessions) }, file);
+  });
+}
+
 /** Alias kept for callers that prefer the explicit "selection" name. */
 export const rememberSessionModelSelection = rememberSessionModel;
+export const rememberSessionModelSelectionAsync = rememberSessionModelAsync;
 
 /** The saved model for one Claude Code session, or null. */
 export function readSessionModel(sessionId, { homedir, env = process.env, platform = process.platform } = {}) {
