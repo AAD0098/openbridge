@@ -3438,13 +3438,16 @@ function delay(ms) {
 }
 
 async function readOpenbridgeStateForWrite(file) {
-  try {
-    const raw = JSON.parse(await readFileAsync(file, 'utf8'));
-    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
-  } catch (err) {
-    if (err?.code === 'ENOENT') return null;
-    return null;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      const raw = JSON.parse(await readFileAsync(file, 'utf8'));
+      return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
+    } catch (err) {
+      if (err?.code === 'ENOENT') return null;
+      if (attempt < 4) await delay(5 + attempt * 5);
+    }
   }
+  return null;
 }
 
 async function writeOpenbridgeStateForWrite(state, file) {
@@ -3555,6 +3558,39 @@ export function writeOpenbridgeState(state, { homedir, env = process.env, platfo
 }
 
 /**
+ * Read-modify-write helper for state.json. The mutator receives the current
+ * state object and returns a shallow patch (or false to abort). Top-level keys
+ * the mutator does not mention are preserved, and the whole cycle runs under
+ * the state lock so legacy and session writers cannot clobber each other.
+ */
+export function updateOpenbridgeState(mutator, { homedir, env = process.env, platform = process.platform } = {}) {
+  if (typeof mutator !== 'function') return false;
+  const file = openbridgeStatePath({ homedir, env, platform });
+  const opts = { homedir, env, platform };
+  return withStateLock(file, () => {
+    const raw = readJsonFile(file);
+    const state = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const patch = mutator(state);
+    if (patch === false || patch === null) return false;
+    if (patch !== undefined && (typeof patch !== 'object' || Array.isArray(patch))) return false;
+    return writeOpenbridgeState(patch ? { ...state, ...patch } : state, opts);
+  });
+}
+
+/** Async variant of updateOpenbridgeState for request handlers. */
+export async function updateOpenbridgeStateAsync(mutator, { homedir, env = process.env, platform = process.platform } = {}) {
+  if (typeof mutator !== 'function') return false;
+  const file = openbridgeStatePath({ homedir, env, platform });
+  return withStateLockAsync(file, async () => {
+    const state = (await readOpenbridgeStateForWrite(file)) || {};
+    const patch = await mutator(state);
+    if (patch === false || patch === null) return false;
+    if (patch !== undefined && (typeof patch !== 'object' || Array.isArray(patch))) return false;
+    return writeOpenbridgeStateForWrite(patch ? { ...state, ...patch } : state, file);
+  });
+}
+
+/**
  * Canonical served gateway id for state storage:
  * `claude-code/<provider>/<model-id>`, collapsing a doubled provider segment
  * (nvidia + `nvidia/nemotron-...` -> `claude-code/nvidia/nemotron-...`).
@@ -3620,19 +3656,17 @@ export function rememberSessionModel({ sessionId, provider = null, modelId = nul
   if (!sid) return false;
   const served = model ? normalizeServedModel(model) : normalizeServedModel(null, provider, modelId);
   if (!served) return false;
-  const file = openbridgeStatePath(opts);
-  return withStateLock(file, () => {
-    const raw = readJsonFile(file);
-    const state = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  return updateOpenbridgeState((state) => {
     const previous = state.sessions && typeof state.sessions === 'object' && !Array.isArray(state.sessions) ? state.sessions : {};
     const current = previous[sid];
     const currentRev = current && Number.isInteger(current.revision) ? current.revision : 0;
     const currentModel = current ? normalizeServedModel(typeof current === 'string' ? current : current.model) : null;
     if (expectedRevision !== undefined && currentRev !== expectedRevision) return false;
     if (expectedModel !== undefined && currentModel !== (expectedModel ? normalizeServedModel(expectedModel) : null)) return false;
-    const sessions = { ...previous, [sid]: { model: served, updatedAt: new Date(now).toISOString(), revision: currentRev + 1 } };
-    return writeOpenbridgeState({ ...state, revision: (Number.isInteger(state.revision) ? state.revision : 0) + 1, sessions: prunedSessions(sessions) }, opts);
-  });
+    const existing = current && typeof current === 'object' && !Array.isArray(current) ? current : {};
+    const sessions = { ...previous, [sid]: { ...existing, model: served, updatedAt: new Date(now).toISOString(), revision: currentRev + 1 } };
+    return { revision: (Number.isInteger(state.revision) ? state.revision : 0) + 1, sessions: prunedSessions(sessions) };
+  }, opts);
 }
 
 /** Async state write used by request handlers so lock contention never blocks the event loop. */
@@ -3641,26 +3675,25 @@ export async function rememberSessionModelAsync({ sessionId, provider = null, mo
   if (!sid) return false;
   const served = model ? normalizeServedModel(model) : normalizeServedModel(null, provider, modelId);
   if (!served) return false;
-  const file = openbridgeStatePath(opts);
-  return withStateLockAsync(file, async () => {
-    const state = (await readOpenbridgeStateForWrite(file)) || {};
+  return updateOpenbridgeStateAsync(async (state) => {
     const previous = state.sessions && typeof state.sessions === 'object' && !Array.isArray(state.sessions) ? state.sessions : {};
     const current = previous[sid];
     const currentRev = current && Number.isInteger(current.revision) ? current.revision : 0;
     const currentModel = current ? normalizeServedModel(typeof current === 'string' ? current : current.model) : null;
     if (expectedRevision !== undefined && currentRev !== expectedRevision) return false;
     if (expectedModel !== undefined && currentModel !== (expectedModel ? normalizeServedModel(expectedModel) : null)) return false;
+    const existing = current && typeof current === 'object' && !Array.isArray(current) ? current : {};
     const sessions = { ...previous, [sid]: {
+      ...existing,
       model: served,
       updatedAt: new Date(now).toISOString(),
       revision: currentRev + 1,
     } };
-    return writeOpenbridgeStateForWrite({
-      ...state,
+    return {
       revision: (Number.isInteger(state.revision) ? state.revision : 0) + 1,
       sessions: prunedSessions(sessions),
-    }, file);
-  });
+    };
+  }, opts);
 }
 
 /** Alias kept for callers that prefer the explicit "selection" name. */
@@ -3707,12 +3740,10 @@ export const readSessionModelSelection = readSessionModel;
  */
 export function rememberModelSelection({ provider, modelId, now = Date.now(), ...opts } = {}) {
   if (!provider || !modelId) return false;
-  const file = openbridgeStatePath(opts);
-  return withStateLock(file, () => {
-    const raw = readJsonFile(file);
-    const state = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-    return writeOpenbridgeState({ ...state, lastModel: provider + '/' + modelId, updatedAt: new Date(now).toISOString() }, opts);
-  });
+  return updateOpenbridgeState(() => ({
+    lastModel: provider + '/' + modelId,
+    updatedAt: new Date(now).toISOString(),
+  }), opts);
 }
 
 /** Legacy global remembered pick, if any (normalized without `claude-code/`). */
