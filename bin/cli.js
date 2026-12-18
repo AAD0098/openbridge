@@ -25,6 +25,7 @@ import {
   modelFamily,
   noProvidersGuide,
   readSessionModel,
+  resolveModelAliases,
   resolveUpstream,
   runOpencodeModels,
   selectInitialModel,
@@ -194,13 +195,15 @@ async function opencodeModelList(install, log = () => {}, { refresh = false } = 
   return res;
 }
 
-function resolveHaikuRoute({ models, config, providerIds, allProviderIds, haikuOverride, fallback }) {
+function resolveHaikuRoute({ models, config, providerIds, allProviderIds, haikuOverride, fallback, aliases = null }) {
   if (haikuOverride) {
+    const aliasHit = aliases && (aliases[haikuOverride] || aliases[haikuOverride.toLowerCase()]);
+    if (aliasHit) return { provider: aliasHit.provider, modelId: aliasHit.modelId };
     const scope = allProviderIds && splitModelRef(haikuOverride, new Set(allProviderIds)) ? allProviderIds : providerIds;
     const picked = selectInitialModel({ models, config: {}, providerIds: scope, modelOverride: haikuOverride });
     if (picked) return { provider: picked.provider, modelId: picked.modelId };
   }
-  return selectSmallModel({ models, config, providerIds, fallback }) || fallback;
+  return selectSmallModel({ models, config, providerIds, fallback, aliases }) || fallback;
 }
 
 const createVerboseLog = (verbose) => (m) => {
@@ -513,17 +516,12 @@ async function main() {
     : null;
   const stepDefault = ui.beginStep('Resolving default model');
   const routableIds = connected.filter((p) => p.routable).map((p) => p.id);
-  // Fresh sessions ALWAYS start on the configured default (opencode.json[c]
-  // "model" -> highest-priority provider). Per-session /model picks live in
-  // state.json under sessions[sessionId] and are restored by the proxy.
-  const initial = selectInitialModel({
-    models: sync.models,
-    config: install.discovery.config,
-    providerIds: providerFlag ? [providerFlag] : routableIds,
-    modelOverride: rawModelOverride,
-  });
+  let resolvedAliases = {};
   let upstream;
   try {
+    resolvedAliases = resolveModelAliases({ config: install.discovery.config, env: process.env, models: sync.models, providerIds: routableIds });
+    const aliasOverride = rawModelOverride && (resolvedAliases[rawModelOverride] || resolvedAliases[rawModelOverride.toLowerCase()]);
+    const initial = selectInitialModel({ models: sync.models, config: install.discovery.config, providerIds: providerFlag ? [providerFlag] : routableIds, modelOverride: aliasOverride ? `${aliasOverride.provider}/${aliasOverride.modelId}` : rawModelOverride });
     if (initial) {
       const entry = connected.find((p) => p.id === initial.provider) || {};
       const small = resolveHaikuRoute({
@@ -533,6 +531,7 @@ async function main() {
         allProviderIds: routableIds,
         haikuOverride: rawHaikuOverride,
         fallback: { provider: initial.provider, modelId: initial.modelId },
+        aliases: resolvedAliases,
       });
       upstream = {
         kind: entry.source === 'opencode.json' ? 'custom' : 'provider',
@@ -649,6 +648,7 @@ async function main() {
       defaultRoute: { provider: upstream.providerId, modelId: upstream.model },
       haikuRoute: { provider: haikuProvider, modelId: upstream.haikuModel },
       models: catalogModels,
+      aliases: resolvedAliases,
       logger: log,
       warn,
       resumeSessionId: resumeSessionId || null,

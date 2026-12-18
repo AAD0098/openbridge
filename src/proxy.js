@@ -16,6 +16,7 @@ import {
   normalizeServedModel,
   readSessionModelAsync,
   rememberSessionModel,
+  resolveModelAliases,
   sanitizeQuotaDetail,
   serveChat,
   startOpencodeServer,
@@ -236,18 +237,23 @@ export function buildModelCatalog(models, { defaultRoute = null, warn = null } =
  *  3. haiku-tier names (background/sub-agent calls) -> the haiku route
  *  4. anything else (bare ids, Claude Code built-ins) -> the default route
  */
-export function parseModelRef(requested, { providers, defaultRoute, haikuRoute, aliasMap } = {}) {
+const HAIKU_TIER_RE = /^(?:(?:claude-(?:[a-z0-9.-]+-)?)?haiku(?:-\d+(?:[-.]\d+)*)?|small[-_]?fast)(?:\[\d+[mk]\])?$/i;
+const ALIAS_TIER_RE = /^(?:(?:claude-(?:[a-z0-9.-]+-)?)?(?:haiku|sonnet|opus)(?:-\d+(?:[-.]\d+)*)?|small[-_]?fast|background|auxiliary|subagent)(?:\[\d+[mk]\])?$/i;
+const BACKGROUND_ALIAS_KEYS = new Set(['haiku', 'small-fast', 'small_fast', 'smallfast', 'background', 'auxiliary', 'subagent']);
+const lookupCustomAlias = (key, map) => (map?.size && key ? map.get(key) || map.get(key.toLowerCase()) || null : null);
+
+export function parseModelRef(requested, { providers, defaultRoute, haikuRoute, aliasMap, customAliases } = {}) {
   let m = String(requested || '');
   const bracket = m.indexOf('['); // strip context-window suffixes like "[1m]"
   if (bracket > 0) m = m.slice(0, bracket);
   if (!m) return defaultRoute;
   const alias = (key) => (aliasMap && aliasMap.size ? aliasMap.get(key) : undefined);
-  let hit = alias(m);
+  let hit = alias(m) || lookupCustomAlias(m, customAliases);
   if (hit) return hit;
   let ref = normalizeModelId(m);
   if (ref.startsWith('claude-ob-')) ref = ref.slice('claude-ob-'.length); // legacy 0.1.x ids
   if (ref !== m) {
-    hit = alias(ref) || alias(`${MODEL_ID_PREFIX}/${ref}`);
+    hit = alias(ref) || alias(`${MODEL_ID_PREFIX}/${ref}`) || lookupCustomAlias(ref, customAliases);
     if (hit) return hit;
   }
   const slash = ref.indexOf('/');
@@ -261,7 +267,7 @@ export function parseModelRef(requested, { providers, defaultRoute, haikuRoute, 
       return alias(`${provider}/${rest}`) || { provider, modelId: rest };
     }
   }
-  if (ref.toLowerCase().includes('haiku') && haikuRoute) return haikuRoute;
+  if (HAIKU_TIER_RE.test(ref) && haikuRoute) return haikuRoute;
   return defaultRoute;
 }
 
@@ -578,8 +584,8 @@ function convertMessage(msg, out, { targetModel = '' } = {}) {
 export function anthropicToOpenai(body, { model, haikuModel } = {}) {
   // Tier-aware target resolution for direct/legacy callers; the proxy router
   // passes an already-resolved model and haikuModel === model.
-  const requested = String(body.model || '').toLowerCase();
-  const target = !requested ? model : requested.includes('haiku') && haikuModel ? haikuModel : model;
+  const requested = String(body.model || '').toLowerCase().trim();
+  const target = !requested ? model : HAIKU_TIER_RE.test(requested) && haikuModel ? haikuModel : model;
   const out = {
     model: target,
     messages: [],
@@ -1783,14 +1789,17 @@ function sanitizeOpenaiLike(json) {
 }
 
 const STATEFUL_SESSION_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ALIAS_TIER_RE = /(?:haiku|sonnet|opus|small[-_]?fast|background|auxiliary|subagent)/i;
 
 /** Whether a model reference is Claude Code's tiered/background alias. */
-function isAliasRequest(requestedModel, rawModel, canonicalModel, defaultRoute, haikuRoute) {
+export function isAliasRequest(requestedModel, rawModel, canonicalModel, defaultRoute, haikuRoute, customAliases = null) {
+  const rawKey = String(rawModel || '').split('[')[0].trim();
+  if (rawKey && lookupCustomAlias(rawKey, customAliases)) {
+    return BACKGROUND_ALIAS_KEYS.has(rawKey.toLowerCase());
+  }
   const servedDefault = servedModelId(defaultRoute.provider, defaultRoute.modelId);
   const servedHaiku = servedModelId(haikuRoute.provider, haikuRoute.modelId);
   if (canonicalModel === servedHaiku && canonicalModel !== servedDefault) return true;
-  if (rawModel && ALIAS_TIER_RE.test(rawModel)) return true;
+  if (rawKey && ALIAS_TIER_RE.test(rawKey)) return true;
   return false;
 }
 
@@ -2026,7 +2035,7 @@ async function attemptRoute({
  * the active session runs on another usable provider, and never picks a
  * provider whose credential already failed in this process.
  */
-function resolveSafeBackgroundRoute({ defaultRoute, haikuRoute, requestedRoute, providers, invalidProviders, alias, preferredRoute = null }) {
+export function resolveSafeBackgroundRoute({ defaultRoute, haikuRoute, requestedRoute, providers, invalidProviders, alias, preferredRoute = null }) {
   const usable = (r) => Boolean(r && providers.has(r.provider) && !invalidProviders.has(r.provider));
   const avoidGo = (r) =>
     alias && r.provider === 'opencode-go' && defaultRoute.provider !== 'opencode-go' && usable(defaultRoute);
@@ -2466,16 +2475,13 @@ function resolveRequestSessionId(body, opts, req) {
   );
 }
 
-async function lookupSessionModelRef(sessionId, opts) {
+async function lookupSessionModelRef(sessionId, opts, { withMeta = false } = {}) {
   if (!sessionId) return null;
   const lookup = typeof opts.readSessionModel === 'function' ? opts.readSessionModel : (sid) => readSessionModelAsync(sid, { env: opts.stateEnv || process.env });
   try {
     const hit = await lookup(sessionId);
-    if (!hit) return null;
-    if (typeof hit === 'string') return normalizeServedModel(hit);
-    if (hit.model) return normalizeServedModel(hit.model);
-    if (hit.provider && hit.modelId) return normalizeServedModel(null, hit.provider, hit.modelId);
-    return null;
+    const model = !hit ? null : typeof hit === 'string' ? normalizeServedModel(hit) : hit.model ? normalizeServedModel(hit.model) : (hit.provider && hit.modelId ? normalizeServedModel(null, hit.provider, hit.modelId) : null);
+    return !model ? null : withMeta ? { model, revision: Number.isInteger(hit?.revision) ? hit.revision : 0 } : model;
   } catch {
     return null;
   }
@@ -2512,8 +2518,10 @@ async function handleMessages(req, res, opts, log) {
   const rawModel = typeof body.model === 'string' ? body.model.trim() : '';
   const requestedModel = rawModel || servedModelId(defaultRoute.provider, defaultRoute.modelId);
   const sessionId = resolveRequestSessionId(body, opts, req);
-  const storedSessionModel = await lookupSessionModelRef(sessionId, opts);
-  const parseOpts = { providers, defaultRoute, haikuRoute, aliasMap: catalog.aliasMap };
+  const storedPin = await lookupSessionModelRef(sessionId, opts, { withMeta: true });
+  const storedSessionModel = storedPin ? storedPin.model : null;
+  const expectedRevision = storedPin ? storedPin.revision : 0;
+  const parseOpts = { providers, defaultRoute, haikuRoute, aliasMap: catalog.aliasMap, customAliases: opts.customAliases };
   const rawNoSuffix = rawModel.split('[')[0];
   const looksServed = rawNoSuffix.startsWith(`${MODEL_ID_PREFIX}/`);
   const bareRaw = normalizeModelId(rawNoSuffix);
@@ -2525,6 +2533,8 @@ async function handleMessages(req, res, opts, log) {
       rawModelPart &&
       (typeof providers.has === 'function' ? providers.has(rawProvider) : Boolean(providers[rawProvider])),
   );
+  const customAliasHit = lookupCustomAlias(rawNoSuffix, opts.customAliases);
+  const isCustomModelAlias = Boolean(customAliasHit && !BACKGROUND_ALIAS_KEYS.has(rawNoSuffix.toLowerCase()));
 
   const servedDefault = servedModelId(defaultRoute.provider, defaultRoute.modelId);
   const servedHaiku = servedModelId(haikuRoute.provider, haikuRoute.modelId);
@@ -2534,7 +2544,8 @@ async function handleMessages(req, res, opts, log) {
   const requestedAlias =
     !looksServed &&
     !isKnownProviderModel &&
-    isAliasRequest(requestedModel, rawModel, canonicalRequested, defaultRoute, haikuRoute);
+    !isCustomModelAlias &&
+    isAliasRequest(requestedModel, rawModel, canonicalRequested, defaultRoute, haikuRoute, opts.customAliases);
   const requestedBackgroundDefault =
     !isConversationTurn &&
     (canonicalRequested === servedHaiku || canonicalRequested === servedDefault || requestedAlias);
@@ -2550,13 +2561,14 @@ async function handleMessages(req, res, opts, log) {
   const storedUsable = Boolean(
     storedRoute && providers.has(storedRoute.provider) && !invalidProviders.has(storedRoute.provider),
   );
+  const preferredRoute = storedUsable && !opts.lockModel ? storedRoute : null;
   let route;
   let sessionEnforced = false;
   if (
     storedSessionModel &&
     storedUsable &&
     !opts.lockModel &&
-    (!rawModel || !looksServed || requestedBackgroundDefault || bareResumeDefault)
+    (!rawModel || (!looksServed && !isCustomModelAlias) || requestedBackgroundDefault || bareResumeDefault)
   ) {
     route = storedRoute;
     sessionEnforced = true;
@@ -2567,8 +2579,8 @@ async function handleMessages(req, res, opts, log) {
 
   // Background/alias (ANTHROPIC_DEFAULT_*) traffic follows the session's
   // active model instead of a launch-time (possibly expired) haiku provider.
-  const explicitPick = looksServed || isKnownProviderModel;
-  const alias = !explicitPick && !sessionEnforced && requestedAlias;
+  const explicitPick = looksServed || isKnownProviderModel || isCustomModelAlias;
+  const alias = !explicitPick && requestedAlias;
   if (alias) {
     route = resolveSafeBackgroundRoute({
       defaultRoute,
@@ -2577,6 +2589,7 @@ async function handleMessages(req, res, opts, log) {
       providers,
       invalidProviders,
       alias,
+      preferredRoute,
     });
   }
 
@@ -2593,7 +2606,7 @@ async function handleMessages(req, res, opts, log) {
   const targetsBackgroundRoute =
     canonicalModel === servedHaiku ||
     (route.provider === haikuRoute.provider && route.modelId === haikuRoute.modelId);
-  const explicitModelRef = looksServed || isKnownProviderModel || switchedAway;
+  const explicitModelRef = looksServed || isKnownProviderModel || isCustomModelAlias || switchedAway;
   const storedCanonical = storedSessionModel ? normalizeServedModel(storedSessionModel) : null;
   if (sessionId && !sessionEnforced && explicitModelRef) {
     const backgroundNoise =
@@ -2607,6 +2620,8 @@ async function handleMessages(req, res, opts, log) {
         provider: route.provider,
         modelId: route.modelId,
         model: canonicalModel,
+        expectedRevision,
+        expectedModel: storedSessionModel,
       });
     }
   }
@@ -2669,6 +2684,8 @@ async function handleMessages(req, res, opts, log) {
           provider: current.provider,
           modelId: current.modelId,
           model: servedModelId(current.provider, current.modelId),
+          expectedRevision,
+          expectedModel: storedSessionModel,
         });
       }
       return;
@@ -2849,6 +2866,15 @@ export function startProxy(opts) {
     }));
   }
   const catalog = buildModelCatalog(catalogModels, { defaultRoute, warn: writeWarn });
+  const customAliases = new Map();
+  for (const [k, v] of Object.entries(resolveModelAliases({ aliases: opts?.aliases, config: opts?.config, env: opts?.env || {}, models: catalog.entries, providerIds: [...providers.keys()], aliasMap: catalog.aliasMap }))) {
+    customAliases.set(k, v);
+    if (!customAliases.has(k.toLowerCase())) customAliases.set(k.toLowerCase(), v);
+  }
+  if (!(opts?.haikuRoute?.provider && opts.haikuRoute.modelId) && !haikuModel) {
+    const bgAlias = customAliases.get('background') || customAliases.get('haiku');
+    if (bgAlias) Object.assign(haikuRoute, bgAlias);
+  }
   const forceTranslation = opts?.forceTranslation === true || process.env.OPENBRIDGE_TRANSLATION === 'always-openai';
 
   // Layer 2: one lazily-started local `opencode serve`, reused for the whole
@@ -2954,6 +2980,7 @@ export function startProxy(opts) {
     fetchImpl,
     warnAuthOnce,
     catalog,
+    customAliases,
     forceTranslation,
     opencodeBinary: opts?.opencodeBinary,
     ensureServe,

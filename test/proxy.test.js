@@ -38,6 +38,7 @@ import {
   readSessionModelAsync,
   readSessionModels,
   rememberSessionModel,
+  resolveModelAliases,
   providerConnection,
   resolveUpstream,
   resetOpencodeCaches,
@@ -64,6 +65,7 @@ import {
   estimateTokens,
   extractClaudeSessionId,
   formatLaneFailure,
+  isAliasRequest,
   isServeDeadError,
   modelFamily,
   normalizeModelId,
@@ -73,6 +75,7 @@ import {
   parseSseEvents,
   remainingCooldownSeconds,
   repairJson,
+  resolveSafeBackgroundRoute,
   sanitizeModelIdentityText,
   servedModelId,
   startProxy,
@@ -6463,5 +6466,40 @@ test('session failover uses the saved session model after a 401', async (t) => {
   assert.deepEqual(hits, ['bad:m-bad', 'session:m-sess'], 'failover targets the session saved provider/model');
   const healed = remembered.filter((p) => p.provider === 'sessionp' && p.modelId === 'm-sess');
   assert.equal(healed.length, 1, 'the session pin is healed to the route that served the answer');
+});
+
+test('routing hardening: custom models, aliases, preferredRoute, CAS, and invalid alias errors', async (t) => {
+  const cacheHome = await mkdtemp(join(tmpdir(), 'ob-rt-'));
+  t.after(() => rm(cacheHome, { recursive: true, force: true }));
+  const env = { XDG_CACHE_HOME: cacheHome }, def = { provider: 'p1', modelId: 'm-def' }, haiku = { provider: 'p1', modelId: 'm-haiku' };
+  const models = [{ id: 'p1/m-def', provider: 'p1', modelId: 'm-def' }, { id: 'p1/opus-coder-v2', provider: 'p1', modelId: 'opus-coder-v2' }, { id: 'p2/m-fast', provider: 'p2', modelId: 'm-fast' }, { id: 'p2/m-smart', provider: 'p2', modelId: 'm-smart' }];
+  for (const [m, exp] of [['acme/opus-coder-v2', false], ['myorg/background-llm', false], ['claude-haiku-4-5-20251001', true]]) assert.equal(isAliasRequest(m, m, 'claude-code/p1/m-def', def, haiku), exp);
+  assert.equal(anthropicToOpenai({ model: 'acme/haiku-coder-v2', messages: [{ role: 'user', content: 'hi' }] }, { model: 'm-def', haikuModel: 'm-haiku' }).model, 'm-def');
+  assert.deepEqual(resolveModelAliases({ config: { aliases: { fast: 'p2/m-fast' } }, env: { OPENBRIDGE_ALIASES: 'smart=p2/m-smart' }, models, providerIds: ['p1', 'p2'] }), { fast: { provider: 'p2', modelId: 'm-fast' }, smart: { provider: 'p2', modelId: 'm-smart' } });
+  assert.throws(() => resolveModelAliases({ config: { aliases: { bad: 'missing/m' } }, models, providerIds: ['p1', 'p2'] }), /not found/);
+  assert.throws(() => resolveModelAliases({ config: { aliases: ['bad'] }, models, providerIds: ['p1', 'p2'] }), /expected an object/);
+  const seen = [];
+  const up = await startServer((req, res) => { let raw = ''; req.on('data', (c) => (raw += c)); req.on('end', () => { const p = JSON.parse(raw); seen.push(p.model); res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ id: 'c1', model: p.model, choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: {} })); }); });
+  const mkProv = () => new Map([['p1', { id: 'p1', baseUrl: `http://127.0.0.1:${portOf(up)}/v1`, token: 'k', compat: 'openai' }], ['p2', { id: 'p2', baseUrl: `http://127.0.0.1:${portOf(up)}/v1`, token: 'k', compat: 'openai' }]]);
+  assert.deepEqual(resolveSafeBackgroundRoute({ defaultRoute: def, haikuRoute: haiku, requestedRoute: haiku, providers: mkProv(), invalidProviders: new Set(), alias: true, preferredRoute: { provider: 'p2', modelId: 'm-fast' } }), { provider: 'p2', modelId: 'm-fast' });
+  assert.throws(() => startProxy({ providers: mkProv(), defaultRoute: def, models, aliases: { bad: 'missing/m' } }), /not found/);
+  const proxy = await startProxy({ providers: mkProv(), defaultRoute: def, haikuRoute: def, models, aliases: { fast: 'p2/m-fast', smart: 'p2/m-smart' }, stateEnv: env });
+  for (const [body, expected] of [[{ model: 'p1/opus-coder-v2', tools: [{ name: 't', input_schema: { type: 'object' } }] }, 'opus-coder-v2'], [{ model: 'fast', tools: [{ name: 't', input_schema: { type: 'object' } }] }, 'm-fast'], [{ model: 'claude-haiku-4-5-20251001' }, 'm-fast'], [{ model: 'smart', tools: [{ name: 't', input_schema: { type: 'object' } }] }, 'm-smart']]) {
+    await request(proxy.port, { body: { stream: false, max_tokens: 8, metadata: { user_id: 'user_session_s-alias' }, messages: [{ role: 'user', content: 'hi' }], ...body } });
+    assert.equal(seen.at(-1), expected);
+  }
+  assert.equal(rememberSessionModel({ sessionId: 's1', provider: 'p1', modelId: 'm1', env }), true);
+  const pin1 = readSessionModel('s1', { env });
+  assert.equal(pin1.revision, 1);
+  assert.equal(rememberSessionModel({ sessionId: 's1', provider: 'p1', modelId: 'm2', expectedRevision: pin1.revision, env }), true);
+  assert.equal(rememberSessionModel({ sessionId: 's1', provider: 'p1', modelId: 'stale', expectedRevision: pin1.revision, env }), false);
+  assert.equal(readSessionModel('s1', { env }).model, 'claude-code/p1/m2');
+  const bad = await startServer((req, res) => { res.writeHead(401, { 'content-type': 'application/json' }); res.end('{"error":{"message":"bad"}}'); });
+  const ok = await startServer((req, res) => setTimeout(() => { rememberSessionModel({ sessionId: 's-heal', provider: 'p2', modelId: 'm-new', env }); res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{}}'); }, 25));
+  rememberSessionModel({ sessionId: 's-heal', provider: 'badp', modelId: 'm-bad', env });
+  const healProxy = await startProxy({ providers: new Map([['badp', { baseUrl: `http://127.0.0.1:${portOf(bad)}`, token: 'x', compat: 'openai' }], ['p2', { baseUrl: `http://127.0.0.1:${portOf(ok)}`, token: 'y', compat: 'openai' }]]), defaultRoute: { provider: 'p2', modelId: 'm-ok' }, models: [{ id: 'badp/m-bad', provider: 'badp', modelId: 'm-bad' }, { id: 'p2/m-ok', provider: 'p2', modelId: 'm-ok' }, { id: 'p2/m-new', provider: 'p2', modelId: 'm-new' }], stateEnv: env });
+  t.after(() => { up.close(); proxy.close(); bad.close(); ok.close(); healProxy.close(); });
+  assert.equal((await request(healProxy.port, { body: { model: 'sonnet', stream: false, max_tokens: 8, metadata: { user_id: 'user_session_s-heal' }, messages: [{ role: 'user', content: 'hi' }] } })).status, 200);
+  assert.equal(readSessionModel('s-heal', { env }).model, 'claude-code/p2/m-new');
 });
 
