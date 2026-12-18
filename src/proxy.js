@@ -93,9 +93,15 @@ export function extractClaudeSessionId(input) {
 /**
  * Build the Anthropic-shaped /v1/models payload (models labelled by provider)
  * plus the served-id -> {provider, modelId} map.
- * models: [{ id: 'provider/model', provider, modelId, name, free }]
+ * models: [{ id: 'provider/model', provider, modelId, name, free, created_at? }]
+ *
+ * Model metadata has no reliable per-model creation timestamp, so `created_at`
+ * is only emitted when the caller supplies one (`created_at`/`createdAt`);
+ * OpenBridge never fabricates a constant date. Served-id collisions after
+ * normalization are resolved deterministically (default route, then canonical
+ * raw id, then lexical order), losers are omitted, and a warning is emitted.
  */
-export function buildModelCatalog(models, { defaultRoute = null } = {}) {
+export function buildModelCatalog(models, { defaultRoute = null, warn = null } = {}) {
   // Dedupe on the provider/model pair case-insensitively: providers advertise
   // both `DeepSeek-V4-Flash` and `deepseek-v4-flash` and /model should list one.
   const seen = new Set();
@@ -108,7 +114,18 @@ export function buildModelCatalog(models, { defaultRoute = null } = {}) {
     const key = `${provider}/${modelId}`.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    picked.push({ provider, modelId, name: m.name && m.name !== modelId ? m.name : modelId, free: Boolean(m.free) });
+    const createdAtRaw = typeof m.createdAt === 'string' && m.createdAt.trim()
+      ? m.createdAt.trim()
+      : typeof m.created_at === 'string' && m.created_at.trim()
+        ? m.created_at.trim()
+        : null;
+    picked.push({
+      provider,
+      modelId,
+      name: m.name && m.name !== modelId ? m.name : modelId,
+      free: Boolean(m.free),
+      createdAt: createdAtRaw,
+    });
   }
 
   // The session's model leads the picker; the rest stay in provider groups.
@@ -116,12 +133,65 @@ export function buildModelCatalog(models, { defaultRoute = null } = {}) {
     Boolean(defaultRoute && defaultRoute.provider === e.provider && defaultRoute.modelId === e.modelId);
   picked.sort((a, b) => Number(isDefault(b)) - Number(isDefault(a)));
 
-  const data = [];
-  const aliasMap = new Map();
+  const canonicalModelId = (e) => {
+    let raw = String(e.modelId || '');
+    while (raw.startsWith(`${MODEL_ID_PREFIX}/`)) raw = raw.slice(MODEL_ID_PREFIX.length + 1);
+    const providerPrefix = `${e.provider}/`;
+    return raw.startsWith(providerPrefix) ? raw.slice(providerPrefix.length) : raw;
+  };
+  const isCanonical = (e) => e.modelId === canonicalModelId(e);
+
+  const byServed = new Map();
   for (const e of picked) {
+    const served = servedModelId(e.provider, e.modelId);
+    if (!byServed.has(served)) byServed.set(served, []);
+    byServed.get(served).push(e);
+  }
+
+  const winners = new Set();
+  const collisions = [];
+  for (const [served, group] of byServed) {
+    const ranked = [...group].sort((a, b) => {
+      const defaultDelta = Number(isDefault(b)) - Number(isDefault(a));
+      if (defaultDelta !== 0) return defaultDelta;
+      const canonicalDelta = Number(isCanonical(b)) - Number(isCanonical(a));
+      if (canonicalDelta !== 0) return canonicalDelta;
+      return a.modelId.localeCompare(b.modelId) || a.provider.localeCompare(b.provider);
+    });
+    const winner = ranked[0];
+    winners.add(winner);
+    if (group.length > 1) {
+      const shadowed = group
+        .filter((e) => e !== winner)
+        .map((e) => ({ provider: e.provider, modelId: e.modelId }));
+      collisions.push({
+        servedId: served,
+        kept: { provider: winner.provider, modelId: winner.modelId },
+        shadowed,
+      });
+      if (typeof warn === 'function') {
+        warn(
+          `[openbridge] model id collision for ${served}: keeping ${winner.provider}/${winner.modelId}, ignoring ${shadowed
+            .map((e) => `${e.provider}/${e.modelId}`)
+            .join(', ')}`,
+        );
+      }
+    }
+  }
+
+  const ordered = picked.filter((e) => winners.has(e));
+  const data = [];
+  const entries = [];
+  const aliasMap = new Map();
+  // Reserve every winning served id first so a generated alias from one model
+  // can never overwrite another model's canonical served id.
+  for (const e of ordered) {
+    const served = servedModelId(e.provider, e.modelId);
+    aliasMap.set(served, { provider: e.provider, modelId: e.modelId });
+  }
+  for (const e of ordered) {
     const route = { provider: e.provider, modelId: e.modelId };
     const served = servedModelId(e.provider, e.modelId);
-    aliasMap.set(served, route);
     // Accept the clean, raw and legacy/prefixed forms too, so resumed
     // transcripts and `-m <provider>/<model>` resolve to the same route.
     for (const alias of [
@@ -132,16 +202,28 @@ export function buildModelCatalog(models, { defaultRoute = null } = {}) {
       if (!alias || aliasMap.has(alias)) continue;
       aliasMap.set(alias, route);
     }
-    data.push({
+    const entry = {
       type: 'model',
       id: served,
       display_name: `${e.provider} \u00b7 ${e.name}${e.free ? ' [free]' : ''}`,
-      created_at: '2026-01-01T00:00:00Z',
+    };
+    if (e.createdAt) entry.created_at = e.createdAt;
+    data.push(entry);
+    entries.push({
+      id: served,
+      data: entry,
+      provider: e.provider,
+      modelId: e.modelId,
+      name: e.name,
+      free: e.free,
+      createdAt: e.createdAt,
     });
   }
   return {
     data,
+    entries,
     aliasMap,
+    collisions,
     first_id: data.length ? data[0].id : null,
     last_id: data.length ? data[data.length - 1].id : null,
   };
@@ -574,8 +656,9 @@ export function openaiToAnthropic(resp, requestedModel) {
 
   if (!content.length) content.push({ type: 'text', text: '' });
 
+  const responseId = resp?.id ? String(resp.id) : '';
   return {
-    id: resp?.id ? `msg_${resp.id}` : `msg_${randomUUID()}`,
+    id: responseId ? (responseId.startsWith('msg_') ? responseId : `msg_${responseId}`) : `msg_${randomUUID()}`,
     type: 'message',
     role: 'assistant',
     model: requestedModel || resp?.model || 'unknown',
@@ -1041,6 +1124,27 @@ const HOP_BY_HOP = new Set([
   'trailer',
 ]);
 
+// Safe upstream metadata a client may need (support/throttling diagnostics).
+// Everything is copied through HOP_BY_HOP filtering so connection-level or
+// entity-length headers can never leak into the relay response.
+const SAFE_RELAY_HEADER_RE =
+  /^(?:content-type|request-id|x-request-id|openai-request-id|retry-after|anthropic-ratelimit-[a-z0-9-]+|x-ratelimit-[a-z0-9-]+|ratelimit-[a-z0-9-]+)$/i;
+
+function collectSafeRelayHeaders(headers, { includeContentType = true } = {}) {
+  const out = {};
+  if (!headers || typeof headers.forEach !== 'function') return out;
+  headers.forEach((value, rawName) => {
+    const name = String(rawName || '').toLowerCase();
+    if (!name || HOP_BY_HOP.has(name)) return;
+    if (!includeContentType && name === 'content-type') return;
+    if (!SAFE_RELAY_HEADER_RE.test(name)) return;
+    if (value == null) return;
+    const text = String(value);
+    if (text) out[name] = text;
+  });
+  return out;
+}
+
 async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, res, fetchImpl, log, authScheme = 'bearer', extraHeaders = {} }) {
   const headers = {
     ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}),
@@ -1105,7 +1209,7 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
       message,
     });
     const retryAfter = up.headers && typeof up.headers.get === 'function' ? up.headers.get('retry-after') : null;
-    const nativeHeaders = {};
+    const nativeHeaders = collectSafeRelayHeaders(up.headers, { includeContentType: false });
     if (retryAfter && (up.status === 429 || quotaRefusal)) nativeHeaders['retry-after'] = retryAfter;
     if (quotaRefusal) nativeHeaders['x-should-retry'] = 'false';
     return {
@@ -1118,7 +1222,7 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
     };
   }
 
-  const resHeaders = { connection: 'keep-alive' };
+  const resHeaders = { connection: 'keep-alive', ...collectSafeRelayHeaders(up.headers) };
   const upType = up.headers.get('content-type');
   if (upType) resHeaders['content-type'] = upType;
   res.writeHead(up.status, resHeaders);
@@ -1170,6 +1274,121 @@ function sendAnthropicError(res, status, type, message, extraHeaders = null) {
   }
   res.writeHead(status, extraHeaders ? { ...JSON_HDR, ...extraHeaders } : JSON_HDR);
   res.end(JSON.stringify({ type: 'error', error: { type, message } }));
+}
+
+const MODELS_LIST_MAX_LIMIT = 1000;
+// Keep the pre-pagination behavior (full catalog) by default while still
+// enforcing the documented Anthropic maximum; callers can pass an explicit
+// smaller limit and follow has_more/next_cursor.
+const MODELS_LIST_DEFAULT_LIMIT = MODELS_LIST_MAX_LIMIT;
+const MODELS_LIST_LIFECYCLES = new Set(['active', 'deprecated', 'retired']);
+const MODELS_LIST_CAPABILITIES = new Set(['chat', 'text']);
+
+function parseModelsListQuery(url) {
+  const sp = url.searchParams;
+  const fail = (message) => ({ error: `OpenBridge: ${message}` });
+  let limit = MODELS_LIST_DEFAULT_LIMIT;
+  if (sp.has('limit')) {
+    const raw = sp.get('limit');
+    const trimmed = raw == null ? '' : raw.trim();
+    if (!/^\d+$/.test(trimmed)) return fail(`limit must be an integer between 1 and ${MODELS_LIST_MAX_LIMIT}`);
+    const parsed = Number(trimmed);
+    if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MODELS_LIST_MAX_LIMIT) {
+      return fail(`limit must be an integer between 1 and ${MODELS_LIST_MAX_LIMIT}`);
+    }
+    limit = parsed;
+  }
+  if (sp.has('after_id') && sp.has('before_id')) {
+    return fail('after_id and before_id cannot be combined');
+  }
+  const afterId = sp.get('after_id');
+  const beforeId = sp.get('before_id');
+  if (sp.has('after_id') && (!afterId || !afterId.trim())) return fail('after_id must not be empty');
+  if (sp.has('before_id') && (!beforeId || !beforeId.trim())) return fail('before_id must not be empty');
+  const afterCursor = afterId ? afterId.trim() : null;
+  const beforeCursor = beforeId ? beforeId.trim() : null;
+  const searchRaw = sp.get('search') ?? sp.get('q') ?? sp.get('query');
+  const search = searchRaw != null ? searchRaw.trim().toLowerCase() : '';
+  const providerRaw = sp.get('provider');
+  const provider = providerRaw != null && providerRaw.trim() ? providerRaw.trim().toLowerCase() : '';
+  let free = null;
+  if (sp.has('free')) {
+    const raw = String(sp.get('free') ?? '').trim().toLowerCase();
+    if (raw === 'true' || raw === '1') free = true;
+    else if (raw === 'false' || raw === '0') free = false;
+    else return fail('free must be true or false');
+  }
+  let lifecycle = null;
+  if (sp.has('lifecycle')) {
+    const tokens = String(sp.get('lifecycle') ?? '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (!tokens.length || tokens.some((t) => !MODELS_LIST_LIFECYCLES.has(t))) {
+      return fail('lifecycle must be active, deprecated, or retired');
+    }
+    lifecycle = new Set(tokens);
+  }
+  let capability = null;
+  const capRaw = sp.get('capability') ?? sp.get('capabilities');
+  if (capRaw != null) {
+    const tokens = String(capRaw)
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (!tokens.length || tokens.some((t) => !MODELS_LIST_CAPABILITIES.has(t))) {
+      return fail('capability must be chat or text');
+    }
+    capability = new Set(tokens);
+  }
+  return { limit, afterCursor, beforeCursor, search, provider, free, lifecycle, capability };
+}
+
+function catalogEntriesForList(catalog) {
+  if (Array.isArray(catalog.entries) && catalog.entries.length === (catalog.data?.length || 0)) {
+    return catalog.entries;
+  }
+  return (catalog.data || []).map((data) => {
+    const route = catalog.aliasMap?.get(data.id) || {};
+    return {
+      id: data.id,
+      data,
+      provider: route.provider || 'unknown',
+      modelId: route.modelId || data.id,
+      name: data.display_name || data.id,
+      free: /\[free\]$/.test(data.display_name || ''),
+      createdAt: data.created_at || null,
+    };
+  });
+}
+
+function filterCatalogEntries(entries, query) {
+  return entries.filter((e) => {
+    if (query.provider && String(e.provider || '').toLowerCase() !== query.provider) return false;
+    if (query.free != null && Boolean(e.free) !== query.free) return false;
+    // Every catalog model is active and text/chat-capable; a lifecycle filter
+    // without active matches nothing, while active/chat filters keep all rows.
+    if (query.lifecycle && !query.lifecycle.has('active')) return false;
+    if (query.capability && !(query.capability.has('chat') || query.capability.has('text'))) return false;
+    if (query.search) {
+      const hay = `${e.id} ${e.name || ''} ${e.provider || ''} ${e.modelId || ''}`.toLowerCase();
+      if (!hay.includes(query.search)) return false;
+    }
+    return true;
+  });
+}
+
+function catalogCursorIndex(entries, cursor, catalog) {
+  if (!cursor) return -1;
+  const norm = normalizeModelId(cursor);
+  let idx = entries.findIndex((e) => e.id === cursor || normalizeModelId(e.id) === norm);
+  if (idx >= 0) return idx;
+  const route = catalog.aliasMap && (catalog.aliasMap.get(cursor) || catalog.aliasMap.get(norm));
+  if (route) {
+    const served = servedModelId(route.provider, route.modelId);
+    idx = entries.findIndex((e) => e.id === served);
+  }
+  return idx;
 }
 
 function statusToErrorType(status) {
@@ -1232,23 +1451,58 @@ async function handleRequest(req, res, opts, log) {
   // Gateway model discovery — feeds Claude Code's /model picker with every
   // connected provider's models (served as claude-code/<provider>/<model>).
   if (req.method === 'GET' && url.pathname === '/v1/models') {
+    const query = parseModelsListQuery(url);
+    if (query.error) {
+      sendAnthropicError(res, 400, 'invalid_request_error', query.error);
+      return;
+    }
+    const allEntries = catalogEntriesForList(catalog);
+    const filtered = filterCatalogEntries(allEntries, query);
+    const afterIdx = query.afterCursor ? catalogCursorIndex(filtered, query.afterCursor, catalog) : -1;
+    if (query.afterCursor && afterIdx < 0) {
+      sendAnthropicError(res, 400, 'invalid_request_error', 'OpenBridge: unknown after_id cursor');
+      return;
+    }
+    const beforeIdx = query.beforeCursor ? catalogCursorIndex(filtered, query.beforeCursor, catalog) : -1;
+    if (query.beforeCursor && beforeIdx < 0) {
+      sendAnthropicError(res, 400, 'invalid_request_error', 'OpenBridge: unknown before_id cursor');
+      return;
+    }
+    let page;
+    let hasMore;
+    if (query.beforeCursor) {
+      const end = beforeIdx;
+      const start = Math.max(0, end - query.limit);
+      page = filtered.slice(start, end);
+      hasMore = start > 0;
+    } else {
+      const start = afterIdx >= 0 ? afterIdx + 1 : 0;
+      const end = Math.min(filtered.length, start + query.limit);
+      page = filtered.slice(start, end);
+      hasMore = end < filtered.length;
+    }
     const counts = new Map();
-    for (const m of catalog.data) {
-      const provider = (catalog.aliasMap && catalog.aliasMap.get(m.id)?.provider) || 'unknown';
+    for (const e of page) {
+      const provider = e.provider || 'unknown';
       counts.set(provider, (counts.get(provider) || 0) + 1);
     }
     const breakdown = [...counts.entries()]
       .sort((a, b) => a[0].localeCompare(b[0]))
       .map(([provider, count]) => `${provider}:${count}`)
       .join(', ');
-    log(`[openbridge] GET /v1/models -> ${catalog.data.length} models${breakdown ? ` (${breakdown})` : ''}`);
+    log(
+      `[openbridge] GET /v1/models -> ${page.length}/${filtered.length} models${breakdown ? ` (${breakdown})` : ''}`,
+    );
+    const lastId = page.length ? page[page.length - 1].id : null;
+    const firstId = page.length ? page[0].id : null;
     res.writeHead(200, JSON_HDR);
     res.end(
       JSON.stringify({
-        data: catalog.data,
-        has_more: false,
-        first_id: catalog.first_id,
-        last_id: catalog.last_id,
+        data: page.map((e) => e.data),
+        has_more: hasMore,
+        first_id: firstId,
+        last_id: lastId,
+        next_cursor: hasMore ? (query.beforeCursor ? firstId : lastId) : null,
       }),
     );
     return;
@@ -2569,7 +2823,7 @@ export function startProxy(opts) {
       id: `${legacyId}/${m.modelId || m.id}`,
     }));
   }
-  const catalog = buildModelCatalog(catalogModels, { defaultRoute });
+  const catalog = buildModelCatalog(catalogModels, { defaultRoute, warn: writeWarn });
   const forceTranslation = opts?.forceTranslation === true || process.env.OPENBRIDGE_TRANSLATION === 'always-openai';
 
   // Layer 2: one lazily-started local `opencode serve`, reused for the whole

@@ -523,6 +523,10 @@ test('openaiToAnthropic: content + tool_calls with usage and stop_reason mapping
   assert.equal(m.type, 'message');
   assert.equal(m.role, 'assistant');
   assert.equal(m.id, 'msg_chatcmpl-9');
+  const msgChoice = [{ finish_reason: 'stop', message: { content: 'ok' } }];
+  assert.equal(openaiToAnthropic({ id: 'msg_native', choices: msgChoice }, 'm').id, 'msg_native');
+  assert.equal(openaiToAnthropic({ id: 'msg_msg_nested', choices: msgChoice }, 'm').id, 'msg_msg_nested');
+  assert.match(openaiToAnthropic({ choices: msgChoice }, 'm').id, /^msg_/);
   assert.equal(m.model, 'claude-sonnet-4-5');
   assert.equal(m.stop_reason, 'tool_use');
   assert.deepEqual(m.usage, { input_tokens: 11, output_tokens: 5 });
@@ -938,6 +942,111 @@ test('integration: claude-family ids passthrough natively, others translate', as
   assert.equal(hits[1].headers.authorization, 'Bearer zen-token-xyz');
 });
 
+test('integration: translated response preserves upstream msg_ ids through the proxy', async (t) => {
+  const upstream = await startServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'msg_native',
+          choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } }],
+          usage: { prompt_tokens: 1, completion_tokens: 1 },
+        }),
+      );
+    });
+  });
+  t.after(() => upstream.close());
+  const proxy = await startProxy({
+    baseUrl: `http://127.0.0.1:${portOf(upstream)}`,
+    token: 't',
+    model: 'big-pickle',
+    haikuModel: 'big-pickle',
+  });
+  t.after(() => proxy.close());
+  const res = await request(proxy.port, {
+    body: { model: 'big-pickle', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.json().id, 'msg_native');
+});
+
+test('integration: native relay forwards safe upstream headers and strips hop-by-hop/private headers', async (t) => {
+  let calls = 0;
+  const upstream = await startServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      calls += 1;
+      if (calls === 1) {
+        res.writeHead(200, {
+          'content-type': 'text/event-stream',
+          'request-id': 'req_123',
+          'x-request-id': 'xreq_123',
+          'anthropic-ratelimit-remaining': '42',
+          'anthropic-ratelimit-input-tokens-remaining': '100',
+          'x-ratelimit-remaining': '7',
+          'retry-after': '9',
+          'connection': 'keep-alive',
+          'keep-alive': 'timeout=5',
+          'set-cookie': 'session=secret',
+          'x-secret': 'hidden',
+          'proxy-authenticate': 'Basic realm="secret"',
+        });
+        res.end(
+          'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_native","role":"assistant","model":"claude-sonnet-5","content":[],"usage":{"input_tokens":1,"output_tokens":1}}}\n\n' +
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+        );
+      } else {
+        res.writeHead(429, {
+          'content-type': 'application/json',
+          'request-id': 'req_err',
+          'x-request-id': 'xreq_err',
+          'anthropic-ratelimit-remaining': '0',
+          'retry-after': '12',
+        });
+        res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'upstream rate limited' } }));
+      }
+    });
+  });
+  t.after(() => upstream.close());
+  const proxy = await startProxy({
+    baseUrl: `http://127.0.0.1:${portOf(upstream)}`,
+    token: 't',
+    model: 'claude-sonnet-5',
+    haikuModel: 'claude-sonnet-5',
+    allowNativeAnthropic: true,
+  });
+  t.after(() => proxy.close());
+
+  const ok = await request(proxy.port, {
+    body: { model: 'claude-sonnet-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }], stream: true },
+    headers: { 'anthropic-version': '2023-06-01' },
+  });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.headers['content-type'], 'text/event-stream');
+  assert.equal(ok.headers['request-id'], 'req_123');
+  assert.equal(ok.headers['x-request-id'], 'xreq_123');
+  assert.equal(ok.headers['anthropic-ratelimit-remaining'], '42');
+  assert.equal(ok.headers['anthropic-ratelimit-input-tokens-remaining'], '100');
+  assert.equal(ok.headers['x-ratelimit-remaining'], '7');
+  assert.equal(ok.headers['retry-after'], '9');
+  assert.equal(ok.headers['set-cookie'], undefined);
+  assert.equal(ok.headers['x-secret'], undefined);
+  assert.equal(ok.headers['proxy-authenticate'], undefined);
+  assert.notEqual(ok.headers.connection, 'close', 'upstream hop-by-hop connection header is not copied');
+
+  const err = await request(proxy.port, {
+    body: { model: 'claude-sonnet-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }], stream: false },
+    headers: { 'anthropic-version': '2023-06-01' },
+  });
+  assert.equal(err.status, 429);
+  assert.equal(err.headers['request-id'], 'req_err');
+  assert.equal(err.headers['x-request-id'], 'xreq_err');
+  assert.equal(err.headers['anthropic-ratelimit-remaining'], '0');
+  assert.equal(err.headers['retry-after'], '12');
+  assert.equal(err.json().error.type, 'rate_limit_error');
+});
+
 // ---------------------------------------------------------------------------
 // 4. CLI smoke tests
 // ---------------------------------------------------------------------------
@@ -1266,6 +1375,58 @@ test('model catalog: claude-code/<provider>/<model-id> served ids, free badges, 
   });
 });
 
+test('model catalog: created_at is source-only and alias collisions keep one canonical route with warning', () => {
+  const warnings = [];
+  const models = [
+    { id: 'p/x', provider: 'p', modelId: 'x', name: 'Canonical X', free: true },
+    { id: 'p/claude-code/x', provider: 'p', modelId: 'claude-code/x', name: 'Shadow ClaudeCodeX' },
+    { id: 'p/p/x', provider: 'p', modelId: 'p/x', name: 'Shadow ProviderX' },
+    { id: 'p/timestamped', provider: 'p', modelId: 'timestamped', name: 'Timed', created_at: '2025-05-01T12:00:00Z' },
+  ];
+  const catalog = buildModelCatalog(models, {
+    defaultRoute: { provider: 'p', modelId: 'x' },
+    warn: (message) => warnings.push(message),
+  });
+  assert.deepEqual(catalog.data.map((m) => m.id), ['claude-code/p/x', 'claude-code/p/timestamped']);
+  assert.equal(catalog.data.find((m) => m.id === 'claude-code/p/x').created_at, undefined, 'no fabricated constant timestamp');
+  assert.equal(
+    catalog.data.find((m) => m.id === 'claude-code/p/timestamped').created_at,
+    '2025-05-01T12:00:00Z',
+    'provider-supplied timestamp is preserved',
+  );
+  assert.equal(catalog.collisions.length, 1);
+  assert.equal(catalog.collisions[0].servedId, 'claude-code/p/x');
+  assert.deepEqual(catalog.collisions[0].kept, { provider: 'p', modelId: 'x' });
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /model id collision.*claude-code\/p\/x.*ignoring/i);
+  assert.deepEqual(catalog.aliasMap.get('claude-code/p/x'), { provider: 'p', modelId: 'x' });
+  assert.deepEqual(catalog.aliasMap.get('p/x'), { provider: 'p', modelId: 'x' });
+  assert.equal(
+    [...catalog.aliasMap.values()].some((route) => route.modelId === 'claude-code/x' || route.modelId === 'p/x'),
+    false,
+    'shadowed routes are not reachable through the alias map',
+  );
+
+  // Deterministic regardless of input order: the canonical raw id still wins.
+  const reversed = buildModelCatalog([...models].reverse(), {
+    defaultRoute: { provider: 'p', modelId: 'x' },
+    warn: () => {},
+  });
+  assert.deepEqual(reversed.data.map((m) => m.id), ['claude-code/p/x', 'claude-code/p/timestamped']);
+  assert.deepEqual(reversed.aliasMap.get('claude-code/p/x'), { provider: 'p', modelId: 'x' });
+
+  // An explicitly selected default route wins over the canonical raw id.
+  const explicit = buildModelCatalog(
+    [
+      { id: 'p/x', provider: 'p', modelId: 'x' },
+      { id: 'p/claude-code/x', provider: 'p', modelId: 'claude-code/x' },
+    ],
+    { defaultRoute: { provider: 'p', modelId: 'claude-code/x' }, warn: () => {} },
+  );
+  assert.equal(explicit.data.length, 1);
+  assert.deepEqual(explicit.aliasMap.get('claude-code/p/x'), { provider: 'p', modelId: 'claude-code/x' });
+});
+
 test('parseModelRef: served ids, raw provider/model ids, haiku tier, [1m] suffix, fallbacks', () => {
   const providers = new Map([
     ['opencode', { baseUrl: 'https://zen', token: 't1', compat: 'openai' }],
@@ -1413,6 +1574,102 @@ test('integration: /v1/models schema + mid-session switching between two provide
   // Verbose routing log records the provider switch.
   assert.ok(logLines.some((l) => /route: zenmock -> big-pickle/.test(l)));
   assert.ok(logLines.some((l) => /route: nvidia -> meta\/llama-3.3-70b-instruct/.test(l)));
+});
+
+test('integration: /v1/models pagination, cursors, filters, validation, and created_at omission', async (t) => {
+  const proxy = await startProxy({
+    providers: new Map([
+      ['alpha', { baseUrl: 'http://127.0.0.1:1', token: 't', compat: 'openai' }],
+      ['beta', { baseUrl: 'http://127.0.0.1:1', token: 't', compat: 'openai' }],
+    ]),
+    defaultRoute: { provider: 'alpha', modelId: 'm1' },
+    models: [
+      { id: 'alpha/m1', provider: 'alpha', modelId: 'm1', name: 'Alpha One', free: true },
+      { id: 'alpha/m2', provider: 'alpha', modelId: 'm2', name: 'Alpha Two', free: false },
+      { id: 'alpha/m3', provider: 'alpha', modelId: 'm3', name: 'Alpha Three' },
+      { id: 'beta/b1', provider: 'beta', modelId: 'b1', name: 'Beta One', free: true, created_at: '2025-01-02T03:04:05Z' },
+      { id: 'beta/b2', provider: 'beta', modelId: 'b2', name: 'Beta Two' },
+    ],
+  });
+  t.after(() => proxy.close());
+  const get = (path) => request(proxy.port, { method: 'GET', path, body: undefined });
+
+  const p1 = await get('/v1/models?limit=2');
+  assert.equal(p1.status, 200);
+  const j1 = p1.json();
+  assert.deepEqual(j1.data.map((m) => m.id), ['claude-code/alpha/m1', 'claude-code/alpha/m2']);
+  assert.equal(j1.has_more, true);
+  assert.equal(j1.first_id, 'claude-code/alpha/m1');
+  assert.equal(j1.last_id, 'claude-code/alpha/m2');
+  assert.equal(j1.next_cursor, 'claude-code/alpha/m2');
+  assert.equal(Object.hasOwn(j1.data[0], 'created_at'), false, 'created_at omitted when source has no timestamp');
+
+  const j2 = (await get(`/v1/models?limit=2&after_id=${encodeURIComponent(j1.next_cursor)}`)).json();
+  assert.deepEqual(j2.data.map((m) => m.id), ['claude-code/alpha/m3', 'claude-code/beta/b1']);
+  assert.equal(j2.has_more, true);
+  assert.equal(j2.next_cursor, 'claude-code/beta/b1');
+  assert.equal(j2.data[1].created_at, '2025-01-02T03:04:05Z');
+
+  const j3 = (await get(`/v1/models?limit=2&after_id=${encodeURIComponent(j2.next_cursor)}`)).json();
+  assert.deepEqual(j3.data.map((m) => m.id), ['claude-code/beta/b2']);
+  assert.equal(j3.has_more, false);
+  assert.equal(j3.next_cursor, null);
+
+  // Raw alias cursor and before_id backward paging.
+  const rawAfter = (await get('/v1/models?limit=2&after_id=alpha/m1')).json();
+  assert.deepEqual(rawAfter.data.map((m) => m.id), ['claude-code/alpha/m2', 'claude-code/alpha/m3']);
+  const back1 = (await get('/v1/models?limit=2&before_id=claude-code/beta/b1')).json();
+  assert.deepEqual(back1.data.map((m) => m.id), ['claude-code/alpha/m2', 'claude-code/alpha/m3']);
+  assert.equal(back1.has_more, true);
+  assert.equal(back1.next_cursor, 'claude-code/alpha/m2');
+  const back2 = (await get('/v1/models?limit=2&before_id=claude-code/alpha/m2')).json();
+  assert.deepEqual(back2.data.map((m) => m.id), ['claude-code/alpha/m1']);
+  assert.equal(back2.has_more, false);
+  assert.equal(back2.next_cursor, null);
+
+  const search = (await get('/v1/models?search=beta%20one')).json();
+  assert.deepEqual(search.data.map((m) => m.id), ['claude-code/beta/b1']);
+  assert.equal((await get('/v1/models?q=m3')).json().data[0].id, 'claude-code/alpha/m3');
+  const byProvider = (await get('/v1/models?provider=ALPHA&limit=10')).json();
+  assert.deepEqual(byProvider.data.map((m) => m.id), [
+    'claude-code/alpha/m1',
+    'claude-code/alpha/m2',
+    'claude-code/alpha/m3',
+  ]);
+  const free = (await get('/v1/models?free=true')).json();
+  assert.deepEqual(free.data.map((m) => m.id), ['claude-code/alpha/m1', 'claude-code/beta/b1']);
+  assert.deepEqual((await get('/v1/models?lifecycle=active&provider=beta')).json().data.map((m) => m.id), [
+    'claude-code/beta/b1',
+    'claude-code/beta/b2',
+  ]);
+  const deprecated = (await get('/v1/models?lifecycle=deprecated')).json();
+  assert.deepEqual(deprecated.data, []);
+  assert.equal(deprecated.has_more, false);
+  assert.equal(deprecated.next_cursor, null);
+  const cap = (await get('/v1/models?capability=chat&provider=alpha&limit=1')).json();
+  assert.equal(cap.data[0].id, 'claude-code/alpha/m1');
+  assert.equal(cap.has_more, true);
+
+  for (const path of [
+    '/v1/models?limit=0',
+    '/v1/models?limit=1001',
+    '/v1/models?limit=abc',
+    '/v1/models?limit=-1',
+    '/v1/models?limit=1.5',
+    '/v1/models?limit=',
+    '/v1/models?after_id=',
+    '/v1/models?after_id=claude-code/alpha/m1&before_id=claude-code/alpha/m2',
+    '/v1/models?after_id=nope',
+    '/v1/models?before_id=nope',
+    '/v1/models?provider=beta&after_id=claude-code/alpha/m1',
+    '/v1/models?free=maybe',
+    '/v1/models?lifecycle=retired,weird',
+    '/v1/models?capability=embedding',
+  ]) {
+    const r = await get(path);
+    assert.equal(r.status, 400, path);
+    assert.equal(r.json().error.type, 'invalid_request_error', path);
+  }
 });
 
 test('cli entrypoint: main() runs when bin/cli.js is invoked through a symlink (npm link scenario)', async (t) => {
