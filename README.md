@@ -186,6 +186,39 @@ mid-conversation without restarting.
   in-session `/resume` uses a background daemon that cannot reach the local
   proxy, so it will not restore the model.
 
+### Custom model aliases
+
+Define short aliases in `opencode.json[c]`:
+
+```json
+{
+  "aliases": {
+    "fast": "google/gemini-2.5-flash",
+    "smart": "nvidia/nvidia/nemotron-3-ultra-550b-a55b"
+  },
+  "background_model": "google/gemini-2.5-flash"
+}
+```
+
+Alias targets may be `provider/model` strings or `{ "provider": "...", "modelId": "..." }`
+objects. They must resolve to a connected, chat-capable model; otherwise
+OpenBridge refuses to start with an `INVALID_ALIAS_TARGET` error. Use an alias
+wherever a model id is accepted, for example `openbridge -m fast claude`.
+
+`OPENBRIDGE_ALIASES` provides the same mapping for one launch, either as JSON or
+as a comma-separated list:
+
+```bash
+OPENBRIDGE_ALIASES='fast=google/gemini-2.5-flash,smart=nvidia/nvidia/nemotron-3-ultra-550b-a55b' openbridge -m fast claude
+```
+
+Aliases named `background`, `haiku`, `small-fast`, `auxiliary`, or `subagent`
+prefer the lightweight/background route; `background_model` is equivalent. When
+a session has an active model pin, background calls prefer that session route
+first, then the alias/background route, then the default route. Custom model
+names containing words like `opus` or `background` are not treated as built-in
+tier aliases unless the whole model id is an exact tier form.
+
 ## CLI
 
 Flags go **before** `claude` (or its alias `--claude`); anything after belongs to
@@ -266,6 +299,7 @@ More detail, including the session state machine and truncation recovery:
 | Variable | Purpose |
 | --- | --- |
 | `OPENBRIDGE_MODEL` / `OPENBRIDGE_HAIKU_MODEL` | Model overrides (CLI flags win) |
+| `OPENBRIDGE_ALIASES` | Custom alias map for this launch: JSON object or comma-separated `name=provider/model` pairs |
 | `OPENBRIDGE_LIVE_CATALOG=0` | Skip the live OpenCode service catalog and use the offline fallback (`opencode models` + provider `/models` + cache) |
 | `OPENBRIDGE_SYNC_TIMEOUT_MS` | Per-provider `/models` timeout in ms (default 2000) |
 | `OPENBRIDGE_TRANSLATION=always-openai` | Force OpenAI translation for Claude-family ids |
@@ -347,31 +381,16 @@ to GitHub Releases — the package is not published to the npm registry. See
 Thanks to everyone who has contributed to **OpenBridge**!
 
 <!-- contributors:start -->
-<p align="center">
-  <a href="https://github.com/d-kavinraja" title="d-kavinraja (33 contributions)">
-    <img src="https://avatars.githubusercontent.com/u/119875375?v=4" width="64" height="64" alt="d-kavinraja" loading="lazy">
-  </a>
-  <a href="https://github.com/kanalia7355" title="kanalia7355 (2 contributions)">
-    <img src="https://avatars.githubusercontent.com/u/176662401?v=4" width="64" height="64" alt="kanalia7355" loading="lazy">
-  </a>
-  <a href="https://github.com/SANTHAN-KUMAR" title="SANTHAN-KUMAR (2 contributions)">
-    <img src="https://avatars.githubusercontent.com/u/74782855?v=4" width="64" height="64" alt="SANTHAN-KUMAR" loading="lazy">
-  </a>
-  <a href="https://github.com/cyber-suraj" title="cyber-suraj (1 contribution)">
-    <img src="https://avatars.githubusercontent.com/u/227524624?v=4" width="64" height="64" alt="cyber-suraj" loading="lazy">
-  </a>
-  <a href="https://github.com/jay23606" title="jay23606 (1 contribution)">
-    <img src="https://avatars.githubusercontent.com/u/4602056?v=4" width="64" height="64" alt="jay23606" loading="lazy">
-  </a>
-  <a href="https://github.com/mikemikimike" title="mikemikimike (1 contribution)">
-    <img src="https://avatars.githubusercontent.com/u/186855910?v=4" width="64" height="64" alt="mikemikimike" loading="lazy">
-  </a>
-  <a href="https://github.com/Phantom6Paradise7" title="Phantom6Paradise7 (1 contribution)">
-    <img src="https://avatars.githubusercontent.com/u/246823359?v=4" width="64" height="64" alt="Phantom6Paradise7" loading="lazy">
-  </a>
-  <a href="https://github.com/zt90nqm" title="zt90nqm (1 contribution)">
-    <img src="https://avatars.githubusercontent.com/u/180528325?v=4" width="64" height="64" alt="zt90nqm" loading="lazy">
-  </a>
+<p align="left">
+  <a href="https://github.com/d-kavinraja" title="d-kavinraja (39 contributions)"><img src="assets/contributors/d-kavinraja.svg" width="64" height="64" alt="d-kavinraja"></a>
+  <a href="https://github.com/jay23606" title="jay23606 (2 contributions)"><img src="assets/contributors/jay23606.svg" width="64" height="64" alt="jay23606"></a>
+  <a href="https://github.com/kanalia7355" title="kanalia7355 (2 contributions)"><img src="assets/contributors/kanalia7355.svg" width="64" height="64" alt="kanalia7355"></a>
+  <a href="https://github.com/SANTHAN-KUMAR" title="SANTHAN-KUMAR (2 contributions)"><img src="assets/contributors/SANTHAN-KUMAR.svg" width="64" height="64" alt="SANTHAN-KUMAR"></a>
+  <a href="https://github.com/zt90nqm" title="zt90nqm (2 contributions)"><img src="assets/contributors/zt90nqm.svg" width="64" height="64" alt="zt90nqm"></a>
+  <a href="https://github.com/cyber-suraj" title="cyber-suraj (1 contribution)"><img src="assets/contributors/cyber-suraj.svg" width="64" height="64" alt="cyber-suraj"></a>
+  <a href="https://github.com/mikemikimike" title="mikemikimike (1 contribution)"><img src="assets/contributors/mikemikimike.svg" width="64" height="64" alt="mikemikimike"></a>
+  <a href="https://github.com/mnhimnhi" title="mnhimnhi (1 contribution)"><img src="assets/contributors/mnhimnhi.svg" width="64" height="64" alt="mnhimnhi"></a>
+  <a href="https://github.com/Phantom6Paradise7" title="Phantom6Paradise7 (1 contribution)"><img src="assets/contributors/Phantom6Paradise7.svg" width="64" height="64" alt="Phantom6Paradise7"></a>
 </p>
 <!-- contributors:end -->
 

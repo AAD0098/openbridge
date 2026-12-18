@@ -403,9 +403,10 @@ function mergeProviderMap(target, source) {
  */
 export function mergeOpenCodeConfig(target = {}, source = {}) {
   if (!source || typeof source !== 'object' || Array.isArray(source)) return target;
-  for (const key of ['model', 'small_model', 'smallModel', 'default_agent']) {
+  for (const key of ['model', 'small_model', 'smallModel', 'background_model', 'backgroundModel', 'default_agent']) {
     if (source[key] !== undefined && source[key] !== null) target[key] = source[key];
   }
+  if (source.aliases != null) target.aliases = (typeof source.aliases === 'object' && !Array.isArray(source.aliases) && typeof target.aliases === 'object' && !Array.isArray(target.aliases)) ? { ...target.aliases, ...source.aliases } : source.aliases;
   if (Array.isArray(source.disabled_providers)) {
     target.disabled_providers = [...new Set([...(target.disabled_providers || []), ...source.disabled_providers])];
   }
@@ -2351,12 +2352,47 @@ export function selectInitialModel({ models = [], config = {}, providerIds = nul
   return { provider: pid, modelId: idOf(best), source: `first model from ${pid}` };
 }
 
-/** opencode.json[c] "small_model" -> the haiku/background route, when usable. */
-export function selectSmallModel({ models = [], config = {}, providerIds = null, fallback = null } = {}) {
-  const ref = typeof config?.small_model === 'string' ? config.small_model : typeof config?.smallModel === 'string' ? config.smallModel : null;
-  if (!ref) return fallback;
-  const hit = selectInitialModel({ models, config: { model: ref }, providerIds });
+export function selectSmallModel({ models = [], config = {}, providerIds = null, fallback = null, aliases = null } = {}) {
+  const bg = aliases?.background || aliases?.haiku;
+  if (bg?.provider && bg?.modelId) return { provider: bg.provider, modelId: bg.modelId, source: 'aliases' };
+  const ref = (typeof bg === 'string' && bg) || [config?.background_model, config?.backgroundModel, config?.small_model, config?.smallModel].find((v) => typeof v === 'string');
+  const hit = ref ? selectInitialModel({ models, config: { model: ref }, providerIds }) : null;
   return hit ? { provider: hit.provider, modelId: hit.modelId, source: 'opencode.json "small_model"' } : fallback;
+}
+
+export function resolveModelAliases({ aliases = null, config = {}, env = process.env, models = [], providerIds = null, aliasMap = null } = {}) {
+  for (const [k, v] of [['"aliases" config', config?.aliases], ['"aliases" option', aliases]]) {
+    if (v != null && (typeof v !== 'object' || Array.isArray(v))) throw new OpenBridgeError(`Invalid ${k}: expected an object.`, { code: 'INVALID_ALIAS_CONFIG' });
+  }
+  let envAliases = {};
+  const rawEnv = firstEnv(env, ['OPENBRIDGE_ALIASES']);
+  if (rawEnv && rawEnv.startsWith('{')) {
+    try { envAliases = JSON.parse(rawEnv); } catch { envAliases = null; }
+    if (!envAliases || typeof envAliases !== 'object' || Array.isArray(envAliases)) throw new OpenBridgeError('Invalid OPENBRIDGE_ALIASES env.', { code: 'INVALID_ALIAS_CONFIG' });
+  } else if (rawEnv) {
+    for (const item of rawEnv.split(',').map((s) => s.trim()).filter(Boolean)) {
+      const eq = item.indexOf('=');
+      if (eq <= 0 || eq === item.length - 1) throw new OpenBridgeError(`Invalid OPENBRIDGE_ALIASES entry "${item}".`, { code: 'INVALID_ALIAS_CONFIG' });
+      envAliases[item.slice(0, eq).trim()] = item.slice(eq + 1).trim();
+    }
+  }
+  const resolved = {}, routable = providerIds ? new Set(providerIds) : null;
+  const chat = models.length ? models.filter((m) => m && m.tools !== false && (!routable || routable.has(m.provider))) : null;
+  for (const [rawKey, rawTarget] of Object.entries({ ...(config?.aliases || {}), ...envAliases, ...(aliases || {}) })) {
+    const key = String(rawKey || '').trim(), ref = rawTarget?.provider && rawTarget?.modelId ? `${rawTarget.provider}/${rawTarget.modelId}` : typeof rawTarget === 'string' ? rawTarget.trim() : '';
+    if (!key || !ref) throw new OpenBridgeError(`Invalid alias "${rawKey}": expected non-empty name and target.`, { code: 'INVALID_ALIAS_CONFIG' });
+    const norm = stripModelIdPrefix(ref);
+    let hit = aliasMap?.get(ref) || aliasMap?.get(norm) || aliasMap?.get(`claude-code/${norm}`) || null;
+    if (hit && routable && !routable.has(hit.provider)) hit = null;
+    if (!hit && chat) {
+      const s = norm.indexOf('/'), p = s > 0 ? norm.slice(0, s) : null, id = s > 0 ? norm.slice(s + 1) : norm;
+      const f = p ? chat.find((m) => m.provider === p && ((m.modelId || m.id) === id || (m.modelId || m.id) === `${p}/${id}`)) : chat.filter((m) => (m.modelId || m.id) === id).sort((a, b) => providerRank(a.provider) - providerRank(b.provider))[0];
+      if (f) hit = { provider: f.provider, modelId: f.modelId || f.id };
+    } else if (!hit) hit = splitModelRef(ref, routable);
+    if (!hit) throw new OpenBridgeError(`Alias "${key}" target "${ref}" not found in connected catalog.`, { code: 'INVALID_ALIAS_TARGET', hint: 'Run `openbridge --list` to see connected models.' });
+    resolved[key] = { provider: hit.provider, modelId: hit.modelId };
+  }
+  return resolved;
 }
 
 /** Split `provider/model-id` (or a served discovery id) into a route. */
@@ -3453,9 +3489,19 @@ async function withStateLockAsync(file, fn) {
         const pid = Number.parseInt(raw.split(/\s+/)[0], 10);
         const ownerGone = Number.isFinite(pid) && pid > 0 && !pidAlive(pid);
         if (ownerGone || Date.now() - st.mtimeMs > STATE_LOCK_STALE_MS) {
+          const observed = raw;
           const tombstone = `${lockFile}.${process.pid}.${randomUUID()}.stale`;
           try {
             await renameAsync(lockFile, tombstone);
+            const moved = (await readFileAsync(tombstone, 'utf8')).trim();
+            if (moved !== observed) {
+              // A replacement owner acquired the lock between our read and
+              // rename. Put its lock back when the path is still free; never
+              // delete a lock that we did not observe.
+              try { await renameAsync(tombstone, lockFile); } catch { /* path already reacquired */ }
+              await delay(10);
+              continue;
+            }
             await unlinkAsync(tombstone);
           } catch { /* another contender won the race */ }
           continue;
@@ -3569,33 +3615,50 @@ export function readSessionModels({ homedir, env = process.env, platform = proce
  * `sessions[sessionId] = { model: "claude-code/<provider>/<model-id>", updatedAt }`
  * and prunes to the 100 most recently updated sessions.
  */
-export function rememberSessionModel({ sessionId, provider = null, modelId = null, model = null, now = Date.now(), ...opts } = {}) {
+export function rememberSessionModel({ sessionId, provider = null, modelId = null, model = null, now = Date.now(), expectedRevision, expectedModel, ...opts } = {}) {
   const sid = String(sessionId || '').trim();
   if (!sid) return false;
   const served = model ? normalizeServedModel(model) : normalizeServedModel(null, provider, modelId);
   if (!served) return false;
   const file = openbridgeStatePath(opts);
   return withStateLock(file, () => {
-    const previous = readSessionModels(opts);
-    const sessions = { ...previous, [sid]: { model: served, updatedAt: new Date(now).toISOString() } };
-    return writeOpenbridgeState({ sessions: prunedSessions(sessions) }, opts);
+    const raw = readJsonFile(file);
+    const state = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const previous = state.sessions && typeof state.sessions === 'object' && !Array.isArray(state.sessions) ? state.sessions : {};
+    const current = previous[sid];
+    const currentRev = current && Number.isInteger(current.revision) ? current.revision : 0;
+    const currentModel = current ? normalizeServedModel(typeof current === 'string' ? current : current.model) : null;
+    if (expectedRevision !== undefined && currentRev !== expectedRevision) return false;
+    if (expectedModel !== undefined && currentModel !== (expectedModel ? normalizeServedModel(expectedModel) : null)) return false;
+    const sessions = { ...previous, [sid]: { model: served, updatedAt: new Date(now).toISOString(), revision: currentRev + 1 } };
+    return writeOpenbridgeState({ revision: (Number.isInteger(state.revision) ? state.revision : 0) + 1, sessions: prunedSessions(sessions) }, opts);
   });
 }
 
 /** Async state write used by request handlers so lock contention never blocks the event loop. */
-export async function rememberSessionModelAsync({ sessionId, provider = null, modelId = null, model = null, now = Date.now(), ...opts } = {}) {
+export async function rememberSessionModelAsync({ sessionId, provider = null, modelId = null, model = null, now = Date.now(), expectedRevision, expectedModel, ...opts } = {}) {
   const sid = String(sessionId || '').trim();
   if (!sid) return false;
   const served = model ? normalizeServedModel(model) : normalizeServedModel(null, provider, modelId);
   if (!served) return false;
   const file = openbridgeStatePath(opts);
   return withStateLockAsync(file, async () => {
-    const previous = await readOpenbridgeStateForWrite(file);
-    const sessions = { ...(previous?.sessions && typeof previous.sessions === 'object' ? previous.sessions : {}), [sid]: {
+    const state = (await readOpenbridgeStateForWrite(file)) || {};
+    const previous = state.sessions && typeof state.sessions === 'object' && !Array.isArray(state.sessions) ? state.sessions : {};
+    const current = previous[sid];
+    const currentRev = current && Number.isInteger(current.revision) ? current.revision : 0;
+    const currentModel = current ? normalizeServedModel(typeof current === 'string' ? current : current.model) : null;
+    if (expectedRevision !== undefined && currentRev !== expectedRevision) return false;
+    if (expectedModel !== undefined && currentModel !== (expectedModel ? normalizeServedModel(expectedModel) : null)) return false;
+    const sessions = { ...previous, [sid]: {
       model: served,
       updatedAt: new Date(now).toISOString(),
+      revision: currentRev + 1,
     } };
-    return writeOpenbridgeStateForWrite({ sessions: prunedSessions(sessions) }, file);
+    return writeOpenbridgeStateForWrite({
+      revision: (Number.isInteger(state.revision) ? state.revision : 0) + 1,
+      sessions: prunedSessions(sessions),
+    }, file);
   });
 }
 
@@ -3613,7 +3676,7 @@ export function readSessionModel(sessionId, { homedir, env = process.env, platfo
   const raw = typeof entry === 'string' ? entry : entry.model;
   const model = normalizeServedModel(raw);
   if (!model) return null;
-  return { sessionId: sid, model, updatedAt: (entry && entry.updatedAt) || null };
+  return { sessionId: sid, model, updatedAt: (entry && entry.updatedAt) || null, revision: Number.isInteger(entry?.revision) ? entry.revision : 0 };
 }
 
 export async function readSessionModelAsync(sessionId, opts = {}) {
@@ -3631,7 +3694,7 @@ export async function readSessionModelAsync(sessionId, opts = {}) {
   }
   const entry = state?.sessions?.[sid];
   const model = entry ? normalizeServedModel(typeof entry === 'string' ? entry : entry.model) : null;
-  return model ? { sessionId: sid, model, updatedAt: entry.updatedAt || null } : null;
+  return model ? { sessionId: sid, model, updatedAt: entry.updatedAt || null, revision: Number.isInteger(entry?.revision) ? entry.revision : 0 } : null;
 }
 
 export const readSessionModelSelection = readSessionModel;

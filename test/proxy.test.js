@@ -39,6 +39,7 @@ import {
   readSessionModels,
   rememberSessionModel,
   rememberSessionModelAsync,
+  resolveModelAliases,
   providerConnection,
   resolveUpstream,
   resetOpencodeCaches,
@@ -65,6 +66,7 @@ import {
   estimateTokens,
   extractClaudeSessionId,
   formatLaneFailure,
+  isAliasRequest,
   isServeDeadError,
   modelFamily,
   normalizeModelId,
@@ -74,6 +76,7 @@ import {
   parseSseEvents,
   remainingCooldownSeconds,
   repairJson,
+  resolveSafeBackgroundRoute,
   sanitizeModelIdentityText,
   servedModelId,
   startProxy,
@@ -116,7 +119,7 @@ import {
   supportsAnsi,
   visibleWidth,
 } from '../src/ui.js';
-import { parseCli } from '../bin/cli.js';
+import { handleEntrypointError, parseCli } from '../bin/cli.js';
 
 const PROJECT_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -1091,6 +1094,16 @@ test('cli: --version, --help, unknown flag, and no-command behaviors', () => {
   const h = run(['--help']);
   assert.equal(h.status, 0);
   assert.match(h.stdout, /USAGE/);
+  assert.match(h.stdout, /--refresh/);
+  assert.match(h.stdout, /claude-code/);
+  assert.match(h.stdout, /help\s+Same as --help/);
+  assert.match(h.stdout, /version\s+Same as --version/);
+  const helpAlias = run(['help']);
+  assert.equal(helpAlias.status, 0);
+  assert.match(helpAlias.stdout, /USAGE/);
+  const versionAlias = run(['version']);
+  assert.equal(versionAlias.status, 0);
+  assert.match(versionAlias.stdout, /^openbridge 0\.2\.0/);
 
   const bad = run(['--bogus', 'claude']);
   assert.equal(bad.status, 1);
@@ -1100,7 +1113,25 @@ test('cli: --version, --help, unknown flag, and no-command behaviors', () => {
 
   const none = run([]);
   assert.equal(none.status, 1);
-  assert.match(none.stderr + none.stdout, /openbridge claude/);
+  assert.equal(none.stdout, '', 'no-command usage must not pollute stdout');
+  assert.match(none.stderr, /openbridge claude/);
+  assert.match(none.stderr, /USAGE/);
+});
+
+test('cli: top-level error handler cleans up the active preflight UI', () => {
+  const previousExitCode = process.exitCode;
+  const previousWrite = process.stderr.write;
+  const chunks = [];
+  process.stderr.write = (chunk) => { chunks.push(String(chunk)); return true; };
+  let cleaned = 0;
+  try {
+    handleEntrypointError(new Error('boom'), () => { cleaned += 1; });
+  } finally {
+    process.stderr.write = previousWrite;
+    process.exitCode = previousExitCode;
+  }
+  assert.equal(cleaned, 1, 'cleanup runs before the startup error is reported');
+  assert.match(chunks.join(''), /unexpected error: Error: boom/);
 });
 
 // ---------------------------------------------------------------------------
@@ -1346,6 +1377,30 @@ test('cli args: --provider/-p before claude is openbridge\'s; -p after claude is
   assert.equal(eq.flags.provider, 'openrouter');
 
   assert.throws(() => parseCli(['--provider']), /requires a value/);
+
+  const defaults = parseCli([]);
+  assert.deepEqual(Object.keys(defaults.flags).sort(), [
+    'haikuModel', 'help', 'list', 'model', 'provider', 'refresh', 'verbose', 'version',
+  ]);
+  assert.equal(defaults.flags.refresh, false);
+
+  const endOptions = parseCli(['--verbose', '--', '--help']);
+  assert.equal(endOptions.flags.verbose, true);
+  assert.equal(endOptions.flags.help, false, 'flags after -- are not parsed by OpenBridge');
+  assert.equal(endOptions.command, 'claude');
+  assert.deepEqual(endOptions.claudeArgs, ['--help']);
+
+  const endOptionsWithCommand = parseCli(['--', 'claude', '--continue']);
+  assert.equal(endOptionsWithCommand.command, 'claude');
+  assert.deepEqual(endOptionsWithCommand.claudeArgs, ['--continue']);
+
+  const endOptionsWithAlias = parseCli(['--', '--claude', '--continue']);
+  assert.equal(endOptionsWithAlias.command, 'claude');
+  assert.deepEqual(endOptionsWithAlias.claudeArgs, ['--continue']);
+
+  const afterCommand = parseCli(['claude', '--', '--help']);
+  assert.equal(afterCommand.command, 'claude');
+  assert.deepEqual(afterCommand.claudeArgs, ['--', '--help']);
 });
 
 test('cli args: --claude is an exact alias for the claude subcommand', () => {
@@ -1357,6 +1412,10 @@ test('cli args: --claude is an exact alias for the claude subcommand', () => {
   const bare = parseCli(['--claude', '--continue']);
   assert.equal(bare.command, 'claude');
   assert.deepEqual(bare.claudeArgs, ['--continue']);
+
+  const codeAlias = parseCli(['claude-code', '--continue']);
+  assert.equal(codeAlias.command, 'claude');
+  assert.deepEqual(codeAlias.claudeArgs, ['--continue']);
 
   const leading = parseCli(['-m', 'big-pickle', '--claude']);
   assert.equal(leading.flags.model, 'big-pickle');
@@ -4179,6 +4238,15 @@ test('async state writes preserve concurrent session updates', async (t) => {
   for (let i = 0; i < 10; i++) {
     assert.equal(saved[`async-concurrent-${i}`].model, `claude-code/google/model-${i}`);
   }
+
+  const env = { XDG_CACHE_HOME: cacheHome };
+  const sid = 'async-cas';
+  assert.equal(await rememberSessionModelAsync({ sessionId: sid, provider: 'google', modelId: 'model-a', env }), true);
+  const first = readSessionModel(sid, { env });
+  assert.equal(first.revision, 1);
+  assert.equal(await rememberSessionModelAsync({ sessionId: sid, provider: 'google', modelId: 'model-b', expectedRevision: first.revision, env }), true);
+  assert.equal(await rememberSessionModelAsync({ sessionId: sid, provider: 'google', modelId: 'stale', expectedRevision: first.revision, env }), false);
+  assert.equal(readSessionModel(sid, { env }).model, 'claude-code/google/model-b');
 });
 
 test('concurrent state writes across processes never lose or corrupt session pins', async (t) => {
@@ -4447,7 +4515,9 @@ test('cli & runner: -r=<id> sets resume mode, missing/empty flag values emit cle
   assert.equal(hasResumeFlag(['--resume=abc']), true);
   assert.equal(hasResumeFlag(['-p', 'hi']), false);
 
-  assert.throws(() => parseCli(['--provider']), (err) => err.usageError === true && /requires a value/.test(err.message));
+  for (const flag of ['--provider', '-p', '--model', '-m', '--haiku-model']) {
+    assert.throws(() => parseCli([flag, '--list']), (err) => err.usageError === true && /requires a value/.test(err.message), `${flag} rejects a following option token`);
+  }
   assert.throws(() => parseCli(['--model=']), (err) => err.usageError === true && /requires a value/.test(err.message));
   assert.throws(() => parseCli(['--provider=']), (err) => err.usageError === true && /requires a value/.test(err.message));
 
@@ -6534,5 +6604,40 @@ test('session failover uses the saved session model after a 401', async (t) => {
   assert.deepEqual(hits, ['bad:m-bad', 'session:m-sess'], 'failover targets the session saved provider/model');
   const healed = remembered.filter((p) => p.provider === 'sessionp' && p.modelId === 'm-sess');
   assert.equal(healed.length, 1, 'the session pin is healed to the route that served the answer');
+});
+
+test('routing hardening: custom models, aliases, preferredRoute, CAS, and invalid alias errors', async (t) => {
+  const cacheHome = await mkdtemp(join(tmpdir(), 'ob-rt-'));
+  t.after(() => rm(cacheHome, { recursive: true, force: true }));
+  const env = { XDG_CACHE_HOME: cacheHome }, def = { provider: 'p1', modelId: 'm-def' }, haiku = { provider: 'p1', modelId: 'm-haiku' };
+  const models = [{ id: 'p1/m-def', provider: 'p1', modelId: 'm-def' }, { id: 'p1/opus-coder-v2', provider: 'p1', modelId: 'opus-coder-v2' }, { id: 'p2/m-fast', provider: 'p2', modelId: 'm-fast' }, { id: 'p2/m-smart', provider: 'p2', modelId: 'm-smart' }];
+  for (const [m, exp] of [['acme/opus-coder-v2', false], ['myorg/background-llm', false], ['claude-haiku-4-5-20251001', true]]) assert.equal(isAliasRequest(m, m, 'claude-code/p1/m-def', def, haiku), exp);
+  assert.equal(anthropicToOpenai({ model: 'acme/haiku-coder-v2', messages: [{ role: 'user', content: 'hi' }] }, { model: 'm-def', haikuModel: 'm-haiku' }).model, 'm-def');
+  assert.deepEqual(resolveModelAliases({ config: { aliases: { fast: 'p2/m-fast' } }, env: { OPENBRIDGE_ALIASES: 'smart=p2/m-smart' }, models, providerIds: ['p1', 'p2'] }), { fast: { provider: 'p2', modelId: 'm-fast' }, smart: { provider: 'p2', modelId: 'm-smart' } });
+  assert.throws(() => resolveModelAliases({ config: { aliases: { bad: 'missing/m' } }, models, providerIds: ['p1', 'p2'] }), /not found/);
+  assert.throws(() => resolveModelAliases({ config: { aliases: ['bad'] }, models, providerIds: ['p1', 'p2'] }), /expected an object/);
+  const seen = [];
+  const up = await startServer((req, res) => { let raw = ''; req.on('data', (c) => (raw += c)); req.on('end', () => { const p = JSON.parse(raw); seen.push(p.model); res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ id: 'c1', model: p.model, choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: {} })); }); });
+  const mkProv = () => new Map([['p1', { id: 'p1', baseUrl: `http://127.0.0.1:${portOf(up)}/v1`, token: 'k', compat: 'openai' }], ['p2', { id: 'p2', baseUrl: `http://127.0.0.1:${portOf(up)}/v1`, token: 'k', compat: 'openai' }]]);
+  assert.deepEqual(resolveSafeBackgroundRoute({ defaultRoute: def, haikuRoute: haiku, requestedRoute: haiku, providers: mkProv(), invalidProviders: new Set(), alias: true, preferredRoute: { provider: 'p2', modelId: 'm-fast' } }), { provider: 'p2', modelId: 'm-fast' });
+  assert.throws(() => startProxy({ providers: mkProv(), defaultRoute: def, models, aliases: { bad: 'missing/m' } }), /not found/);
+  const proxy = await startProxy({ providers: mkProv(), defaultRoute: def, haikuRoute: def, models, aliases: { fast: 'p2/m-fast', smart: 'p2/m-smart' }, stateEnv: env });
+  for (const [body, expected] of [[{ model: 'p1/opus-coder-v2', tools: [{ name: 't', input_schema: { type: 'object' } }] }, 'opus-coder-v2'], [{ model: 'fast', tools: [{ name: 't', input_schema: { type: 'object' } }] }, 'm-fast'], [{ model: 'claude-haiku-4-5-20251001' }, 'm-fast'], [{ model: 'smart', tools: [{ name: 't', input_schema: { type: 'object' } }] }, 'm-smart']]) {
+    await request(proxy.port, { body: { stream: false, max_tokens: 8, metadata: { user_id: 'user_session_s-alias' }, messages: [{ role: 'user', content: 'hi' }], ...body } });
+    assert.equal(seen.at(-1), expected);
+  }
+  assert.equal(rememberSessionModel({ sessionId: 's1', provider: 'p1', modelId: 'm1', env }), true);
+  const pin1 = readSessionModel('s1', { env });
+  assert.equal(pin1.revision, 1);
+  assert.equal(rememberSessionModel({ sessionId: 's1', provider: 'p1', modelId: 'm2', expectedRevision: pin1.revision, env }), true);
+  assert.equal(rememberSessionModel({ sessionId: 's1', provider: 'p1', modelId: 'stale', expectedRevision: pin1.revision, env }), false);
+  assert.equal(readSessionModel('s1', { env }).model, 'claude-code/p1/m2');
+  const bad = await startServer((req, res) => { res.writeHead(401, { 'content-type': 'application/json' }); res.end('{"error":{"message":"bad"}}'); });
+  const ok = await startServer((req, res) => setTimeout(() => { rememberSessionModel({ sessionId: 's-heal', provider: 'p2', modelId: 'm-new', env }); res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{}}'); }, 25));
+  rememberSessionModel({ sessionId: 's-heal', provider: 'badp', modelId: 'm-bad', env });
+  const healProxy = await startProxy({ providers: new Map([['badp', { baseUrl: `http://127.0.0.1:${portOf(bad)}`, token: 'x', compat: 'openai' }], ['p2', { baseUrl: `http://127.0.0.1:${portOf(ok)}`, token: 'y', compat: 'openai' }]]), defaultRoute: { provider: 'p2', modelId: 'm-ok' }, models: [{ id: 'badp/m-bad', provider: 'badp', modelId: 'm-bad' }, { id: 'p2/m-ok', provider: 'p2', modelId: 'm-ok' }, { id: 'p2/m-new', provider: 'p2', modelId: 'm-new' }], stateEnv: env });
+  t.after(() => { up.close(); proxy.close(); bad.close(); ok.close(); healProxy.close(); });
+  assert.equal((await request(healProxy.port, { body: { model: 'sonnet', stream: false, max_tokens: 8, metadata: { user_id: 'user_session_s-heal' }, messages: [{ role: 'user', content: 'hi' }] } })).status, 200);
+  assert.equal(readSessionModel('s-heal', { env }).model, 'claude-code/p2/m-new');
 });
 
