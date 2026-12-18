@@ -15,7 +15,7 @@ import {
   modelProtocolFromPackage,
   normalizeServedModel,
   readSessionModelAsync,
-  rememberSessionModel,
+  rememberSessionModelAsync,
   resolveModelAliases,
   sanitizeQuotaDetail,
   serveChat,
@@ -1873,6 +1873,7 @@ async function attemptRoute({
   writeEvent,
   isBackground = false,
   sessionId = null,
+  beforeResponse = null,
 }) {
   const { fetchImpl } = opts;
   const target = route.modelId;
@@ -2023,6 +2024,7 @@ async function attemptRoute({
   if (!json) {
     return { ok: false, status: 502, type: 'api_error', message: 'OpenBridge: upstream returned a non-JSON response' };
   }
+  if (beforeResponse) await beforeResponse();
   res.writeHead(200, JSON_HDR);
   res.end(JSON.stringify(openaiToAnthropic(json, requestedModel)));
   return { ok: true };
@@ -2487,11 +2489,11 @@ async function lookupSessionModelRef(sessionId, opts, { withMeta = false } = {})
   }
 }
 
-function saveSessionModelSelection(opts, payload) {
+async function saveSessionModelSelection(opts, payload) {
   try {
-    if (typeof opts.rememberSessionModel === 'function') return opts.rememberSessionModel(payload);
-    if (typeof opts.rememberModel === 'function') return opts.rememberModel(payload);
-    return rememberSessionModel({ ...payload, env: opts.stateEnv || process.env });
+    if (typeof opts.rememberSessionModel === 'function') return await opts.rememberSessionModel(payload);
+    if (typeof opts.rememberModel === 'function') return await opts.rememberModel(payload);
+    return await rememberSessionModelAsync({ ...payload, env: opts.stateEnv || process.env });
   } catch {
     return false; // remembering is best effort
   }
@@ -2615,7 +2617,7 @@ async function handleMessages(req, res, opts, log) {
         (canonicalModel === servedDefault && storedCanonical && storedCanonical !== canonicalModel));
     const unswitchedDefault = !storedCanonical && canonicalModel === servedDefault;
     if (!backgroundNoise && !unswitchedDefault && canonicalModel !== storedCanonical) {
-      saveSessionModelSelection(opts, {
+      await saveSessionModelSelection(opts, {
         sessionId,
         provider: route.provider,
         modelId: route.modelId,
@@ -2653,6 +2655,19 @@ async function handleMessages(req, res, opts, log) {
   let current = route;
   let lastOutcome = null;
   let failedOver = false;
+  let successfulRoutePersisted = false;
+  const persistSuccessfulRoute = async () => {
+    if (successfulRoutePersisted || !sessionId || !(failedOver || (storedSessionModel && !storedUsable && !opts.lockModel))) return;
+    successfulRoutePersisted = true;
+    await saveSessionModelSelection(opts, {
+      sessionId,
+      provider: current.provider,
+      modelId: current.modelId,
+      model: servedModelId(current.provider, current.modelId),
+      expectedRevision,
+      expectedModel: storedSessionModel,
+    });
+  };
   for (let attempt = 0; attempt < 4; attempt += 1) {
     const provider = providers.get(current.provider);
     if (!provider) break;
@@ -2674,20 +2689,12 @@ async function handleMessages(req, res, opts, log) {
       writeEvent,
       isBackground,
       sessionId,
+      beforeResponse: persistSuccessfulRoute,
     });
     if (outcome && outcome.ok) {
       // Heal a stale per-session pin (e.g. an old opencode-go haiku entry)
       // only after the failover route actually served the answer.
-      if (sessionId && (failedOver || (storedSessionModel && !storedUsable && !opts.lockModel))) {
-        saveSessionModelSelection(opts, {
-          sessionId,
-          provider: current.provider,
-          modelId: current.modelId,
-          model: servedModelId(current.provider, current.modelId),
-          expectedRevision,
-          expectedModel: storedSessionModel,
-        });
-      }
+      await persistSuccessfulRoute();
       return;
     }
 

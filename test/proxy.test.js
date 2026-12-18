@@ -38,6 +38,7 @@ import {
   readSessionModelAsync,
   readSessionModels,
   rememberSessionModel,
+  rememberSessionModelAsync,
   resolveModelAliases,
   providerConnection,
   resolveUpstream,
@@ -4167,6 +4168,85 @@ test('concurrent multi-session isolation: parallel proxies, background helper ca
   } finally {
     await resumeA2.close();
   }
+});
+
+test('async state lock yields while a live holder is contended', async (t) => {
+  const cacheHome = await mkdtemp(join(tmpdir(), 'openbridge-async-lock-'));
+  t.after(() => rm(cacheHome, { recursive: true, force: true }));
+  const stateDir = join(cacheHome, 'openbridge');
+  await mkdir(stateDir, { recursive: true });
+  const lockFile = join(stateDir, 'state.json.lock');
+  await writeFile(lockFile, `${process.pid} live-token\n`);
+  const now = new Date();
+  await utimes(lockFile, now, now);
+
+  let heartbeat = false;
+  const timer = setTimeout(() => { heartbeat = true; }, 25);
+  const started = Date.now();
+  const result = await rememberSessionModelAsync({
+    sessionId: 'contended',
+    provider: 'google',
+    modelId: 'model',
+    env: { XDG_CACHE_HOME: cacheHome },
+  });
+  clearTimeout(timer);
+
+  assert.equal(result, false, 'a live lock times out without stealing ownership');
+  assert.equal(heartbeat, true, 'lock retries must yield to the event loop');
+  assert.ok(Date.now() - started >= 15000, 'contention still honors the acquisition timeout');
+  assert.equal(await readFile(lockFile, 'utf8'), `${process.pid} live-token\n`);
+});
+
+test('async state lock reclaims dead owners without deleting a replacement lock', async (t) => {
+  const cacheHome = await mkdtemp(join(tmpdir(), 'openbridge-stale-lock-'));
+  t.after(() => rm(cacheHome, { recursive: true, force: true }));
+  const stateDir = join(cacheHome, 'openbridge');
+  await mkdir(stateDir, { recursive: true });
+  const lockFile = join(stateDir, 'state.json.lock');
+  await writeFile(lockFile, '999999 dead-token\n');
+  const old = new Date(Date.now() - 120000);
+  await utimes(lockFile, old, old);
+
+  assert.equal(await rememberSessionModelAsync({
+    sessionId: 'reclaimed',
+    provider: 'google',
+    modelId: 'model',
+    env: { XDG_CACHE_HOME: cacheHome },
+  }), true);
+  assert.equal(readSessionModel('reclaimed', { env: { XDG_CACHE_HOME: cacheHome } })?.model, 'claude-code/google/model');
+  await assert.rejects(readFile(lockFile, 'utf8'), { code: 'ENOENT' });
+});
+
+test('async state writes preserve concurrent session updates', async (t) => {
+  const cacheHome = await mkdtemp(join(tmpdir(), 'openbridge-async-writes-'));
+  t.after(() => rm(cacheHome, { recursive: true, force: true }));
+
+  const results = await Promise.all(
+    Array.from({ length: 10 }, (_, i) =>
+      rememberSessionModelAsync({
+        sessionId: `async-concurrent-${i}`,
+        provider: 'google',
+        modelId: `model-${i}`,
+        env: { XDG_CACHE_HOME: cacheHome },
+      }),
+    ),
+  );
+
+  assert.deepEqual(results, Array(10).fill(true));
+  const saved = readSessionModels({ env: { XDG_CACHE_HOME: cacheHome } });
+  assert.equal(Object.keys(saved).length, 10);
+  for (let i = 0; i < 10; i++) {
+    assert.equal(saved[`async-concurrent-${i}`].model, `claude-code/google/model-${i}`);
+  }
+
+  const env = { XDG_CACHE_HOME: cacheHome };
+  const sid = 'async-cas';
+  assert.equal(await rememberSessionModelAsync({ sessionId: sid, provider: 'google', modelId: 'model-a', env }), true);
+  const first = readSessionModel(sid, { env });
+  assert.equal(first.revision, 1);
+  assert.equal(await rememberSessionModelAsync({ sessionId: sid, provider: 'google', modelId: 'model-b', expectedRevision: first.revision, env }), true);
+  assert.equal(await rememberSessionModelAsync({ sessionId: sid, provider: 'google', modelId: 'stale', expectedRevision: first.revision, env }), false);
+  assert.equal(readSessionModel(sid, { env }).model, 'claude-code/google/model-b');
 });
 
 test('concurrent state writes across processes never lose or corrupt session pins', async (t) => {
