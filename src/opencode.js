@@ -2098,7 +2098,13 @@ export async function runOpencodeModels({
   const exec = (args, ms) =>
     new Promise((resolve) => {
       let child;
-      const spawnOpts = { cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] };
+      const spawnOpts = {
+        cwd,
+        env,
+        windowsHide: true,
+        detached: platform !== 'win32',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      };
       try {
         child = spawnSafe(execPath, args, spawnOpts, {
           platform,
@@ -2119,11 +2125,7 @@ export async function runOpencodeModels({
         resolve(value);
       };
       const timer = setTimeout(() => {
-        try {
-          child.kill();
-        } catch {
-          /* already gone */
-        }
+        killProcessTree(child, platform);
         done({ ok: false, code: null, stdout, stderr, error: `opencode models timed out after ${ms}ms` });
       }, ms);
       if (timer.unref) timer.unref();
@@ -2514,8 +2516,12 @@ const SERVER_STDERR_TAIL_MAX = 4096;
  * tail for failure diagnostics. The returned object exposes `pid`, `exited`,
  * `exitCode`, `exitSignal`, `stderrTail`, `close()` and `onExit(fn)`.
  */
-export function startOpencodeServer({ binary, env = process.env, platform = process.platform, spawnImpl = null, timeoutMs = 30000, log = () => {} } = {}) {
+export function startOpencodeServer({ binary, env = process.env, platform = process.platform, spawnImpl = null, timeoutMs = 30000, signal = null, log = () => {} } = {}) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new OpenBridgeError('opencode serve startup aborted', { code: 'SERVER_ABORTED' }));
+      return;
+    }
     if (!binary) {
       reject(new OpenBridgeError('The opencode binary is required for the local server fallback.', { code: 'NO_OPENCODE_BINARY' }));
       return;
@@ -2526,7 +2532,7 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
       child = spawnSafe(
         exe,
         ['serve', '--hostname', '127.0.0.1', '--port', '0', '--print-logs'],
-        { env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+        { env, windowsHide: true, detached: platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] },
         { platform, env, ...(spawnImpl ? { spawnImpl } : {}) },
       );
     } catch (err) {
@@ -2537,6 +2543,7 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
     let buffer = '';
     let settled = false;
     let timer = null;
+    let onAbort = null;
     let stderrTail = '';
     const exitListeners = [];
     const server = {
@@ -2573,6 +2580,7 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
     const stopReading = () => {
       child.stdout?.removeListener('data', onStdout);
       child.stderr?.removeListener('data', onStderr);
+      if (onAbort && signal?.removeEventListener) signal.removeEventListener('abort', onAbort);
     };
     const fail = (err) => {
       if (settled) return;
@@ -2604,6 +2612,7 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
       if (!urlMatch || !pwMatch) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      if (onAbort && signal?.removeEventListener) signal.removeEventListener('abort', onAbort);
       buffer = '';
       server.url = urlMatch[1].replace(/\/+$/, '');
       server.password = pwMatch[1];
@@ -2646,19 +2655,75 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
       fail(new OpenBridgeError(`opencode serve did not report a URL within ${timeoutMs}ms`, { code: 'SERVER_TIMEOUT' }));
     }, timeoutMs);
     if (timer.unref) timer.unref();
+    if (signal) {
+      onAbort = () => {
+        killProcessTree(child, platform);
+        fail(new OpenBridgeError('opencode serve startup aborted', { code: 'SERVER_ABORTED' }));
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener?.('abort', onAbort, { once: true });
+    }
     log('[openbridge] started local opencode serve for the free-model fallback');
   });
 }
 
-function killProcessTree(child, platform) {
+export function killProcessTree(child, platform = process.platform, { graceMs = 1500, killImpl = process.kill, spawnImpl = null } = {}) {
   try {
-    if (!child || child.exitCode !== null) return;
+    if (!child || child.exitCode != null || child.signalCode != null) return;
+    const fallbackKill = (sig = 'SIGKILL') => {
+      try {
+        if (child.exitCode == null && child.signalCode == null) child.kill(sig);
+      } catch {
+        /* already gone */
+      }
+    };
     if (platform === 'win32') {
-      const killer = spawnSafe('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }, { platform });
-      killer?.on?.('error', () => {});
-    } else {
-      child.kill('SIGTERM');
+      if (!child.pid) {
+        fallbackKill('SIGKILL');
+        return;
+      }
+      let killer;
+      try {
+        killer = spawnSafe(
+          'taskkill',
+          ['/pid', String(child.pid), '/T', '/F'],
+          { stdio: 'ignore', windowsHide: true },
+          { platform, ...(spawnImpl ? { spawnImpl } : {}) },
+        );
+      } catch {
+        fallbackKill('SIGKILL');
+        return;
+      }
+      killer?.on?.('error', () => fallbackKill('SIGKILL'));
+      killer?.on?.('exit', (code) => {
+        if (code && code !== 0) fallbackKill('SIGKILL');
+      });
+      return;
     }
+
+    const sendGroupOrChild = (sig) => {
+      if (child.pid) {
+        try {
+          killImpl(-child.pid, sig);
+          return;
+        } catch {
+          /* not a process group leader or already gone */
+        }
+      }
+      fallbackKill(sig);
+    };
+    sendGroupOrChild('SIGTERM');
+    const escalate = setTimeout(() => {
+      if (child.exitCode != null || child.signalCode != null) return;
+      sendGroupOrChild('SIGKILL');
+    }, graceMs);
+    if (typeof escalate.unref === 'function') escalate.unref();
+    const cancel = () => clearTimeout(escalate);
+    child.once?.('exit', cancel);
+    child.once?.('close', cancel);
   } catch {
     /* best effort */
   }
