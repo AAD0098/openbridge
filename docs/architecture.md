@@ -7,13 +7,13 @@ provider: it starts a short-lived local translation proxy, launches the real
 exits.
 
 ```
-┌──────────────┐   Anthropic /v1/messages   ┌──────────────────┐   OpenAI chat   ┌────────────────────┐
-│ Claude Code  │ ─────────────────────────► │ OpenBridge proxy │ ──────────────► │ OpenCode providers │
-│  (child)     │ ◄───────────────────────── │  127.0.0.1:PORT  │ ◄────────────── │ Zen / auth.json    │
-└──────────────┘        Anthropic SSE       └──────────────────┘   OpenAI SSE    └────────────────────┘
+┌──────────────┐   Anthropic /v1/messages   ┌──────────────────┐   OpenAI/Anthropic   ┌────────────────────┐
+│ Claude Code  │ ─────────────────────────► │ OpenBridge proxy │ ───────────────────► │ Providers / serve  │
+│  (child)     │ ◄───────────────────────── │  127.0.0.1:PORT  │ ◄─────────────────── │ live OpenCode API  │
+└──────────────┘        Anthropic SSE       └──────────────────┘   SSE / JSON        └────────────────────┘
         ▲                                             ▲
-        │ env: ANTHROPIC_BASE_URL, models, token      │ reads auth.json, models cache,
-        └─────────────────────────────────────────────┘ opencode.json, `opencode models`
+        │ env: ANTHROPIC_BASE_URL, models, token      │ live service catalog + active credentials,
+        └─────────────────────────────────────────────┘ opencode.json, offline `opencode models`
 ```
 
 ## Process model
@@ -27,8 +27,9 @@ One `openbridge claude` invocation owns four things:
    `127.0.0.1` on an OS-assigned port. It only exists while the child runs.
 3. **The Claude Code child** — spawned with an isolated environment and settings
    file so your normal `claude` sessions are untouched.
-4. **Optional `opencode serve` child** — started lazily when the keyless free
-   lane cannot answer (or when a provider needs OpenCode's own session runtime).
+4. **Optional `opencode serve` child** — started lazily for OpenCode-managed
+   providers (`opencode`, `console-*`, entitled `opencode-go`) and for stream
+   truncation recovery. It is closed when the proxy exits.
 
 Nothing is installed globally by a normal run, no daemon survives the session,
 and no API keys are copied or rewritten.
@@ -38,7 +39,7 @@ and no API keys are copied or rewritten.
 | File | Responsibility |
 | --- | --- |
 | `bin/cli.js` | Flag parsing, preflight UI, provider/catalog discovery, proxy startup, child launch, signal forwarding, `--list` and `--version`. |
-| `src/opencode.js` | Finds OpenCode, reads `auth.json` / `opencode.json[c]`, runs `opencode models`, builds the chat-model catalog, resolves the default + haiku routes, owns `state.json`, and implements the `opencode serve` bridge. |
+| `src/opencode.js` | Finds OpenCode, reads active credentials (live service/DB over stale `auth.json`) and `opencode.json[c]`, queries the live service catalog (`/api/model`, `/api/provider`, `/api/credential`, 5-minute cache) with offline fallback to `opencode models`, builds the chat-model catalog, resolves the default + haiku routes, owns `state.json`, and implements the `opencode serve` bridge. |
 | `src/proxy.js` | HTTP server, model catalog endpoint, Anthropic ⇄ OpenAI request/response translation, SSE streaming, tool-call repair, routing, failover and session model pins. |
 | `src/runner.js` | Finds the `claude` executable, builds the scoped child environment, writes the isolated settings file, forwards signals, guarantees proxy shutdown. |
 | `src/spawn.js` | Cross-platform `spawn` helpers. Avoids `shell: true` with an args array (Node DEP0190 / command-injection hazard) and handles Windows `.cmd` shims through an explicit `cmd.exe /d /s /c` invocation. |
@@ -52,10 +53,16 @@ and no API keys are copied or rewritten.
    is an exact alias.
 2. **Discovery.** Locate the OpenCode binary, `auth.json`, `opencode.json[c]`,
    the models cache, and the `claude` executable. Provider env vars (for
-   example `OPENROUTER_API_KEY`) count as connected credentials.
-3. **Catalog.** Run `opencode models` in the user's working directory so project
-   config and `.env` files apply. Provider `/models` endpoints only enrich names
-   and free-tier flags; OpenCode decides which models exist.
+   example `OPENROUTER_API_KEY`) count as connected credentials. Active
+   credentials from the live service `/api/credential` or OpenCode's SQLite
+   store take priority over stale `auth.json` entries.
+3. **Catalog.** Query the running OpenCode service (`/api/model`,
+   `/api/provider`, `/api/credential`) for live names, presence, per-model
+   protocol/base URL/headers and enabled state; hide disabled, 0-model and
+   unentitled providers (including `opencode-go` without a live workspace). The
+   result is cached for 5 minutes (`--refresh` bypasses it). If the service is
+   unavailable or `OPENBRIDGE_LIVE_CATALOG=0` is set, fall back with a warning
+   to `opencode models` + provider `/models` + cache.
 4. **Resolve the default route.** Explicit flag → `OPENBRIDGE_MODEL` →
    `opencode.json` `"model"` → best model of the highest-priority connected
    provider. A separate haiku/background route is resolved the same way.
@@ -79,8 +86,9 @@ request to an OpenAI-compatible chat-completions request:
   provider segment in the served id; routing still forwards the exact raw
   upstream id.
 - **Tools.** Anthropic tool definitions become OpenAI function schemas.
-  OpenCode's core tools are merged in where required. Streamed tool arguments
-  are buffered and repaired (`repairJson`) before being emitted to Claude Code.
+  Streamed tool arguments are buffered and repaired (`repairJson`) before being
+  emitted to Claude Code. OpenCode-managed sessions are plain sessions; a tool
+  permission request is auto-rejected and reported as `SERVE_PERMISSION_REJECTED`.
 - **Thinking text.** `think` tags in model output are stripped, including when a
   tag is split across stream chunks.
 - **Responses.** Non-streaming upstream responses are converted to Anthropic
@@ -91,14 +99,21 @@ request to an OpenAI-compatible chat-completions request:
 
 For each request the proxy decides between:
 
-1. **Provider-native lane** — the provider's OpenAI-compatible endpoint with the
-   credential from `auth.json` or an environment variable.
-2. **Free OpenCode lane** — the keyless public endpoint used for free Zen
-   models, when enabled (`OPENBRIDGE_FREE_LANE=0` disables it).
-3. **`opencode serve` lane** — a local OpenCode server session used when the
-   free lane rejects the request (401/403/404/503) or when a stream is
-   truncated.
+1. **`opencode serve` lane** — every provider owned by OpenCode's `opencode`
+   integration (`opencode` free models, `console-*`, entitled `opencode-go`,
+   and keyless live providers) runs through the local OpenCode service session
+   API. `serveChat` creates a plain session (`{ title: 'openbridge' }`, no
+   deny-all permission rules), pins the model, sends a `msg_`-idempotent
+   prompt, auto-rejects tool permissions, and polls the terminal `idle` state.
+2. **Provider-native lane** — third-party providers call their own
+   OpenAI-compatible (`/chat/completions`) or Anthropic-compatible (`/messages`)
+   endpoint with a real user credential. `openai-responses` and
+   `google-interactions` models are never sent to `/chat/completions`; they are
+   skipped from direct routing or surface a clear unsupported-protocol error.
+   Stream truncation retries once through `opencode serve`.
 
+Genuine quota refusals return `429 rate_limit_error` with integer `retry-after`,
+`x-should-retry: false`, a human-readable reset time, and honest retry guidance.
 `OPENBRIDGE_TRANSLATION=always-openai` forces OpenAI translation even for
 Claude-family ids.
 
@@ -139,10 +154,12 @@ Two failure modes are handled explicitly:
   reason arrives, the proxy retries the request through `serveChat` and only
   surfaces an error if that recovery also fails.
 
-`serveChat` polls an `opencode serve` session until the last assistant message
-has `time.completed` and the session is idle. It rejects on timeout rather than
-returning a partial message, so callers can distinguish "no answer" from "a
-short answer".
+`serveChat` polls an `opencode serve` session until the latest assistant message
+is terminal (its `idle` item, or a stable completed legacy message), rejects on
+timeout rather than returning a partial message, and never mistakes a tool-call
+step for a final answer. When a genuine quota refusal is raised, the error
+carries the upstream status and `retryAfterMs` so the proxy can show reset time
+and retry guidance without suggesting Go unless the workspace is entitled.
 
 ## TTY and output discipline
 
@@ -172,11 +189,12 @@ model names or user paths, and keeps behavior identical on macOS and Linux.
 
 - model-id serving and normalization
 - routing and provider failover
-- free-lane and `opencode serve` fallbacks
+- live service catalog sync, credential priority, console/keyless providers and `opencode-go` gating
+- `serveChat` session creation without deny-all permissions, permission auto-reject, quota messaging, and dead-server recovery
 - SSE conversion, tool-call repair, think-tag stripping
 - per-session model isolation and resume
 - truncation recovery and timeout rejection
-- poisoned-pin healing
+- poisoned-pin healing and compliance checks (no keyless public-lane/spoofed identity code)
 
 Run it with `npm test`. No network or external service is required: upstream
 calls are stubbed.

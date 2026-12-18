@@ -28,6 +28,10 @@ OPENROUTER_API_KEY=sk-or-... openbridge --list
 
 If `opencode` itself is missing, install it with `npm i -g opencode-ai`.
 
+When the local OpenCode service is running, OpenBridge hides providers with no
+enabled models (for example an empty `console-*` server or `opencode-go` when
+the workspace has no OpenCode Go entitlement).
+
 ## A provider is not connected or is disabled
 
 `openbridge --list --provider <id>` lists only that provider. If the ID is
@@ -37,7 +41,10 @@ without the filter to see the full catalog.
 
 ## 401 or 403 from a provider
 
-The credential is missing, expired, or revoked.
+The credential is missing, expired, or revoked. OpenBridge prefers active
+credentials from the live OpenCode service (`/api/credential`) or OpenCode's
+SQLite store over stale `auth.json` entries, so an old inactive key should not
+win — but if the provider still rejects the request:
 
 1. Refresh it: `opencode auth login`.
 2. Confirm the model is visible: `openbridge --list`.
@@ -77,11 +84,22 @@ started by OpenBridge, not by a shell alias that bypasses it.
 
 ## A model is missing from `--list`
 
-- Run `openbridge --refresh --list` to ask OpenCode for a fresh catalog.
-- Free/disabled models can disappear from OpenCode's own catalog; OpenBridge
-  serves what OpenCode reports.
+- Run `openbridge --list --verbose` to see the live service URL/version. The
+  live catalog comes from `GET /api/model`, `/api/provider`, and
+  `/api/credential`, cached for 5 minutes; `openbridge --refresh --list` forces
+  a fresh read.
+- Live names and presence are authoritative: disabled models, 0-model providers,
+  and unentitled providers (`opencode-go` without a Go workspace) are hidden
+  even if an old `~/.cache/opencode/models.json` or `opencode models` output
+  still lists them.
+- Offline fallback: if the OpenCode service is unreachable (or
+  `OPENBRIDGE_LIVE_CATALOG=0` is set), OpenBridge warns and falls back to
+  `opencode models` + provider `/models` + cache. `--refresh` also refreshes
+  `opencode models` in that mode.
 - Some providers only expose chat models through `/models`; OpenBridge filters
-  out embedding, image, and audio-only ids.
+  out embedding, image, and audio-only ids, and hides third-party providers
+  whose wire protocol (`openai-responses`, `google-interactions`) cannot be
+  called directly.
 - A model disabled in `opencode.json` will not appear.
 
 ## "Claude Code CLI not found"
@@ -140,23 +158,37 @@ If a pick is not restored:
 - Run with `--verbose` and look for `state`/`session` routing lines.
 - Remember only the 100 most recent sessions are retained.
 
-## Free models fail or return a short answer
+## Free models fail, return 429, or give a short answer
 
-Free OpenCode models first try the keyless public lane, then fall back to a local
-`opencode serve` session.
+OpenCode-managed providers (`opencode` free models, `console-*`, and entitled
+`opencode-go`) run through the local `opencode serve` session API. There is no
+keyless public lane.
 
-- Keep the free lane enabled (do not set `OPENBRIDGE_FREE_LANE=0`) unless you
-  explicitly want provider-only routing.
-- A truncated foreground stream is retried through `opencode serve`; if that
-  also fails you get one structured error instead of a half answer.
-- Background/alias requests are buffered, so a dropped free-lane stream cannot
-  inject a partial sentence into the TUI.
-- `opencode serve` needs the OpenCode binary that discovery already found. If it
-  cannot start, the error includes the underlying reason.
+- **Genuine 429 / quota refusal** — the error includes `retry-after` (integer
+  seconds), `x-should-retry: false`, and a human-readable reset time. Try another
+  live free model or a connected provider via `/model`. OpenBridge no longer
+  sends deny-all session permissions (which caused a false 429 on free models).
+- **Tool permission requested** — a text-only bridge session auto-rejects tool
+  permissions and reports `SERVE_PERMISSION_REJECTED` instead of silently
+  running a tool-enabled session.
+- **Truncated foreground stream** — retried once through `opencode serve`; if
+  that also fails you get one structured error instead of a half answer.
+- **Background/alias requests** — buffered, so a dropped stream cannot inject a
+  partial sentence into the TUI.
+- **`opencode serve` cannot start** — it needs the OpenCode binary that discovery
+  already found. The error includes the underlying reason.
+- **Offline catalog** — set `OPENBRIDGE_LIVE_CATALOG=0` to skip the live service
+  catalog and use the offline fallback explicitly; the same fallback runs with a
+  warning when the service is unreachable.
+- **Series of requests after a model/provider change** — run
+  `openbridge --refresh --list` to bypass the 5-minute live catalog cache and
+  `opencode models` cache.
 
 ## Slow startup
 
-Preflight runs `opencode models`, which may contact provider endpoints.
+When the live OpenCode service is reachable, preflight reads its catalog from the
+local service (cached for 5 minutes) and skips `opencode models`. Offline
+fallback runs `opencode models`, which may contact provider endpoints.
 
 - Lower the per-provider `/models` timeout:
   `OPENBRIDGE_SYNC_TIMEOUT_MS=1000 openbridge claude`.

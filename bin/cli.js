@@ -18,8 +18,10 @@ import {
   OpenBridgeError,
   detectInstallation,
   detectOpencodeCliVersion,
+  fetchOpencodeServiceCatalog,
   installationGuide,
   listConnectedProviders,
+  mergeDiscoveryAuth,
   modelFamily,
   noProvidersGuide,
   readSessionModel,
@@ -103,7 +105,7 @@ ENVIRONMENT
   OPENBRIDGE_TRANSLATION=always-openai        force OpenAI translation even for Claude ids
   OPENBRIDGE_SYNC_TIMEOUT_MS=2000             per-provider live /models timeout
   OPENBRIDGE_NO_UI=1                          disable the animated preflight UI
-  OPENBRIDGE_FREE_LANE=0                      disable the keyless free lane + opencode serve bridge
+  OPENBRIDGE_LIVE_CATALOG=0                   skip the live OpenCode service catalog (offline fallback)
   OPENBRIDGE_ZEN_API_KEY / OPENCODE_ZEN_API_KEY  Zen credential (else read from OpenCode auth.json)
   OPENCODE_AUTH_JSON / OPENCODE_AUTH_CONTENT  alternate auth.json path / inline auth blob
   OPENCODE_MODELS_PATH                        alternate models cache path
@@ -207,6 +209,29 @@ const createVerboseLog = (verbose) => (m) => {
 
 const syncTimeoutFromEnv = (env = process.env) => Number(env.OPENBRIDGE_SYNC_TIMEOUT_MS) || undefined;
 
+async function hydrateDiscoveryWithLiveCatalog(install, { refresh = false, log = () => {}, warn = null } = {}) {
+  const enabled = process.env.OPENBRIDGE_LIVE_CATALOG !== '0';
+  const catalog = enabled
+    ? await fetchOpencodeServiceCatalog({
+        discovery: install.discovery,
+        binary: install.binary,
+        forceRefresh: Boolean(refresh),
+        allowSpawn: process.env.OPENBRIDGE_OFFLINE !== '1',
+        log,
+      })
+    : { ok: false, reason: 'disabled', models: [], providers: [], providerById: {}, credentials: {} };
+  if (catalog.ok) {
+    const discovery = mergeDiscoveryAuth(install.discovery, catalog.credentials, 'service');
+    discovery.liveCatalog = catalog;
+    install.discovery = discovery;
+  } else if (enabled && process.env.OPENBRIDGE_OFFLINE !== '1') {
+    const msg = `[openbridge] live OpenCode catalog unavailable (${catalog.reason || 'offline'}); using fallback catalog`;
+    if (warn) warn(msg);
+    else log(msg);
+  }
+  return catalog;
+}
+
 async function doList(flags) {
   const install = detectInstallation({ env: process.env });
   if (!install.installed) {
@@ -214,6 +239,12 @@ async function doList(flags) {
     process.exitCode = 1;
     return;
   }
+  const log = createVerboseLog(flags.verbose);
+  const liveCatalog = await hydrateDiscoveryWithLiveCatalog(install, {
+    refresh: flags.refresh,
+    log,
+    warn: (m) => process.stderr.write(`${m}\n`),
+  });
   const available = listConnectedProviders({ discovery: install.discovery, env: process.env })
     .filter((p) => p.connected);
   const connected = flags.provider ? available.filter((p) => p.id === flags.provider) : available;
@@ -229,11 +260,10 @@ async function doList(flags) {
     return;
   }
 
-  // OpenCode's own catalog decides which models exist; provider /models only
-  // enriches metadata.
-  const log = createVerboseLog(flags.verbose);
+  // Live OpenCode service catalog is authoritative when available; otherwise
+  // fall back to `opencode models` + provider /models + cache metadata.
   const syncTimeout = syncTimeoutFromEnv(process.env);
-  const cli = await opencodeModelList(install, log, { refresh: flags.refresh });
+  const cli = liveCatalog.ok ? null : await opencodeModelList(install, log, { refresh: flags.refresh });
   const cliModels = cli && flags.provider
     ? cli.models.filter((m) => m.provider === flags.provider)
     : cli ? cli.models : null;
@@ -259,6 +289,9 @@ async function doList(flags) {
   lines.push(`  binary: ${install.binary || '(not on PATH)'}`);
   lines.push(`  auth.json:  ${install.discovery.authPath || '(not found)'}`);
   lines.push(`  config:     ${(install.discovery.configPaths || []).join(', ') || '(not found)'}`);
+  if (liveCatalog.ok) {
+    lines.push(`  live service: ${liveCatalog.url}${liveCatalog.version ? ` (v${liveCatalog.version})` : ''}${liveCatalog.cached ? ' [cached]' : ''}`);
+  }
   lines.push('');
   lines.push(`Providers (${connected.length} connected):`);
   for (const p of connected) {
@@ -273,9 +306,11 @@ async function doList(flags) {
   const cliCount = cliModels?.length || 0;
   const notInSyncCount = [...cliKeys].filter((k) => !syncKeys.has(k)).length;
   const addedBySyncCount = cliCount > 0 ? [...syncKeys].filter((k) => !cliKeys.has(k)).length : 0;
-  const modelSource = cliCount
-    ? `opencode models (${cliCount} ${cliCount === 1 ? 'id' : 'ids'})`
-    : cli ? 'provider /models (no OpenCode models for this provider)' : 'provider /models (opencode models unavailable)';
+  const modelSource = liveCatalog.ok
+    ? `live OpenCode service${liveCatalog.version ? ` v${liveCatalog.version}` : ''} (/api/model, ${liveCatalog.models.length} chat models)`
+    : cliCount
+      ? `opencode models (${cliCount} ${cliCount === 1 ? 'id' : 'ids'})`
+      : cli ? 'provider /models (no OpenCode models for this provider)' : 'provider /models (opencode models unavailable)';
   const sourceNotes = [];
   if (notInSyncCount > 0) sourceNotes.push(`${notInSyncCount} not routable here`);
   if (addedBySyncCount > 0) sourceNotes.push(`${addedBySyncCount} added from provider cache`);
@@ -356,6 +391,7 @@ async function main() {
     bannerAnimate: !printMode,
   });
   let uiCleaned = false;
+  let proxy = null;
   const onSigInt = () => onSignal('SIGINT');
   const onSigTerm = () => onSignal('SIGTERM');
   const detachSignals = () => {
@@ -370,7 +406,26 @@ async function main() {
   };
   const onSignal = (sig) => {
     cleanupUi();
-    process.exit(sig === 'SIGINT' ? 130 : 143);
+    const exitCode = sig === 'SIGINT' ? 130 : 143;
+    let exited = false;
+    const finish = () => {
+      if (exited) return;
+      exited = true;
+      process.exit(exitCode);
+    };
+    // Keep this timer referenced: an unref'd timer lets Node drain the event
+    // loop and exit 0 before the 2s bound, losing the 130/143 exit code.
+    setTimeout(finish, 2000);
+    let closing;
+    try {
+      closing = proxy && typeof proxy.close === 'function' ? Promise.resolve(proxy.close()) : Promise.resolve();
+    } catch {
+      closing = Promise.resolve();
+    }
+    closing.catch(() => {}).then(() => {
+      // Let a best-effort Windows `taskkill` finish before exiting.
+      setTimeout(finish, 100);
+    });
   };
   process.once('SIGINT', onSigInt);
   process.once('SIGTERM', onSigTerm);
@@ -400,6 +455,13 @@ async function main() {
     `OpenCode ${opencodeVersion} · ${install.binary || install.discovery.authPath || install.discovery.configPath || 'config found'}`,
   );
 
+  // ---- Live OpenCode service catalog (credentials + models) -------------- 
+  const liveCatalog = await hydrateDiscoveryWithLiveCatalog(install, {
+    refresh: flags.refresh,
+    log,
+    warn,
+  });
+
   // ---- Step 2: connected providers ---------------------------------------
   const stepProviders = ui.beginStep('Finding connected providers');
   const providers = listConnectedProviders({ discovery: install.discovery, env: process.env });
@@ -416,7 +478,7 @@ async function main() {
   // ---- Step 3: OpenCode's own model catalog (+ metadata enrichment) ------
   const stepSync = ui.beginStep('Syncing models from OpenCode');
   const syncTimeout = syncTimeoutFromEnv(process.env);
-  const cli = await opencodeModelList(install, log, { refresh: flags.refresh });
+  const cli = liveCatalog.ok ? null : await opencodeModelList(install, log, { refresh: flags.refresh });
   const sync = await syncAllCatalogs({
     providers: connected,
     discovery: install.discovery,
@@ -424,9 +486,11 @@ async function main() {
     ...(syncTimeout ? { timeoutMs: syncTimeout } : {}),
     log,
   });
-  const syncDetail = cli
-    ? `${cli.models.length} models from opencode models`
-    : sync.summary.map((s) => `${s.count} from ${s.provider}`).join(', ') || 'no models';
+  const syncDetail = liveCatalog.ok
+    ? `${sync.models.length} models from live OpenCode service`
+    : cli
+      ? `${cli.models.length} models from opencode models`
+      : sync.summary.map((s) => `${s.count} from ${s.provider}`).join(', ') || 'no models';
   stepSync.succeed(syncDetail);
   const freeCount = sync.models.filter((m) => m.free).length;
 
@@ -542,6 +606,15 @@ async function main() {
       compat: p.compat,
       nativeAnthropic: p.nativeAnthropic === true,
       label: p.label,
+      integrationID: p.integrationID,
+      viaServe: p.viaServe === true,
+      live: p.live === true,
+      protocol: p.protocol,
+      package: p.package,
+      headers: p.headers || {},
+      liveModels: p.liveModels,
+      modelMeta: p.modelMeta,
+      freeModels: p.freeModels,
     });
   }
   if (!registry.has(upstream.providerId)) {
@@ -552,6 +625,8 @@ async function main() {
       compat: upstream.kind === 'zen' ? 'openai' : upstream.anthropicNative ? 'anthropic' : 'openai',
       nativeAnthropic: upstream.anthropicNative === true,
       label: upstream.providerLabel,
+      integrationID: upstream.providerId === 'opencode' || upstream.providerId === 'opencode-go' ? 'opencode' : upstream.providerId,
+      viaServe: upstream.providerId === 'opencode' || upstream.providerId === 'opencode-go',
     });
   }
 
@@ -565,12 +640,11 @@ async function main() {
   const explicitModel = Boolean(flags.model);
   const haikuProvider = upstream.haikuProvider || upstream.providerId;
   const stepProxy = ui.beginStep('Starting translation proxy');
-  let proxy;
   try {
     proxy = await startProxy({
       providers: registry,
-      // Free-tier models use the keyless public lane with a local
-      // `opencode serve` fallback; that needs the discovered binary.
+      // OpenCode-managed providers run through the local `opencode serve` API;
+      // that needs the discovered binary.
       opencodeBinary: install.binary,
       defaultRoute: { provider: upstream.providerId, modelId: upstream.model },
       haikuRoute: { provider: haikuProvider, modelId: upstream.haikuModel },
@@ -599,12 +673,10 @@ async function main() {
   const providerRows = connected.map((p) => {
     const s = sync.summary.find((x) => x.provider === p.id);
     const count = s && typeof s.count === 'number' ? s.count : providerCounts.get(p.id) || 0;
-    let authSource = p.tokenSource || p.source || 'auth.json';
-    if (p.id === 'opencode' && p.routable) authSource = `${authSource} + public free lane`;
+    const authSource = p.tokenSource || p.source || (p.live ? 'live OpenCode service' : 'auth.json');
     return {
       id: p.id,
       routable: p.routable,
-      freeLane: p.id === 'opencode' && p.routable,
       source: p.source,
       tokenSource: p.tokenSource,
       authSource,
