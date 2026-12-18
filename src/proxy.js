@@ -577,7 +577,7 @@ export function openaiToAnthropic(resp, requestedModel) {
   if (!content.length) content.push({ type: 'text', text: '' });
 
   return {
-    id: resp?.id ? `msg_${resp.id}` : `msg_${randomUUID()}`,
+    id: resp?.id ? (String(resp.id).startsWith('msg_') ? String(resp.id) : `msg_${resp.id}`) : `msg_${randomUUID()}`,
     type: 'message',
     role: 'assistant',
     model: requestedModel || resp?.model || 'unknown',

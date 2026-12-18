@@ -466,6 +466,7 @@ test('openaiToAnthropic: content + tool_calls with usage and stop_reason mapping
   assert.equal(m.type, 'message');
   assert.equal(m.role, 'assistant');
   assert.equal(m.id, 'msg_chatcmpl-9');
+  assert.equal(openaiToAnthropic({ id: 'msg_native', choices: [{ finish_reason: 'stop', message: { content: 'ok' } }] }, 'm').id, 'msg_native');
   assert.equal(m.model, 'claude-sonnet-4-5');
   assert.equal(m.stop_reason, 'tool_use');
   assert.deepEqual(m.usage, { input_tokens: 11, output_tokens: 5 });
