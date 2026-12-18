@@ -58,6 +58,7 @@ import {
 } from '../src/opencode.js';
 import {
   anthropicToOpenai,
+  bridgeNonStreamIntoSse,
   bridgeOpenaiStreamToAnthropic,
   buildModelCatalog,
   collectSseToOpenai,
@@ -76,6 +77,7 @@ import {
   sanitizeModelIdentityText,
   servedModelId,
   startProxy,
+  streamUsageRetryBody,
   stripThinkTags,
 } from '../src/proxy.js';
 import {
@@ -724,6 +726,116 @@ test('integration: count_tokens answers locally, upstream errors and outages map
 // ---------------------------------------------------------------------------
 // 3. SSE streaming translation
 // ---------------------------------------------------------------------------
+
+test('SSE usage is requested only for translated streaming requests', () => {
+  assert.deepEqual(anthropicToOpenai({ stream: true }).stream_options, { include_usage: true });
+  assert.equal('stream_options' in anthropicToOpenai({ stream: false }), false);
+});
+
+test('SSE usage retry removes just the rejected option and cannot repeat', () => {
+  const body = anthropicToOpenai(fullAnthropicBody({ stream: true }));
+  const { stream_options, ...plain } = body;
+  const rejection = JSON.stringify({ error: { param: 'stream_options', message: 'Unsupported parameter' } });
+  assert.deepEqual(streamUsageRetryBody(body, 400, rejection), plain);
+  assert.deepEqual(streamUsageRetryBody(body, 422, 'Unknown field: include_usage'), plain);
+  const badRequest = { error: 'Bad Request', message: 'Unknown field: stream_options' };
+  const validation = { detail: [{ loc: ['body', 'stream_options'], input: 'quota exceeded' }] };
+  assert.deepEqual([
+    streamUsageRetryBody(body, 400, JSON.stringify(badRequest)),
+    streamUsageRetryBody(body, 422, JSON.stringify(validation)),
+  ], [plain, plain]);
+  const nested = { error: { detail: validation.detail, request: 'quota exceeded' } };
+  assert.deepEqual(streamUsageRetryBody(body, 422, JSON.stringify(nested)), plain);
+  assert.equal(streamUsageRetryBody(body, 400, JSON.stringify({ ...badRequest, error: 'quota exceeded' })), null);
+  assert.equal(streamUsageRetryBody(body, 422, JSON.stringify({ ...nested, type: 'QuotaExceeded' })), null);
+  assert.equal(streamUsageRetryBody(body, 400, JSON.stringify({ ...badRequest, error: { code: 'insufficient_quota' } })), null);
+  const quota = { detail: [{ loc: ['body', 'stream_options'], msg: 'quota exceeded' }] };
+  assert.equal(streamUsageRetryBody(body, 422, JSON.stringify(quota)), null);
+  const error = { detail: [{ loc: ['body', 'model'], msg: 'Invalid model', input: body }] };
+  assert.equal(streamUsageRetryBody(body, 422, JSON.stringify(error)), null);
+  assert.equal(streamUsageRetryBody(body, 400, JSON.stringify({ error: 'Invalid model', request: body })), null);
+  assert.deepEqual(streamUsageRetryBody(body, 422, '{"detail":[{"loc":["body","stream_options"]}]}'), plain);
+  assert.equal(streamUsageRetryBody(plain, 400, rejection), null);
+  assert.equal(streamUsageRetryBody(body, 400, 'Unknown model'), null);
+  assert.equal(streamUsageRetryBody(body, 429, rejection), null);
+  assert.equal(streamUsageRetryBody(body, 400, 'Free usage limit reached: stream_options'), null);
+  assert.deepEqual(body.stream_options, { include_usage: true });
+});
+
+test('SSE usage arrives after live text and finish_reason in a choices-free frame', async () => {
+  const requestBody = fullAnthropicBody({ stream: true });
+  const events = [];
+  const stream = new TransformStream();
+  const writer = stream.writable.getWriter();
+  const encode = (chunk) => new TextEncoder().encode(sse(chunk));
+  const finished = bridgeOpenaiStreamToAnthropic(stream.readable, (_, data) => events.push(data), undefined, { requestBody });
+  await writer.write(encode({ choices: [{ delta: { content: 'hello' } }], usage: null }));
+  assert.equal(events.at(-1).delta.text, 'hello');
+  await writer.write(encode({ choices: [{ delta: {}, finish_reason: 'stop' }] }));
+  await writer.write(encode({ choices: [], usage: { prompt_tokens: 43, completion_tokens: 17 } }));
+  await writer.write(encode('[DONE]'));
+  await writer.close();
+  await finished;
+  assert.deepEqual(events.at(-2).usage, { input_tokens: 43, output_tokens: 17 });
+  assert.deepEqual(events[0].message.usage, { input_tokens: estimateTokens(requestBody), output_tokens: 0 });
+});
+
+test('SSE usage merges early cache counts and later totals in live and buffered streams', async () => {
+  const raw = sse({ choices: [], usage: { prompt_tokens: 80, prompt_tokens_details: { cached_tokens: 32 } } })
+    + sse({ choices: [{ delta: { content: 'answer' } }], usage: { completion_tokens: 2 } })
+    + sse({ choices: [], usage: { prompt_tokens: null, completion_tokens: 9, prompt_tokens_details: { cache_write_tokens: 8 } } })
+    + sse('[DONE]');
+  const live = [];
+  await bridgeOpenaiStreamToAnthropic(new Response(raw).body, (_, data) => live.push(data));
+  const buffered = [];
+  bridgeNonStreamIntoSse(collectSseToOpenai(raw), 'm', (_, data) => buffered.push(data));
+  assert.deepEqual(live[0].message.usage, { input_tokens: 48, cache_read_input_tokens: 32, output_tokens: 2 });
+  const usage = { input_tokens: 40, cache_read_input_tokens: 32, cache_creation_input_tokens: 8, output_tokens: 9 };
+  assert.deepEqual(live.at(-2).usage, usage);
+  assert.deepEqual(buffered[0].message.usage, usage);
+  assert.deepEqual(buffered.at(-2).usage, usage);
+});
+
+test('SSE usage estimates missing counts across fragments and preserves reported zeroes', async () => {
+  const requestBody = fullAnthropicBody({ stream: true });
+  const text = sse({ choices: [{ delta: { content: 'a' } }] }) + sse({ choices: [{ delta: { content: 'bcd' } }] });
+  for (const [usage, expected] of [
+    [undefined, { input_tokens: estimateTokens(requestBody), output_tokens: 1 }],
+    [{ prompt_tokens: 28 }, { input_tokens: 28, output_tokens: 1 }],
+    [{ completion_tokens: 8 }, { input_tokens: estimateTokens(requestBody), output_tokens: 8 }],
+    [{ prompt_tokens: 0, completion_tokens: 0 }, { input_tokens: 0, output_tokens: 0 }],
+  ]) {
+    const events = [];
+    const raw = text + sse({ choices: [], usage }) + sse('[DONE]');
+    await bridgeOpenaiStreamToAnthropic(new Response(raw).body, (_, data) => events.push(data), undefined, { requestBody });
+    assert.deepEqual(events.at(-2).usage, expected);
+  }
+});
+
+test('SSE usage on truncation counts visible text and excludes unfinished tool calls', async () => {
+  const raw = sse({ choices: [{ delta: { content: 'hello' } }], usage: { prompt_tokens: 25 } })
+    + sse({ choices: [{ delta: { tool_calls: [{ function: { name: 'write', arguments: '{"path":' } }] } }] });
+  const events = [];
+  const result = await bridgeOpenaiStreamToAnthropic(new Response(raw).body, (_, data) => events.push(data), undefined, { requireFinish: true });
+  assert.equal(result.complete, false);
+  assert.deepEqual(result.usage, { input_tokens: 25, output_tokens: 2 });
+  assert.equal(events.at(-1).type, 'content_block_stop');
+});
+
+test('SSE usage from a JSON completion is preserved at both ends of the message', () => {
+  const requestBody = fullAnthropicBody({ stream: true });
+  const choices = [{ message: { content: 'hello world' } }];
+  for (const [usage, expected] of [
+    [{ prompt_tokens: 10, completion_tokens: 7 }, { input_tokens: 10, output_tokens: 7 }],
+    [{ prompt_tokens: 0, completion_tokens: 0 }, { input_tokens: 0, output_tokens: 0 }],
+    [undefined, { input_tokens: estimateTokens(requestBody), output_tokens: 3 }],
+  ]) {
+    const events = [];
+    bridgeNonStreamIntoSse({ choices, usage }, 'm', (_, data) => events.push(data), requestBody);
+    assert.deepEqual(events[0].message.usage, expected);
+    assert.deepEqual(events.at(-2).usage, expected);
+  }
+});
 
 test('SSE preserves first-seen block order across interleaved tools and text', async () => {
   const deltas = [
