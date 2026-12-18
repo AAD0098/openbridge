@@ -366,6 +366,9 @@ Thanks to everyone who has contributed to **OpenBridge**!
   <a href="https://github.com/mikemikimike" title="mikemikimike (1 contribution)">
     <img src="https://avatars.githubusercontent.com/u/186855910?v=4" width="64" height="64" alt="mikemikimike" loading="lazy">
   </a>
+  <a href="https://github.com/Phantom6Paradise7" title="Phantom6Paradise7 (1 contribution)">
+    <img src="https://avatars.githubusercontent.com/u/246823359?v=4" width="64" height="64" alt="Phantom6Paradise7" loading="lazy">
+  </a>
 </p>
 <!-- contributors:end -->
 
