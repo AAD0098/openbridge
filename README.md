@@ -186,6 +186,39 @@ mid-conversation without restarting.
   in-session `/resume` uses a background daemon that cannot reach the local
   proxy, so it will not restore the model.
 
+### Custom model aliases
+
+Define short aliases in `opencode.json[c]`:
+
+```json
+{
+  "aliases": {
+    "fast": "google/gemini-2.5-flash",
+    "smart": "nvidia/nvidia/nemotron-3-ultra-550b-a55b"
+  },
+  "background_model": "google/gemini-2.5-flash"
+}
+```
+
+Alias targets may be `provider/model` strings or `{ "provider": "...", "modelId": "..." }`
+objects. They must resolve to a connected, chat-capable model; otherwise
+OpenBridge refuses to start with an `INVALID_ALIAS_TARGET` error. Use an alias
+wherever a model id is accepted, for example `openbridge -m fast claude`.
+
+`OPENBRIDGE_ALIASES` provides the same mapping for one launch, either as JSON or
+as a comma-separated list:
+
+```bash
+OPENBRIDGE_ALIASES='fast=google/gemini-2.5-flash,smart=nvidia/nvidia/nemotron-3-ultra-550b-a55b' openbridge -m fast claude
+```
+
+Aliases named `background`, `haiku`, `small-fast`, `auxiliary`, or `subagent`
+prefer the lightweight/background route; `background_model` is equivalent. When
+a session has an active model pin, background calls prefer that session route
+first, then the alias/background route, then the default route. Custom model
+names containing words like `opus` or `background` are not treated as built-in
+tier aliases unless the whole model id is an exact tier form.
+
 ## CLI
 
 Flags go **before** `claude` (or its alias `--claude`); anything after belongs to
@@ -266,6 +299,7 @@ More detail, including the session state machine and truncation recovery:
 | Variable | Purpose |
 | --- | --- |
 | `OPENBRIDGE_MODEL` / `OPENBRIDGE_HAIKU_MODEL` | Model overrides (CLI flags win) |
+| `OPENBRIDGE_ALIASES` | Custom alias map for this launch: JSON object or comma-separated `name=provider/model` pairs |
 | `OPENBRIDGE_LIVE_CATALOG=0` | Skip the live OpenCode service catalog and use the offline fallback (`opencode models` + provider `/models` + cache) |
 | `OPENBRIDGE_SYNC_TIMEOUT_MS` | Per-provider `/models` timeout in ms (default 2000) |
 | `OPENBRIDGE_TRANSLATION=always-openai` | Force OpenAI translation for Claude-family ids |
