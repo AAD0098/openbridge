@@ -346,9 +346,30 @@ to GitHub Releases — the package is not published to the npm registry. See
 
 Thanks to everyone who has contributed to **OpenBridge**!
 
-<a href="https://github.com/d-kavinraja/openbridge/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=d-kavinraja/openbridge&max=24" alt="OpenBridge contributors">
-</a>
+<!-- contributors:start -->
+<p align="center">
+  <a href="https://github.com/d-kavinraja" title="d-kavinraja (33 contributions)">
+    <img src="https://avatars.githubusercontent.com/u/119875375?v=4" width="64" height="64" alt="d-kavinraja" loading="lazy">
+  </a>
+  <a href="https://github.com/kanalia7355" title="kanalia7355 (2 contributions)">
+    <img src="https://avatars.githubusercontent.com/u/176662401?v=4" width="64" height="64" alt="kanalia7355" loading="lazy">
+  </a>
+  <a href="https://github.com/SANTHAN-KUMAR" title="SANTHAN-KUMAR (2 contributions)">
+    <img src="https://avatars.githubusercontent.com/u/74782855?v=4" width="64" height="64" alt="SANTHAN-KUMAR" loading="lazy">
+  </a>
+  <a href="https://github.com/cyber-suraj" title="cyber-suraj (1 contribution)">
+    <img src="https://avatars.githubusercontent.com/u/227524624?v=4" width="64" height="64" alt="cyber-suraj" loading="lazy">
+  </a>
+  <a href="https://github.com/jay23606" title="jay23606 (1 contribution)">
+    <img src="https://avatars.githubusercontent.com/u/4602056?v=4" width="64" height="64" alt="jay23606" loading="lazy">
+  </a>
+  <a href="https://github.com/mikemikimike" title="mikemikimike (1 contribution)">
+    <img src="https://avatars.githubusercontent.com/u/186855910?v=4" width="64" height="64" alt="mikemikimike" loading="lazy">
+  </a>
+</p>
+<!-- contributors:end -->
+
+[View the full contributor graph](https://github.com/d-kavinraja/openbridge/graphs/contributors).
 
 ## License
 
