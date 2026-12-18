@@ -34,6 +34,7 @@ import {
   parseOpencodeModelsOutput,
   readFavorites,
   readJsoncFile,
+  readOpenbridgeState,
   readOpencodeServiceInfo,
   readRememberedModel,
   readSessionModel,
@@ -60,6 +61,8 @@ import {
   stripJsoncComments,
   syncAllCatalogs,
   syncProviderCatalog,
+  updateOpenbridgeState,
+  updateOpenbridgeStateAsync,
   OpenBridgeError,
 } from '../src/opencode.js';
 import {
@@ -3746,6 +3749,96 @@ test('session state: stores claude-code ids, collapses doubled providers, prunes
   assert.equal(readSessionModel('unknown-session', { env: stateEnv }), null);
 });
 
+test('session state: preserves unknown top-level and per-session fields across writers', async (t) => {
+  const cacheHome = await mkdtemp(join(tmpdir(), 'ob-state-merge-'));
+  t.after(() => rm(cacheHome, { recursive: true, force: true }));
+  const env = { XDG_CACHE_HOME: cacheHome };
+  const file = join(cacheHome, 'openbridge', 'state.json');
+  const now = Date.UTC(2026, 0, 2, 0, 0, 0);
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, JSON.stringify({
+    revision: 5,
+    favorites: ['model-a'],
+    stats: { count: 4 },
+    futureFeature: { enabled: true, nested: ['keep'] },
+    sessions: {
+      existing: {
+        model: 'claude-code/google/model-b',
+        updatedAt: new Date(now - 1000).toISOString(),
+        revision: 2,
+        custom: true,
+        meta: { tag: 'keep' },
+      },
+    },
+  }));
+
+  assert.equal(rememberSessionModel({ sessionId: 'existing', provider: 'google', modelId: 'model-c', now, env }), true);
+  let state = JSON.parse(await readFile(file, 'utf8'));
+  assert.deepEqual(state.favorites, ['model-a'], 'favorites survive session update');
+  assert.deepEqual(state.stats, { count: 4 });
+  assert.deepEqual(state.futureFeature, { enabled: true, nested: ['keep'] });
+  assert.equal(state.revision, 6);
+  assert.equal(state.sessions.existing.model, 'claude-code/google/model-c');
+  assert.equal(state.sessions.existing.revision, 3);
+  assert.equal(state.sessions.existing.custom, true, 'unknown per-session fields survive sync updates');
+  assert.deepEqual(state.sessions.existing.meta, { tag: 'keep' });
+
+  assert.equal(await rememberSessionModelAsync({
+    sessionId: 'existing', provider: 'google', modelId: 'model-d', now: now + 1000, expectedRevision: 3, env,
+  }), true);
+  state = JSON.parse(await readFile(file, 'utf8'));
+  assert.deepEqual(state.favorites, ['model-a'], 'favorites survive async updates');
+  assert.equal(state.revision, 7);
+  assert.equal(state.sessions.existing.model, 'claude-code/google/model-d');
+  assert.equal(state.sessions.existing.revision, 4);
+  assert.equal(state.sessions.existing.custom, true, 'unknown per-session fields survive async updates');
+  assert.deepEqual(state.sessions.existing.meta, { tag: 'keep' });
+
+  assert.equal(rememberModelSelection({ provider: 'google', modelId: 'model-legacy', now: now + 2000, env }), true);
+  state = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(state.lastModel, 'google/model-legacy');
+  assert.deepEqual(state.favorites, ['model-a'], 'legacy write preserves sibling data');
+  assert.equal(state.sessions.existing.model, 'claude-code/google/model-d', 'legacy write cannot erase session pins');
+  assert.equal(state.sessions.existing.custom, true);
+
+  assert.equal(updateOpenbridgeState((current) => {
+    assert.deepEqual(current.favorites, ['model-a']);
+    return { helperPatch: true };
+  }, { env }), true);
+  assert.equal(await updateOpenbridgeStateAsync(() => ({ asyncHelperPatch: true }), { env }), true);
+  state = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(state.helperPatch, true);
+  assert.equal(state.asyncHelperPatch, true);
+  assert.deepEqual(state.favorites, ['model-a']);
+  assert.equal(state.sessions.existing.meta.tag, 'keep');
+  assert.equal(updateOpenbridgeState(() => false, { env }), false, 'aborting mutator writes nothing');
+});
+
+test('session state: missing and corrupt files reset safely without crashing', async (t) => {
+  const cacheHome = await mkdtemp(join(tmpdir(), 'ob-state-corrupt-'));
+  t.after(() => rm(cacheHome, { recursive: true, force: true }));
+  const env = { XDG_CACHE_HOME: cacheHome };
+  const file = join(cacheHome, 'openbridge', 'state.json');
+  await mkdir(dirname(file), { recursive: true });
+
+  assert.equal(readSessionModel('missing', { env }), null);
+  assert.equal(rememberSessionModel({ sessionId: 'fresh', provider: 'google', modelId: 'model-a', env }), true);
+  assert.equal(readSessionModel('fresh', { env }).model, 'claude-code/google/model-a');
+
+  await writeFile(file, '{"sessions":{"partial":');
+  assert.equal(readOpenbridgeState({ env }), null);
+  assert.equal(readSessionModel('partial', { env }), null);
+  assert.equal(rememberSessionModel({ sessionId: 'after-corrupt', provider: 'google', modelId: 'model-b', env }), true);
+  let state = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(state.sessions['after-corrupt'].model, 'claude-code/google/model-b');
+
+  await writeFile(file, 'not json at all');
+  assert.equal(rememberModelSelection({ provider: 'google', modelId: 'legacy', env }), true);
+  state = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(state.lastModel, 'google/legacy');
+  assert.equal(readRememberedModel({ env }).lastModel, 'google/legacy');
+});
+
 test('model ids: /v1/models serves claude-code/<provider>/<model-id>, collapses nvidia/nvidia and forwards the raw upstream id', async (t) => {
   const rawNvidia = 'nvidia/nemotron-3-ultra-550b-a55b';
   const servedNvidia = 'claude-code/nvidia/nemotron-3-ultra-550b-a55b';
@@ -6779,6 +6872,11 @@ test('favorites: state preservation, dedupe/cap, /v1/models, auto-selection, and
   const all = (await request(proxy.port, { method: 'GET', path: '/v1/models' })).json();
   assert.ok(all.data[1].id === 'claude-code/p2/m-10' && all.data[1].is_favorite === true && all.data[0].is_favorite === false);
   assert.deepEqual((await request(proxy.port, { method: 'GET', path: '/v1/models?favorite=true' })).json().data.map((m) => m.id), ['claude-code/p2/m-10']);
+  assert.deepEqual((await request(proxy.port, { method: 'GET', path: '/v1/models?favorite=false' })).json().data.map((m) => m.id), ['claude-code/p1/m1']);
+  assert.equal((await request(proxy.port, { method: 'GET', path: '/v1/models?favorite=maybe' })).status, 400);
+
+  await writeFile(join(cacheHome, 'openbridge', 'state.json'), 'not-json');
+  assert.deepEqual(readFavorites({ env: sEnv }), [], 'corrupt favorites degrade to an empty list');
 
   const home = await makeHome(t, { config: { provider: { alpha: { options: { baseURL: `http://127.0.0.1:${portOf(srv)}/alpha/v1`, apiKey: 'k' } }, beta: { options: { baseURL: `http://127.0.0.1:${portOf(srv)}/beta/v1`, apiKey: 'k' } } }, model: 'alpha/alpha-model' } });
   await mkdir(join(home, 'bin'));
@@ -6791,5 +6889,7 @@ test('favorites: state preservation, dedupe/cap, /v1/models, auto-selection, and
   assert.ok(/Pinned claude-code\/beta\/beta-model/.test((await run('favorites', 'add', 'beta/beta-model')).stdout) && (await run('favorites', 'add', 'nope/bad')).status === 1);
   assert.ok(/claude-code\/beta\/beta-model/.test((await run('favorites', 'list')).stdout) && /Models \(1 favorite across providers\):\n  claude-code\/beta\/beta-model \[favorite\]/.test((await run('--list', '--favorites')).stdout));
   assert.ok((await run('favorites', 'remove', 'beta/beta-model')).status === 0 && (await run('favorites', 'remove', 'beta/beta-model')).status === 1);
+  assert.ok(/Pinned claude-code\/beta\/beta-model/.test((await run('pin', 'beta/beta-model')).stdout));
+  assert.ok((await run('unpin', 'beta/beta-model')).status === 0);
 });
 

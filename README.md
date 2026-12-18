@@ -186,6 +186,28 @@ mid-conversation without restarting.
   in-session `/resume` uses a background daemon that cannot reach the local
   proxy, so it will not restore the model.
 
+### Favorite models
+
+Pin frequently used models in `state.json` and manage them from the CLI:
+
+```bash
+openbridge favorites add google/gemini-2.5-flash
+openbridge favorites list
+openbridge --list --favorites
+openbridge favorites remove google/gemini-2.5-flash
+```
+
+`pin` and `unpin` are aliases for `favorites add` and `favorites remove`.
+Favorites are deduplicated case-insensitively and capped at 50 entries;
+`pin` validates the target against the connected, routable catalog and reports
+unknown models with a non-zero exit. `--list` marks favorites with `[favorite]`
+and lists them first; `--favorites` filters `--list` to favorites only. Set
+`OPENBRIDGE_PREFER_FAVORITES=1` to make auto-selection prefer the first
+routable favorite when no explicit model or configured default is present.
+`GET /v1/models` exposes `is_favorite` and accepts `favorite=true|false`.
+Favorites are written through the locked merge-preserving state helper, so
+session pins and other top-level state keys are never erased.
+
 ### Custom model aliases
 
 Define short aliases in `opencode.json[c]`:
@@ -230,6 +252,7 @@ Claude Code.
 | `-p, --provider <name>` | Provider for the initial default, or the only provider shown with `--list` (for example, `openrouter`, `google`, or `nvidia`) |
 | `--haiku-model <id>` | Model for Claude Code's lightweight/background calls |
 | `--list` | List chat-capable models, then exit |
+| `--favorites` | With `--list`, show only favorite/pinned models |
 | `--refresh` | Force-refresh the live OpenCode catalog (and `opencode models --refresh` when offline fallback is used) |
 | `--verbose` | Log routing and translation to stderr (never stdout) |
 | `-h, --help` | Help |
@@ -300,6 +323,7 @@ More detail, including the session state machine and truncation recovery:
 | --- | --- |
 | `OPENBRIDGE_MODEL` / `OPENBRIDGE_HAIKU_MODEL` | Model overrides (CLI flags win) |
 | `OPENBRIDGE_ALIASES` | Custom alias map for this launch: JSON object or comma-separated `name=provider/model` pairs |
+| `OPENBRIDGE_PREFER_FAVORITES=1` | Prefer the first routable favorite when auto-selecting a default model |
 | `OPENBRIDGE_LIVE_CATALOG=0` | Skip the live OpenCode service catalog and use the offline fallback (`opencode models` + provider `/models` + cache) |
 | `OPENBRIDGE_SYNC_TIMEOUT_MS` | Per-provider `/models` timeout in ms (default 2000) |
 | `OPENBRIDGE_TRANSLATION=always-openai` | Force OpenAI translation for Claude-family ids |
@@ -311,7 +335,7 @@ More detail, including the session state machine and truncation recovery:
 
 ## Local API
 
-- **`GET /v1/models`** returns the Anthropic-shaped model catalog (`data`, `has_more`, `first_id`, `last_id`, `next_cursor`). It accepts `limit` (integer `1`–`1000`, default `1000`), `after_id` and `before_id` cursors (mutually exclusive), `search`/`q`/`query` substring matching, `provider`, `free=true|false`, `lifecycle=active|deprecated|retired`, and `capability=chat|text`. Invalid values return `400 invalid_request_error`; unknown cursors also return `400`. `next_cursor` is the id to pass as `after_id` (or `before_id` when paging backwards) for the next page. Model metadata has no reliable creation timestamp, so `created_at` is omitted unless a provider supplies one; OpenBridge does not fabricate a constant date. When normalized served ids collide, OpenBridge keeps the explicit/default or canonical raw route, drops the shadowed duplicate, and warns.
+- **`GET /v1/models`** returns the Anthropic-shaped model catalog (`data`, `has_more`, `first_id`, `last_id`, `next_cursor`). It accepts `limit` (integer `1`–`1000`, default `1000`), `after_id` and `before_id` cursors (mutually exclusive), `search`/`q`/`query` substring matching, `provider`, `free=true|false`, `favorite=true|false`, `lifecycle=active|deprecated|retired`, and `capability=chat|text`. Each model includes `is_favorite` (boolean). Invalid values return `400 invalid_request_error`; unknown cursors also return `400`. `next_cursor` is the id to pass as `after_id` (or `before_id` when paging backwards) for the next page. Model metadata has no reliable creation timestamp, so `created_at` is omitted unless a provider supplies one; OpenBridge does not fabricate a constant date. When normalized served ids collide, OpenBridge keeps the explicit/default or canonical raw route, drops the shadowed duplicate, and warns.
 - **Anthropic-native passthrough** preserves safe upstream response metadata (`request-id`, `x-request-id`, `retry-after`, `anthropic-ratelimit-*`, `x-ratelimit-*`, and equivalents) while stripping hop-by-hop headers. Transparent OpenAI translation preserves Anthropic-style `msg_` ids without double-prefixing.
 
 ## Design constraints
@@ -382,8 +406,8 @@ Thanks to everyone who has contributed to **OpenBridge**!
 
 <!-- contributors:start -->
 <p align="left">
-  <a href="https://github.com/d-kavinraja" title="d-kavinraja (47 contributions)"><img src="assets/contributors/d-kavinraja.svg" width="64" height="64" alt="d-kavinraja"></a>
-  <a href="https://github.com/jay23606" title="jay23606 (3 contributions)"><img src="assets/contributors/jay23606.svg" width="64" height="64" alt="jay23606"></a>
+  <a href="https://github.com/d-kavinraja" title="d-kavinraja (51 contributions)"><img src="assets/contributors/d-kavinraja.svg" width="64" height="64" alt="d-kavinraja"></a>
+  <a href="https://github.com/jay23606" title="jay23606 (4 contributions)"><img src="assets/contributors/jay23606.svg" width="64" height="64" alt="jay23606"></a>
   <a href="https://github.com/kanalia7355" title="kanalia7355 (2 contributions)"><img src="assets/contributors/kanalia7355.svg" width="64" height="64" alt="kanalia7355"></a>
   <a href="https://github.com/mikemikimike" title="mikemikimike (2 contributions)"><img src="assets/contributors/mikemikimike.svg" width="64" height="64" alt="mikemikimike"></a>
   <a href="https://github.com/mnhimnhi" title="mnhimnhi (2 contributions)"><img src="assets/contributors/mnhimnhi.svg" width="64" height="64" alt="mnhimnhi"></a>

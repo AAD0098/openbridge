@@ -162,6 +162,11 @@ export function parseCli(argv) {
       continue;
     }
     if (a === 'favorites') { command = 'favorites'; favoritesArgs = argv.slice(i + 1); break; }
+    if (a === 'pin' || a === 'unpin') {
+      command = 'favorites';
+      favoritesArgs = [a === 'pin' ? 'add' : 'remove', ...argv.slice(i + 1)];
+      break;
+    }
     if (a === 'help') {
       flags.help = true;
       continue;
@@ -279,7 +284,10 @@ async function doFavorites([rawAction = 'list', target] = [], flags = {}) {
     const routable = new Set(ctx.connected.filter((p) => p.routable).map((p) => p.id));
     const hit = ctx.sync.models.find((m) => routable.has(m.provider) && (servedModelId(m.provider, m.modelId).toLowerCase() === norm || (!target.includes('/') && m.modelId.toLowerCase() === target.toLowerCase())));
     if (!hit) { process.stderr.write(`Unknown or non-routable model "${target}". Run "openbridge --list" to see available models.\n`); process.exitCode = 1; return; }
-    addFavorite({ provider: hit.provider, modelId: hit.modelId, env: process.env });
+    if (!addFavorite({ provider: hit.provider, modelId: hit.modelId, env: process.env })) {
+      process.stderr.write(`Could not save favorite ${servedModelId(hit.provider, hit.modelId)}.\n`);
+      process.exitCode = 1; return;
+    }
     process.stdout.write(`Pinned ${servedModelId(hit.provider, hit.modelId)} to favorites.\n`);
     process.exitCode = 0; return;
   }
@@ -289,7 +297,7 @@ async function doFavorites([rawAction = 'list', target] = [], flags = {}) {
     process[ok ? 'stdout' : 'stderr'].write(ok ? `Removed ${target} from favorites.\n` : `Model "${target}" is not in favorites.\n`);
     process.exitCode = ok ? 0 : 1; return;
   }
-  throw Object.assign(new Error(`Unknown favorites subcommand: ${rawAction}\n\nUsage: openbridge favorites <add|remove|list> [provider/model]`), { usageError: true });
+  throw Object.assign(new Error(`Unknown favorites subcommand: ${rawAction}\n\nUsage: openbridge favorites <add|remove|list> [provider/model] (aliases: pin, unpin)`), { usageError: true });
 }
 
 async function doList(flags) {

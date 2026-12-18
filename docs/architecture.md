@@ -146,6 +146,13 @@ The file keeps at most the 100 most recent sessions. Fresh sessions always use
 the configured default, and `openbridge claude --resume` restores that session's
 own model even if other sessions changed models in the meantime.
 
+The same file stores `favorites: [{ provider, modelId, addedAt, note? }]`
+(deduplicated case-insensitively, capped at 50). Favorite writes use the shared
+locked read-modify-write helper, preserving sessions and unknown top-level keys;
+`/v1/models` exposes `is_favorite` and supports the `favorite=true|false` filter.
+Auto-selection only consults favorites when `OPENBRIDGE_PREFER_FAVORITES=1`, after
+explicit flags, saved session pins, and configured defaults.
+
 Resuming must happen from the terminal. Claude Code's in-session `/resume` goes
 through its background daemon, which does not inherit the local gateway
 environment, so the model cannot be restored that way.
