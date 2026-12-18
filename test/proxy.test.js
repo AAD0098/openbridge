@@ -118,7 +118,7 @@ import {
   supportsAnsi,
   visibleWidth,
 } from '../src/ui.js';
-import { parseCli } from '../bin/cli.js';
+import { handleEntrypointError, parseCli } from '../bin/cli.js';
 
 const PROJECT_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -1093,6 +1093,16 @@ test('cli: --version, --help, unknown flag, and no-command behaviors', () => {
   const h = run(['--help']);
   assert.equal(h.status, 0);
   assert.match(h.stdout, /USAGE/);
+  assert.match(h.stdout, /--refresh/);
+  assert.match(h.stdout, /claude-code/);
+  assert.match(h.stdout, /help\s+Same as --help/);
+  assert.match(h.stdout, /version\s+Same as --version/);
+  const helpAlias = run(['help']);
+  assert.equal(helpAlias.status, 0);
+  assert.match(helpAlias.stdout, /USAGE/);
+  const versionAlias = run(['version']);
+  assert.equal(versionAlias.status, 0);
+  assert.match(versionAlias.stdout, /^openbridge 0\.2\.0/);
 
   const bad = run(['--bogus', 'claude']);
   assert.equal(bad.status, 1);
@@ -1102,7 +1112,25 @@ test('cli: --version, --help, unknown flag, and no-command behaviors', () => {
 
   const none = run([]);
   assert.equal(none.status, 1);
-  assert.match(none.stderr + none.stdout, /openbridge claude/);
+  assert.equal(none.stdout, '', 'no-command usage must not pollute stdout');
+  assert.match(none.stderr, /openbridge claude/);
+  assert.match(none.stderr, /USAGE/);
+});
+
+test('cli: top-level error handler cleans up the active preflight UI', () => {
+  const previousExitCode = process.exitCode;
+  const previousWrite = process.stderr.write;
+  const chunks = [];
+  process.stderr.write = (chunk) => { chunks.push(String(chunk)); return true; };
+  let cleaned = 0;
+  try {
+    handleEntrypointError(new Error('boom'), () => { cleaned += 1; });
+  } finally {
+    process.stderr.write = previousWrite;
+    process.exitCode = previousExitCode;
+  }
+  assert.equal(cleaned, 1, 'cleanup runs before the startup error is reported');
+  assert.match(chunks.join(''), /unexpected error: Error: boom/);
 });
 
 // ---------------------------------------------------------------------------
@@ -1348,6 +1376,30 @@ test('cli args: --provider/-p before claude is openbridge\'s; -p after claude is
   assert.equal(eq.flags.provider, 'openrouter');
 
   assert.throws(() => parseCli(['--provider']), /requires a value/);
+
+  const defaults = parseCli([]);
+  assert.deepEqual(Object.keys(defaults.flags).sort(), [
+    'haikuModel', 'help', 'list', 'model', 'provider', 'refresh', 'verbose', 'version',
+  ]);
+  assert.equal(defaults.flags.refresh, false);
+
+  const endOptions = parseCli(['--verbose', '--', '--help']);
+  assert.equal(endOptions.flags.verbose, true);
+  assert.equal(endOptions.flags.help, false, 'flags after -- are not parsed by OpenBridge');
+  assert.equal(endOptions.command, 'claude');
+  assert.deepEqual(endOptions.claudeArgs, ['--help']);
+
+  const endOptionsWithCommand = parseCli(['--', 'claude', '--continue']);
+  assert.equal(endOptionsWithCommand.command, 'claude');
+  assert.deepEqual(endOptionsWithCommand.claudeArgs, ['--continue']);
+
+  const endOptionsWithAlias = parseCli(['--', '--claude', '--continue']);
+  assert.equal(endOptionsWithAlias.command, 'claude');
+  assert.deepEqual(endOptionsWithAlias.claudeArgs, ['--continue']);
+
+  const afterCommand = parseCli(['claude', '--', '--help']);
+  assert.equal(afterCommand.command, 'claude');
+  assert.deepEqual(afterCommand.claudeArgs, ['--', '--help']);
 });
 
 test('cli args: --claude is an exact alias for the claude subcommand', () => {
@@ -1359,6 +1411,10 @@ test('cli args: --claude is an exact alias for the claude subcommand', () => {
   const bare = parseCli(['--claude', '--continue']);
   assert.equal(bare.command, 'claude');
   assert.deepEqual(bare.claudeArgs, ['--continue']);
+
+  const codeAlias = parseCli(['claude-code', '--continue']);
+  assert.equal(codeAlias.command, 'claude');
+  assert.deepEqual(codeAlias.claudeArgs, ['--continue']);
 
   const leading = parseCli(['-m', 'big-pickle', '--claude']);
   assert.equal(leading.flags.model, 'big-pickle');
@@ -4379,7 +4435,9 @@ test('cli & runner: -r=<id> sets resume mode, missing/empty flag values emit cle
   assert.equal(hasResumeFlag(['--resume=abc']), true);
   assert.equal(hasResumeFlag(['-p', 'hi']), false);
 
-  assert.throws(() => parseCli(['--provider']), (err) => err.usageError === true && /requires a value/.test(err.message));
+  for (const flag of ['--provider', '-p', '--model', '-m', '--haiku-model']) {
+    assert.throws(() => parseCli([flag, '--list']), (err) => err.usageError === true && /requires a value/.test(err.message), `${flag} rejects a following option token`);
+  }
   assert.throws(() => parseCli(['--model=']), (err) => err.usageError === true && /requires a value/.test(err.message));
   assert.throws(() => parseCli(['--provider=']), (err) => err.usageError === true && /requires a value/.test(err.message));
 
