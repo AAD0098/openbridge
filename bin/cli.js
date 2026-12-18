@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 process.noDeprecation = true;
 import {
   OpenBridgeError,
+  addFavorite,
   detectInstallation,
   detectOpencodeCliVersion,
   fetchOpencodeServiceCatalog,
@@ -24,7 +25,10 @@ import {
   mergeDiscoveryAuth,
   modelFamily,
   noProvidersGuide,
+  normalizeServedModel,
+  readFavorites,
   readSessionModel,
+  removeFavorite,
   resolveModelAliases,
   resolveUpstream,
   runOpencodeModels,
@@ -69,6 +73,7 @@ FLAGS (must come before the "claude" subcommand)
   --haiku-model <id>      Model for Claude Code's lightweight background/sub-agent calls
                           (default: same as --model, or opencode.json "small_model")
   --list                  List the active provider's chat-capable models, then exit
+  --favorites             With --list, show only favorite/pinned models
   --refresh               Refresh the catalog via "opencode models --refresh"
                           (falls back cleanly when OpenCode lacks the flag)
   --verbose               Log proxy translation + model routing to stderr
@@ -88,6 +93,7 @@ provider) becomes the default, never a hardcoded free id.
 
 ALIASES
   claude, --claude, claude-code   Launch Claude Code; arguments after it are forwarded
+  favorites <add|remove|list>     Manage favorite/pinned models (also pin/unpin)
   help                            Same as --help
   version                         Same as --version
 
@@ -118,6 +124,7 @@ ENVIRONMENT
   OPENBRIDGE_SYNC_TIMEOUT_MS=2000             per-provider live /models timeout
   OPENBRIDGE_NO_UI=1                          disable the animated preflight UI
   OPENBRIDGE_LIVE_CATALOG=0                   skip the live OpenCode service catalog (offline fallback)
+  OPENBRIDGE_PREFER_FAVORITES=1               prefer favorite models when auto-selecting a default
   OPENBRIDGE_ZEN_API_KEY / OPENCODE_ZEN_API_KEY  Zen credential (else read from OpenCode auth.json)
   OPENCODE_AUTH_JSON / OPENCODE_AUTH_CONTENT  alternate auth.json path / inline auth blob
   OPENCODE_MODELS_PATH                        alternate models cache path
@@ -129,8 +136,9 @@ are completely untouched.
 `;
 
 export function parseCli(argv) {
-  const flags = { model: null, haikuModel: null, provider: null, list: false, refresh: false, verbose: false, help: false, version: false };
+  const flags = { model: null, haikuModel: null, provider: null, list: false, favorites: false, refresh: false, verbose: false, help: false, version: false };
   const claudeArgs = [];
+  let favoritesArgs = [];
   let command = null;
 
   const needValue = (name) => {
@@ -153,6 +161,12 @@ export function parseCli(argv) {
       command = 'claude';
       continue;
     }
+    if (a === 'favorites') { command = 'favorites'; favoritesArgs = argv.slice(i + 1); break; }
+    if (a === 'pin' || a === 'unpin') {
+      command = 'favorites';
+      favoritesArgs = [a === 'pin' ? 'add' : 'remove', ...argv.slice(i + 1)];
+      break;
+    }
     if (a === 'help') {
       flags.help = true;
       continue;
@@ -171,6 +185,7 @@ export function parseCli(argv) {
       break;
     }
     if (a === '--list') { flags.list = true; continue; }
+    if (a === '--favorites') { flags.favorites = true; continue; }
     if (a === '--refresh') { flags.refresh = true; continue; }
     if (a === '--verbose') { flags.verbose = true; continue; }
     if (a === '--help' || a === '-h') { flags.help = true; continue; }
@@ -190,7 +205,7 @@ export function parseCli(argv) {
     unknownCmd.usageError = true;
     throw unknownCmd;
   }
-  return { flags, command, claudeArgs };
+  return { flags, command, claudeArgs, favoritesArgs };
 }
 
 /**
@@ -254,6 +269,37 @@ async function hydrateDiscoveryWithLiveCatalog(install, { refresh = false, log =
   return catalog;
 }
 
+async function doFavorites([rawAction = 'list', target] = [], flags = {}) {
+  const action = rawAction.toLowerCase();
+  if (action === 'list' || action === 'ls') {
+    const favs = readFavorites({ env: process.env });
+    process.stdout.write(`${[`Favorites (${favs.length}):`, ...(favs.length ? favs.map((f) => `  ${servedModelId(f.provider, f.modelId)}`) : ['  (none)'])].join('\n')}\n`);
+    process.exitCode = 0; return;
+  }
+  if (action === 'add' || action === 'pin') {
+    if (!target) { process.stderr.write('Usage: openbridge favorites add <provider/model>\n'); process.exitCode = 1; return; }
+    const ctx = await doList({ ...flags, _returnCatalog: true });
+    if (!ctx) return;
+    const norm = normalizeServedModel(target)?.toLowerCase();
+    const routable = new Set(ctx.connected.filter((p) => p.routable).map((p) => p.id));
+    const hit = ctx.sync.models.find((m) => routable.has(m.provider) && (servedModelId(m.provider, m.modelId).toLowerCase() === norm || (!target.includes('/') && m.modelId.toLowerCase() === target.toLowerCase())));
+    if (!hit) { process.stderr.write(`Unknown or non-routable model "${target}". Run "openbridge --list" to see available models.\n`); process.exitCode = 1; return; }
+    if (!addFavorite({ provider: hit.provider, modelId: hit.modelId, env: process.env })) {
+      process.stderr.write(`Could not save favorite ${servedModelId(hit.provider, hit.modelId)}.\n`);
+      process.exitCode = 1; return;
+    }
+    process.stdout.write(`Pinned ${servedModelId(hit.provider, hit.modelId)} to favorites.\n`);
+    process.exitCode = 0; return;
+  }
+  if (action === 'remove' || action === 'rm' || action === 'unpin') {
+    if (!target) { process.stderr.write('Usage: openbridge favorites remove <provider/model>\n'); process.exitCode = 1; return; }
+    const ok = removeFavorite({ model: target, env: process.env });
+    process[ok ? 'stdout' : 'stderr'].write(ok ? `Removed ${target} from favorites.\n` : `Model "${target}" is not in favorites.\n`);
+    process.exitCode = ok ? 0 : 1; return;
+  }
+  throw Object.assign(new Error(`Unknown favorites subcommand: ${rawAction}\n\nUsage: openbridge favorites <add|remove|list> [provider/model] (aliases: pin, unpin)`), { usageError: true });
+}
+
 async function doList(flags) {
   const install = detectInstallation({ env: process.env });
   if (!install.installed) {
@@ -296,6 +342,7 @@ async function doList(flags) {
     ...(syncTimeout ? { timeoutMs: syncTimeout } : {}),
     log,
   });
+  if (flags._returnCatalog) return { connected, sync };
   const routableIds = connected.filter((p) => p.routable).map((p) => p.id);
   const envModel = (process.env.OPENBRIDGE_MODEL || '').trim() || null;
   const envHaiku = (process.env.OPENBRIDGE_HAIKU_MODEL || '').trim() || null;
@@ -351,19 +398,19 @@ async function doList(flags) {
   } else {
     lines.push('Default route: (none resolved) — pass --model <provider>/<model>');
   }
-  lines.push('');
-  lines.push(`Models (${sync.models.length} chat-capable across providers):`);
-  for (const m of sync.models.slice(0, 40)) {
-    lines.push(`  ${servedModelId(m.provider, m.modelId)}${m.name && m.name !== m.modelId ? ` — ${m.name}` : ''}${m.free ? ' [free]' : ''}`);
-  }
-  if (sync.models.length > 40) lines.push(`  … and ${sync.models.length - 40} more`);
+  const favSet = new Set(readFavorites({ env: process.env }).map((f) => servedModelId(f.provider, f.modelId).toLowerCase()));
+  const isFav = (m) => favSet.has(servedModelId(m.provider, m.modelId).toLowerCase());
+  const listed = (flags.favorites ? sync.models.filter(isFav) : [...sync.models]).sort((a, b) => Number(isFav(b)) - Number(isFav(a)));
+  lines.push('', `Models (${listed.length} ${flags.favorites ? 'favorite' : 'chat-capable'} across providers):`);
+  for (const m of listed.slice(0, 40)) lines.push(`  ${servedModelId(m.provider, m.modelId)}${m.name && m.name !== m.modelId ? ` — ${m.name}` : ''}${m.free ? ' [free]' : ''}${isFav(m) ? ' [favorite]' : ''}`);
+  if (listed.length > 40) lines.push(`  … and ${listed.length - 40} more`);
 
   process.stdout.write(`${lines.join('\n')}\n`);
   process.exitCode = 0;
 }
 
 async function main() {
-  const { flags, command, claudeArgs } = parseCli(process.argv.slice(2));
+  const { flags, command, claudeArgs, favoritesArgs } = parseCli(process.argv.slice(2));
 
   if (flags.version) {
     process.stdout.write(`openbridge ${VERSION}\n`);
@@ -375,6 +422,7 @@ async function main() {
     process.exitCode = 0;
     return;
   }
+  if (command === 'favorites') { await doFavorites(favoritesArgs, flags); return; }
   if (flags.list) {
     await doList(flags);
     return;
@@ -542,7 +590,7 @@ async function main() {
   try {
     resolvedAliases = resolveModelAliases({ config: install.discovery.config, env: process.env, models: sync.models, providerIds: routableIds });
     const aliasOverride = rawModelOverride && (resolvedAliases[rawModelOverride] || resolvedAliases[rawModelOverride.toLowerCase()]);
-    const initial = selectInitialModel({ models: sync.models, config: install.discovery.config, providerIds: providerFlag ? [providerFlag] : routableIds, modelOverride: aliasOverride ? `${aliasOverride.provider}/${aliasOverride.modelId}` : rawModelOverride });
+    const initial = selectInitialModel({ models: sync.models, config: install.discovery.config, providerIds: providerFlag ? [providerFlag] : routableIds, modelOverride: aliasOverride ? `${aliasOverride.provider}/${aliasOverride.modelId}` : rawModelOverride, preferFavorites: process.env.OPENBRIDGE_PREFER_FAVORITES === '1', favorites: readFavorites({ env: process.env }) });
     if (initial) {
       const entry = connected.find((p) => p.id === initial.provider) || {};
       const small = resolveHaikuRoute({

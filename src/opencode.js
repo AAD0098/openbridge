@@ -2295,7 +2295,7 @@ function stripModelIdPrefix(ref) {
  *   3. the first model of the highest-ranked active provider
  * A candidate only wins if it is routable and present in the synced catalog.
  */
-export function selectInitialModel({ models = [], config = {}, providerIds = null, modelOverride = null, persistedModel = null } = {}) {
+export function selectInitialModel({ models = [], config = {}, providerIds = null, modelOverride = null, persistedModel = null, preferFavorites = false, favorites = null } = {}) {
   const list = (models || []).filter((m) => m && m.tools !== false);
   if (!list.length) return null;
   const routable = providerIds ? new Set(providerIds) : null;
@@ -2338,7 +2338,16 @@ export function selectInitialModel({ models = [], config = {}, providerIds = nul
   const configured = typeof config?.model === 'string' ? resolve(config.model, 'opencode.json "model"') : null;
   if (configured) return configured;
 
-  // 4. best model of the highest-ranked active provider
+  // 4. opt-in favorite model if routable
+  if (preferFavorites && Array.isArray(favorites) && favorites.length) {
+    for (const f of favorites) {
+      const ref = typeof f === 'string' ? f : f && f.provider && f.modelId ? `${f.provider}/${f.modelId}` : null;
+      const hit = ref ? resolve(ref, 'favorite model') : null;
+      if (hit) return hit;
+    }
+  }
+
+  // 5. best model of the highest-ranked active provider
   const byProvider = new Map();
   for (const m of list) {
     if (!routableOf(m.provider)) continue;
@@ -3740,6 +3749,50 @@ export async function readSessionModelAsync(sessionId, opts = {}) {
 }
 
 export const readSessionModelSelection = readSessionModel;
+
+export const MAX_FAVORITES = 50;
+
+function parseFavoriteRef(ref, provider = null, modelId = null) {
+  const served = ref ? normalizeServedModel(ref) : normalizeServedModel(null, provider, modelId);
+  const raw = served?.startsWith(STATE_SERVED_PREFIX) ? served.slice(STATE_SERVED_PREFIX.length) : '';
+  const slash = raw.indexOf('/');
+  return slash > 0 && slash < raw.length - 1 ? { provider: raw.slice(0, slash), modelId: raw.slice(slash + 1), key: served.toLowerCase() } : null;
+}
+
+function normalizeFavoritesList(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set(), out = [];
+  for (const item of list) {
+    const p = typeof item === 'string' ? parseFavoriteRef(item) : item && typeof item === 'object' ? parseFavoriteRef(null, item.provider, item.modelId) : null;
+    if (!p || seen.has(p.key)) continue;
+    seen.add(p.key);
+    out.push({ provider: p.provider, modelId: p.modelId, ...(typeof item?.addedAt === 'string' && item.addedAt ? { addedAt: item.addedAt } : {}), ...(typeof item?.note === 'string' && item.note.trim() ? { note: item.note.trim() } : {}) });
+    if (out.length >= MAX_FAVORITES) break;
+  }
+  return out;
+}
+
+export const readFavorites = (opts = {}) => normalizeFavoritesList(readOpenbridgeState(opts)?.favorites);
+
+function updateFavorites({ provider = null, modelId = null, model = null, ...opts }, fn) {
+  const parsed = parseFavoriteRef(model, provider, modelId);
+  if (!parsed) return false;
+  return updateOpenbridgeState((state) => {
+    const next = fn(normalizeFavoritesList(state.favorites), parsed);
+    if (!next) return false;
+    return { revision: (Number.isInteger(state.revision) ? state.revision : 0) + 1, favorites: next.slice(-MAX_FAVORITES) };
+  }, opts);
+}
+
+export const addFavorite = ({ note = null, now = Date.now(), ...opts } = {}) => updateFavorites(opts, (cur, p) => [
+  ...cur.filter((f) => `${STATE_SERVED_PREFIX}${f.provider}/${f.modelId}`.toLowerCase() !== p.key),
+  { provider: p.provider, modelId: p.modelId, addedAt: new Date(now).toISOString(), ...(typeof note === 'string' && note.trim() ? { note: note.trim() } : {}) },
+]);
+
+export const removeFavorite = (opts = {}) => updateFavorites(opts, (cur, p) => {
+  const next = cur.filter((f) => `${STATE_SERVED_PREFIX}${f.provider}/${f.modelId}`.toLowerCase() !== p.key);
+  return next.length === cur.length ? null : next;
+});
 
 /**
  * Legacy single-pick helper kept for older callers. New code uses

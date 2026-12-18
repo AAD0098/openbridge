@@ -14,6 +14,7 @@ import {
   isFreeOpencodeModel,
   modelProtocolFromPackage,
   normalizeServedModel,
+  readFavorites,
   readSessionModelAsync,
   rememberSessionModelAsync,
   resolveModelAliases,
@@ -102,7 +103,13 @@ export function extractClaudeSessionId(input) {
  * normalization are resolved deterministically (default route, then canonical
  * raw id, then lexical order), losers are omitted, and a warning is emitted.
  */
-export function buildModelCatalog(models, { defaultRoute = null, warn = null } = {}) {
+export function buildModelCatalog(models, { defaultRoute = null, favorites = null, warn = null } = {}) {
+  const favSet = new Set(
+    (favorites || [])
+      .map((f) => (typeof f === 'string' ? normalizeServedModel(f) : normalizeServedModel(null, f?.provider, f?.modelId)))
+      .filter(Boolean)
+      .map((s) => s.toLowerCase()),
+  );
   // Dedupe on the provider/model pair case-insensitively: providers advertise
   // both `DeepSeek-V4-Flash` and `deepseek-v4-flash` and /model should list one.
   const seen = new Set();
@@ -125,14 +132,15 @@ export function buildModelCatalog(models, { defaultRoute = null, warn = null } =
       modelId,
       name: m.name && m.name !== modelId ? m.name : modelId,
       free: Boolean(m.free),
+      isFavorite: favSet.has(servedModelId(provider, modelId).toLowerCase()),
       createdAt: createdAtRaw,
     });
   }
 
-  // The session's model leads the picker; the rest stay in provider groups.
+  // The session's model leads the picker, then favorites; the rest stay in provider groups.
   const isDefault = (e) =>
     Boolean(defaultRoute && defaultRoute.provider === e.provider && defaultRoute.modelId === e.modelId);
-  picked.sort((a, b) => Number(isDefault(b)) - Number(isDefault(a)));
+  picked.sort((a, b) => Number(isDefault(b)) - Number(isDefault(a)) || Number(b.isFavorite) - Number(a.isFavorite));
 
   const canonicalModelId = (e) => {
     let raw = String(e.modelId || '');
@@ -207,6 +215,7 @@ export function buildModelCatalog(models, { defaultRoute = null, warn = null } =
       type: 'model',
       id: served,
       display_name: `${e.provider} \u00b7 ${e.name}${e.free ? ' [free]' : ''}`,
+      is_favorite: Boolean(e.isFavorite),
     };
     if (e.createdAt) entry.created_at = e.createdAt;
     data.push(entry);
@@ -217,6 +226,7 @@ export function buildModelCatalog(models, { defaultRoute = null, warn = null } =
       modelId: e.modelId,
       name: e.name,
       free: e.free,
+      isFavorite: Boolean(e.isFavorite),
       createdAt: e.createdAt,
     });
   }
@@ -1389,7 +1399,15 @@ function parseModelsListQuery(url) {
     }
     capability = new Set(tokens);
   }
-  return { limit, afterCursor, beforeCursor, search, provider, free, lifecycle, capability };
+  let favorite = null;
+  const favRaw = sp.get('favorite') ?? sp.get('favorites');
+  if (favRaw != null) {
+    const raw = String(favRaw).trim().toLowerCase();
+    if (raw === 'true' || raw === '1') favorite = true;
+    else if (raw === 'false' || raw === '0') favorite = false;
+    else return fail('favorite must be true or false');
+  }
+  return { limit, afterCursor, beforeCursor, search, provider, free, favorite, lifecycle, capability };
 }
 
 function catalogEntriesForList(catalog) {
@@ -1414,6 +1432,7 @@ function filterCatalogEntries(entries, query) {
   return entries.filter((e) => {
     if (query.provider && String(e.provider || '').toLowerCase() !== query.provider) return false;
     if (query.free != null && Boolean(e.free) !== query.free) return false;
+    if (query.favorite != null && Boolean(e.isFavorite) !== query.favorite) return false;
     // Every catalog model is active and text/chat-capable; a lifecycle filter
     // without active matches nothing, while active/chat filters keep all rows.
     if (query.lifecycle && !query.lifecycle.has('active')) return false;
@@ -2941,7 +2960,8 @@ export function startProxy(opts) {
       id: `${legacyId}/${m.modelId || m.id}`,
     }));
   }
-  const catalog = buildModelCatalog(catalogModels, { defaultRoute, warn: writeWarn });
+  const favorites = opts?.favorites ?? readFavorites({ env: opts?.stateEnv || process.env });
+  const catalog = buildModelCatalog(catalogModels, { defaultRoute, favorites, warn: writeWarn });
   const customAliases = new Map();
   for (const [k, v] of Object.entries(resolveModelAliases({ aliases: opts?.aliases, config: opts?.config, env: opts?.env || {}, models: catalog.entries, providerIds: [...providers.keys()], aliasMap: catalog.aliasMap }))) {
     customAliases.set(k, v);
