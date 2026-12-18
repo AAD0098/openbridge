@@ -585,6 +585,11 @@ test('modelFamily / estimateTokens / parseSseEvents', () => {
   assert.equal(modelFamily('claude-sonnet-5'), 'anthropic');
   assert.equal(modelFamily('big-pickle'), 'openai');
   assert.ok(estimateTokens({ system: 'sys', messages: [{ role: 'user', content: 'hello world this is a sentence' }] }) > 0);
+  const basic = estimateTokens({ messages: [{ role: 'user', content: 'hello' }] });
+  assert.ok(estimateTokens({ messages: [{ role: 'user', content: 'hello' }], tools: [{ name: 'lookup', input_schema: { properties: { query: { type: 'string' } } } }] }) > basic);
+  assert.ok(estimateTokens({ messages: [{ role: 'assistant', content: [{ type: 'thinking', thinking: 'reasoning text' }] }] }) > basic);
+  assert.ok(estimateTokens({ system: [{ type: 'text', text: 'system instructions' }], messages: [] }) > 1);
+  assert.ok(estimateTokens({ messages: [{ role: 'user', content: [{ type: 'tool_result', content: [{ type: 'text', text: 'nested result words' }] }] }] }) > basic);
 
   const events = parseSseEvents('event: message_start\ndata: {"type":"message_start"}\n\ndata: {"a":1}\n\n: comment\n\n');
   assert.equal(events.length, 2);
@@ -732,6 +737,13 @@ test('integration: count_tokens answers locally, upstream errors and outages map
   const dead = await request(deadProxy.port, { body: fullAnthropicBody() });
   assert.equal(dead.status, 502);
   assert.equal(dead.json().error.type, 'api_error');
+});
+
+test('count_tokens rejects malformed JSON with 400', async (t) => {
+  const proxy = await startProxy({ baseUrl: 'http://127.0.0.1:1', token: 'tok', model: 'm', haikuModel: 'm' });
+  t.after(() => proxy.close());
+  const res = await request(proxy.port, { path: '/v1/messages/count_tokens', body: '{' });
+  assert.equal(res.status, 400);
 });
 
 // ---------------------------------------------------------------------------
