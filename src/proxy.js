@@ -2020,18 +2020,6 @@ export function collectSseToOpenai(rawText) {
   };
 }
 
-/**
- * Serve one request for an `opencode` provider.
- *
- * Free models never see the personal `oc_sk_...` key: they go to the keyless
- * public lane with the CLI fingerprint, `stream: true`, and OpenCode's core
- * tools. Paid/config models try the personal key first and fall back to the
- * fallback route on 401/403. When serve is unavailable (401/403/429 for a free
- * model) the request is transparently bridged through a local
- * `opencode serve` instance.
- *
- * Returns true when the response was written.
- */
 const GATEWAY_BUSY = new Set([502, 503, 504]);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -2302,6 +2290,8 @@ async function attemptRoute({
     (route.provider === requestedRoute.provider && route.modelId === requestedRoute.modelId);
   const servingModel = (matchesRequestedRoute && requestedModel) || routeServedModel;
   const protocol = providerProtocolFor(provider, target);
+  // OpenCode owns authentication for its managed models. Even when a model
+  // advertises a compatible HTTP protocol, route it through local `opencode serve`.
   const usesServe =
     provider.viaServe === true ||
     provider.integrationID === 'opencode' ||
@@ -2525,8 +2515,7 @@ async function selectFailoverRoute({ requestedRoute, defaultRoute, haikuRoute, p
   }
   const candidates = [];
   if (defaultRoute && !invalidProviders.has(defaultRoute.provider)) candidates.push(defaultRoute);
-  // Any other configured provider whose models are in the catalog (e.g. a
-  // verified working provider or the keyless OpenCode lane).
+  // Include other configured providers, including free models served by OpenCode.
   for (const [pid] of providers) {
     if (invalidProviders.has(pid)) continue;
     if (pid === 'opencode') candidates.push({ provider: 'opencode', modelId: pickFreeOpencodeModel(catalog, providers, null) || 'big-pickle' });
@@ -3349,7 +3338,7 @@ async function handleMessages(req, res, opts, log) {
 
   // Route attempts with credential failover: a 401/403 marks the provider
   // invalid for this process and the request is retried on the session's
-  // active model, the default route, or the keyless OpenCode free lane instead
+  // active model, the default route, or a free model via `opencode serve` instead
   // of surfacing the error to Claude Code.
   const tried = new Set();
   let current = route;

@@ -86,8 +86,10 @@ in the repo.
 
 Most providers need no proxy change:
 
-1. Add the provider id (and env-var names) to `PROVIDER_DIRECTORY` in
-   `src/opencode.js`.
+1. Add the provider ID with `baseUrl` and `compat` to `PROVIDER_DIRECTORY` in
+   `src/opencode.js`. The separate `envKeyNamesFor` helper reads environment
+   variable names from the model cache and adds a default such as
+   `MY_PROVIDER_API_KEY` for `my-provider`.
 2. Add its priority to `PROVIDER_PRIORITY` if it should be considered for the
    default route.
 3. Add a discovery/failover test in `test/proxy.test.js`.
