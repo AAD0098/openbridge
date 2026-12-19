@@ -6934,6 +6934,7 @@ test('killProcessTree & lifecycle: POSIX/Windows tree kill, closeServe abort, an
   await new Promise((r) => setTimeout(r, 30));
   assert.ok(receivedSignal && !receivedSignal.aborted);
   await proxy.close();
+  await proxy.close(); // idempotent close
   assert.equal(receivedSignal.aborted, true);
   assert.equal(fakeChildKilled, true);
   await reqPromise.catch(() => {});

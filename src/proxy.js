@@ -3137,6 +3137,7 @@ export function startProxy(opts) {
     sockets.add(s);
     s.on('close', () => sockets.delete(s));
   });
+  let closePromise = null;
 
   return new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -3153,8 +3154,13 @@ export function startProxy(opts) {
           quietState.on = Boolean(flag);
         },
         close: async () => {
-          await closeServe();
-          await shutdown(server, sockets);
+          if (!closePromise) {
+            closePromise = (async () => {
+              await closeServe();
+              await shutdown(server, sockets);
+            })();
+          }
+          return closePromise;
         },
       });
     });

@@ -2544,6 +2544,7 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
     let settled = false;
     let timer = null;
     let onAbort = null;
+    let closeRequested = false;
     let stderrTail = '';
     const exitListeners = [];
     const server = {
@@ -2570,7 +2571,11 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
           if (idx >= 0) exitListeners.splice(idx, 1);
         };
       },
-      close: () => killProcessTree(child, platform),
+      close: () => {
+        if (closeRequested || server.exited) return;
+        closeRequested = true;
+        killProcessTree(child, platform);
+      },
     };
     const appendStderrTail = (text) => {
       if (!text) return;
