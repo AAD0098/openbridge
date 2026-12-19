@@ -29,6 +29,7 @@ import {
   killProcessTree,
   listConnectedProviders,
   mergeDiscoveryAuth,
+  modelContextLimit,
   modelIdsFromCache,
   modelProtocolFromPackage,
   noProvidersGuide,
@@ -1237,7 +1238,7 @@ test('cli: --version, --help, unknown flag, and no-command behaviors', () => {
 
   const v = run(['--version']);
   assert.equal(v.status, 0);
-  assert.match(v.stdout, /^openbridge 0\.2\.0/);
+  assert.match(v.stdout, /^openbridge 0.2.1/);
 
   const h = run(['--help']);
   assert.equal(h.status, 0);
@@ -1251,7 +1252,7 @@ test('cli: --version, --help, unknown flag, and no-command behaviors', () => {
   assert.match(helpAlias.stdout, /USAGE/);
   const versionAlias = run(['version']);
   assert.equal(versionAlias.status, 0);
-  assert.match(versionAlias.stdout, /^openbridge 0\.2\.0/);
+  assert.match(versionAlias.stdout, /^openbridge 0.2.1/);
 
   const bad = run(['--bogus', 'claude']);
   assert.equal(bad.status, 1);
@@ -1924,7 +1925,7 @@ test('cli entrypoint: main() runs when bin/cli.js is invoked through a symlink (
   // realpath fix the entrypoint guard mismatched and main() never ran.
   const run = spawnSync(process.execPath, [join(link, 'bin', 'cli.js'), '--version'], { encoding: 'utf8' });
   assert.equal(run.status, 0);
-  assert.match(run.stdout, /^openbridge 0\.2\.0/);
+  assert.match(run.stdout, /^openbridge 0.2.1/);
 });
 
 
@@ -2164,7 +2165,7 @@ test('splitModelRef: provider prefixes and served discovery ids', () => {
 
 test('ui: lowercase openbridge wordmark, royal-blue arch, immediate draw/pulse animation, guards, spinners, summary + cursor restore', async () => {
   // --- Version is read dynamically from package.json ------------------------
-  assert.equal(UI_VERSION, '0.2.0');
+  assert.equal(UI_VERSION, '0.2.1');
 
   // --- Banner structure: lowercase 6-row wordmark, curved arch, metadata ----
   assert.equal(WORDMARK_ROWS.length, 6, '6-row lowercase wordmark with ascenders/descenders');
@@ -2182,7 +2183,7 @@ test('ui: lowercase openbridge wordmark, royal-blue arch, immediate draw/pulse a
   assert.ok(ARCH_ROWS.join('').includes('█') && ARCH_ROWS.join('').includes('▀') && ARCH_ROWS.join('').includes('▄'));
   const topRowAt = (col) => ARCH_ROWS.findIndex((row) => ([...row][col] || ' ').trim() !== '');
   assert.ok(topRowAt(Math.floor(WORDMARK_WIDTH / 2)) < topRowAt(0), 'arch rises in the center and spans under the wordmark');
-  const expectedMeta = 'Zero-Config Gateway for Claude Code  ·  openbridge v0.2.0';
+  const expectedMeta = 'Zero-Config Gateway for Claude Code  ·  openbridge v0.2.1';
   assert.equal(lines[9], expectedMeta);
   assert.equal(BANNER_SUBTITLE, 'Zero-Config Gateway for Claude Code');
   assert.equal(metadataLine(), expectedMeta);
@@ -2317,7 +2318,7 @@ test('ui: lowercase openbridge wordmark, royal-blue arch, immediate draw/pulse a
   // Every gathered detail appears in the summary panel.
   for (const expected of [
     'OPENBRIDGE',
-    'v0.2.0',
+    'v0.2.1',
     'Installed',
     'v9.9.9',
     '/opt/opencode/bin/opencode',
@@ -2414,6 +2415,22 @@ test('launch settings: isolated --settings file, fresh/resume seeds, settings.js
   assert.equal(preSanitized.theme, 'light');
   preLeakGuard.cleanup();
 
+  // A /model write made during the session is captured before cleanup so the
+  // OpenBridge state can use it as the next preferred default.
+  await writeFile(userSettings, JSON.stringify({ theme: 'dark' }, null, 2));
+  let capturedGatewayModel = null;
+  const captureGuard = createClaudeSettingsGuard({
+    env: {},
+    homedir: home,
+    onSelectedGatewayModel: (model) => { capturedGatewayModel = model; },
+  });
+  await writeFile(userSettings, JSON.stringify({ model: 'claude-code/opencode/big-pickle', theme: 'dark' }, null, 2));
+  captureGuard.cleanup();
+  assert.equal(capturedGatewayModel, 'claude-code/opencode/big-pickle');
+  assert.equal(JSON.parse(await readFile(userSettings, 'utf8')).model, undefined);
+
+  await writeFile(userSettings, JSON.stringify({ theme: 'dark' }, null, 2));
+
   const customConfigDir = join(home, 'claude-custom');
   const customPath = claudeUserSettingsPath({ env: { CLAUDE_CONFIG_DIR: customConfigDir }, homedir: home });
   assert.equal(customPath, join(customConfigDir, 'settings.json'));
@@ -2434,7 +2451,10 @@ test('launch settings: isolated --settings file, fresh/resume seeds, settings.js
   );
   await writeFile(
     join(configHome, 'opencode', 'opencode.json'),
-    JSON.stringify({ model: 'opencode/big-pickle' }),
+    JSON.stringify({
+      model: 'opencode/big-pickle',
+      provider: { nvidia: { options: { baseURL: 'https://nvidia.example/v1' } } },
+    }),
   );
   const opencodeJs = join(home, 'fake-opencode.mjs');
   await writeFile(
@@ -2518,16 +2538,18 @@ test('launch settings: isolated --settings file, fresh/resume seeds, settings.js
   const freshSettingsPath = freshArgs[freshSettingsIdx + 1];
   assert.ok(freshSettingsPath.startsWith(join(cacheHome, 'openbridge')), 'settings file lives under cache/openbridge');
   assert.match(freshSettingsPath, /launch-settings-\d+-\d+[\\/]settings\.json$/);
-  assert.deepEqual(JSON.parse(await readFile(copyFile, 'utf8')), { model: 'claude-code/opencode/big-pickle' });
+  assert.deepEqual(JSON.parse(await readFile(copyFile, 'utf8')), {}, 'fresh modern sessions do not override saved /model with --settings model');
   await assert.rejects(access(freshSettingsPath), 'temporary launch settings cleaned up on exit');
   await assert.rejects(access(dirname(freshSettingsPath)), 'dedicated launch settings directory cleaned up on exit');
   const afterFresh = JSON.parse(await readFile(userSettings, 'utf8'));
   assert.equal(afterFresh.model, undefined, 'gateway model leak removed from ~/.claude/settings.json');
   assert.equal(afterFresh.theme, 'dark');
+  const stateFile = join(cacheHome, 'openbridge', 'state.json');
+  const afterFreshState = JSON.parse(await readFile(stateFile, 'utf8'));
+  assert.equal(afterFreshState.lastModel, 'opencode/big-pickle', 'captured /model leak persists as the preferred default before settings cleanup');
 
   // Resume Session 1 with its saved Model B -> isolated settings seeded with B.
   const sid = '11111111-1111-4111-8111-111111111111';
-  const stateFile = join(cacheHome, 'openbridge', 'state.json');
   await mkdir(dirname(stateFile), { recursive: true });
   await writeFile(
     stateFile,
@@ -2765,7 +2787,7 @@ test('ui: non-TTY / -p plain fallback has no ANSI or CR and keeps details', asyn
   assert.ok(out.includes('[openbridge]'));
   assert.ok(!out.includes('\x1b['), 'no ANSI escapes when disabled');
   assert.ok(!out.includes('\r'), 'no carriage returns when disabled');
-  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.0'), 'plain settled banner frame printed once');
+  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.1'), 'plain settled banner frame printed once');
   assert.ok(out.includes(ARCH_ROWS[1].trimEnd()), 'plain banner includes the bridge arch');
   for (const expected of [
     '/bin/opencode',
@@ -2810,8 +2832,8 @@ test('banner guards: CI/NO_COLOR/TERM=dumb static frames, narrow TTY animation, 
   await ui.banner();
   let out = stream.chunks.join('');
   assert.ok(!out.includes('\x1b['), 'CI frame has no ANSI/cursor controls');
-  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.0'));
-  assert.equal((out.match(/openbridge v0\.2\.0/g) || []).length, 1, 'CI prints the settled frame once');
+  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.1'));
+  assert.equal((out.match(/openbridge v0.2.1/g) || []).length, 1, 'CI prints the settled frame once');
   assert.ok(out.includes(ARCH_ROWS[1].trimEnd()));
 
   // NO_COLOR on a TTY: clean uncolored fallback, no ANSI escapes.
@@ -2820,7 +2842,7 @@ test('banner guards: CI/NO_COLOR/TERM=dumb static frames, narrow TTY animation, 
   await ui.banner();
   out = stream.chunks.join('');
   assert.ok(!out.includes('\x1b['), 'NO_COLOR fallback has no ANSI codes');
-  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.0'));
+  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.1'));
 
   // TERM=dumb on a TTY: clean uncolored fallback.
   stream = makeStream();
@@ -2865,7 +2887,7 @@ test('banner guards: CI/NO_COLOR/TERM=dumb static frames, narrow TTY animation, 
   assert.ok(elapsed >= 450 && elapsed <= 700, `default animation completes quickly, took ${elapsed}ms`);
   out = stream.chunks.join('');
   assert.ok(out.includes('\x1b[?25h'), 'cursor restored on completion');
-  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.0'), 'settled metadata line shown');
+  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.1'), 'settled metadata line shown');
   assert.ok(!out.includes('\x1b[s') && !out.includes('\x1b[u'), 'no absolute cursor save/restore');
 });
 
@@ -3142,6 +3164,34 @@ test('opencode.jsonc: model, small_model, enabled/disabled providers and allowli
     selectInitialModel({ models, config: discovery.config, providerIds: ['opencode'] }).provider,
     'opencode',
   );
+
+  // Agentic defaults never choose a code-completion-only StarCoder model when
+  // a chat/instruct model is available, regardless of catalog order.
+  const starModels = [
+    { id: 'nvidia/bigcode/starcoder2-15b', provider: 'nvidia', modelId: 'bigcode/starcoder2-15b', live: true, context: 16384 },
+    { id: 'nvidia/meta/llama-3.3-70b-instruct', provider: 'nvidia', modelId: 'meta/llama-3.3-70b-instruct', live: true, context: 131072 },
+  ];
+  for (const ordered of [starModels, [...starModels].reverse()]) {
+    assert.equal(selectInitialModel({ models: ordered, config: {}, providerIds: ['nvidia'] }).modelId, 'meta/llama-3.3-70b-instruct');
+  }
+  assert.deepEqual(
+    selectInitialModel({ models, config: { model: 'nvidia/meta/llama-3' }, providerIds: ['opencode', 'nvidia'], persistedModel: 'opencode/big-pickle' }),
+    { provider: 'opencode', modelId: 'big-pickle', source: 'saved /model selection' },
+  );
+  assert.equal(modelContextLimit(starModels, 'nvidia', 'bigcode/starcoder2-15b'), 16384);
+  assert.equal(modelContextLimit(starModels, 'nvidia', 'starcoder2-15b'), null);
+  assert.equal(
+    selectInitialModel({
+      models: [
+        { id: 'nvidia/bigcode/starcoder2-15b', provider: 'nvidia', modelId: 'bigcode/starcoder2-15b', live: true },
+        { id: 'opencode/big-pickle', provider: 'opencode', modelId: 'big-pickle', free: true },
+      ],
+      config: {},
+      providerIds: ['nvidia', 'opencode'],
+    }).provider,
+    'opencode',
+    'a code-completion-only top provider does not win when a chat fallback exists',
+  );
 });
 
 test('opencode-go: only exposed when the live catalog proves entitlement, then runs via serve', async (t) => {
@@ -3266,11 +3316,17 @@ test('/v1/models ordering + dedup, and the initial --model handed to claude', ()
 
   // Env carries all three Anthropic model slots, but never pins ANTHROPIC_MODEL
   // by default (that is what broke /model persistence across resume).
-  const env = buildClaudeEnv({ env: { ANTHROPIC_MODEL: 'stale' }, port: 4321, model: servedDefault, haikuModel: servedHaiku });
+  const env = buildClaudeEnv({ env: { ANTHROPIC_MODEL: 'stale' }, port: 4321, model: servedDefault, haikuModel: servedHaiku, contextTokens: 16384 });
   assert.equal(env.ANTHROPIC_MODEL, undefined, 'ANTHROPIC_MODEL is not locked');
+  assert.equal(env.ANTHROPIC_DEFAULT_MODEL, servedDefault, 'safe default-model env is set');
   assert.equal(env.ANTHROPIC_DEFAULT_SONNET_MODEL, servedDefault);
   assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL, servedDefault);
   assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL, servedHaiku);
+  assert.equal(env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, '16384');
+  assert.equal(env.CLAUDE_CODE_DISABLE_1M_CONTEXT, '1');
+  const bigEnv = buildClaudeEnv({ env: {}, port: 1, model: servedDefault, contextTokens: 1000000 });
+  assert.equal(bigEnv.CLAUDE_CODE_MAX_CONTEXT_TOKENS, '1000000');
+  assert.equal(bigEnv.CLAUDE_CODE_DISABLE_1M_CONTEXT, undefined);
   // ...unless the user explicitly asked for a model.
   assert.equal(buildClaudeEnv({ env: {}, port: 1, model: servedDefault, lockModel: true }).ANTHROPIC_MODEL, servedDefault);
   assert.equal(env.ANTHROPIC_BASE_URL, 'http://127.0.0.1:4321');
@@ -3362,6 +3418,36 @@ test('serve lane: non-streaming client request becomes an Anthropic JSON message
   assert.equal(json.type, 'message');
   assert.equal(json.content[0].text, 'buffered reply');
   assert.equal(json.stop_reason, 'end_turn');
+});
+
+test('serve lane response reports the actual restored route model, not the launch default label', async (t) => {
+  const sid = 'serve-label-session';
+  const proxy = await startProxy({
+    providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'oc_sk_x', compat: 'openai', integrationID: 'opencode' }]]),
+    defaultRoute: { provider: 'opencode', modelId: 'deepseek-v4.1-flash-free' },
+    haikuRoute: { provider: 'opencode', modelId: 'deepseek-v4.1-flash-free' },
+    models: [
+      { id: 'opencode/deepseek-v4.1-flash-free', provider: 'opencode', modelId: 'deepseek-v4.1-flash-free', free: true },
+      { id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true },
+    ],
+    resumeMode: true,
+    readSessionModel: (id) => (id === sid ? { sessionId: id, model: 'claude-code/opencode/iceman-free' } : null),
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
+    chatImpl: async () => ({ text: 'iceman reply' }),
+  });
+  t.after(() => proxy.close());
+  const reply = await request(proxy.port, {
+    body: {
+      model: 'claude-code/opencode/deepseek-v4.1-flash-free',
+      stream: false,
+      max_tokens: 16,
+      tools: [{ name: 'Read', description: 'Read', input_schema: { type: 'object', properties: {} } }],
+      metadata: { user_id: `user_abc_session_${sid}` },
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  });
+  assert.equal(reply.status, 200);
+  assert.equal(reply.json().model, 'claude-code/opencode/iceman-free');
 });
 
 test('console provider: keyless console model routes through serveChat', async (t) => {
@@ -3656,7 +3742,7 @@ test('per-session /model isolation: Session 1 -> B, Session 2 -> C, resumes rest
   const stateAfterS1 = JSON.parse(await readFile(stateFile, 'utf8'));
   assert.equal(stateAfterS1.sessions[s1].model, servedB);
   assert.ok(stateAfterS1.sessions[s1].updatedAt, 'session timestamp recorded');
-  assert.equal(stateAfterS1.lastModel, undefined, 'no global lastModel overwrite');
+  assert.equal(stateAfterS1.lastModel, 'zenmock/iceman-free', 'explicit /model choice is saved as the preferred default for new sessions');
   assert.equal(readSessionModel(s1, { env: stateEnv }).model, servedB);
 
   // ---- Session 2 (fresh): starts on Model A again, user switches to Model C -
@@ -3673,6 +3759,7 @@ test('per-session /model isolation: Session 1 -> B, Session 2 -> C, resumes rest
   const stateAfterS2 = JSON.parse(await readFile(stateFile, 'utf8'));
   assert.equal(stateAfterS2.sessions[s1].model, servedB, 'Session 1 pick is preserved');
   assert.equal(stateAfterS2.sessions[s2].model, servedC, 'Session 2 pick saved separately');
+  assert.equal(stateAfterS2.lastModel, 'google/gemini-2.5-pro', 'latest explicit pick becomes the preferred default');
 
   // ---- Resume Session 1: alias/unprefixed ids restore Model B, not A or C --
   seen.length = 0;
@@ -4403,6 +4490,7 @@ test('concurrent multi-session isolation: parallel proxies, background helper ca
     assert.equal(hits.at(-1).model, 'big-pickle');
     assert.equal(readSessionModel(sA, { env: stateEnv }).model, servedDefault);
     assert.equal(readSessionModel(sB, { env: stateEnv }).model, servedC);
+    assert.equal(readRememberedModel({ env: stateEnv }).lastModel, 'zenmock/big-pickle', 'switching back to the default updates the preferred default');
   } finally {
     await resumeA2.close();
   }
@@ -4587,6 +4675,87 @@ test('poisoned pin heals only its own session and only when failover succeeds', 
   assert.equal(readSessionModel(sHealthy, { env: stateEnv }).model, 'claude-code/google/gemini-2.5-pro');
 });
 
+test('404 model_not_found fails over to a working route and never saves the failed pin', async (t) => {
+  const cacheHome = await mkdtemp(join(tmpdir(), 'ob-404-failover-'));
+  t.after(() => rm(cacheHome, { recursive: true, force: true }));
+  const stateEnv = { XDG_CACHE_HOME: cacheHome };
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    const body = init.body ? JSON.parse(init.body) : {};
+    calls.push({ host: u.host, model: body.model });
+    if (u.host === 'bad.example') {
+      return new Response(JSON.stringify({ error: { message: 'model_not_found: unknown model' } }), {
+        status: 404,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response(
+      JSON.stringify({
+        id: 'chatcmpl-ok',
+        model: body.model,
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'recovered' } }],
+        usage: {},
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  };
+  const providers = new Map([
+    ['bad', { baseUrl: 'https://bad.example/v1', token: 'bad', compat: 'openai' }],
+    ['good', { baseUrl: 'https://good.example/v1', token: 'good', compat: 'openai' }],
+  ]);
+  const models = [
+    { id: 'bad/m-bad', provider: 'bad', modelId: 'm-bad' },
+    { id: 'good/m-good', provider: 'good', modelId: 'm-good' },
+  ];
+  const proxy = await startProxy({
+    providers,
+    defaultRoute: { provider: 'bad', modelId: 'm-bad' },
+    haikuRoute: { provider: 'bad', modelId: 'm-bad' },
+    models,
+    stateEnv,
+    fetchImpl,
+  });
+  t.after(() => proxy.close());
+  const sid = '404f4040-4040-4040-8404-404040404040';
+  const ok = await request(proxy.port, {
+    body: {
+      model: 'claude-code/bad/m-bad', stream: false, max_tokens: 16,
+      tools: [{ name: 'Read', description: 'Read', input_schema: { type: 'object', properties: {} } }],
+      metadata: { user_id: `user_abc_session_${sid}` },
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.json().content[0].text, 'recovered');
+  assert.deepEqual(calls.map((c) => c.host), ['bad.example', 'good.example']);
+  assert.equal(readSessionModel(sid, { env: stateEnv })?.model, 'claude-code/good/m-good');
+
+  const cache2 = await mkdtemp(join(tmpdir(), 'ob-404-only-'));
+  t.after(() => rm(cache2, { recursive: true, force: true }));
+  const env2 = { XDG_CACHE_HOME: cache2 };
+  const badOnly = await startProxy({
+    providers: new Map([['bad', { baseUrl: 'https://bad.example/v1', token: 'bad', compat: 'openai' }]]),
+    defaultRoute: { provider: 'bad', modelId: 'm-bad' },
+    haikuRoute: { provider: 'bad', modelId: 'm-bad' },
+    models: [{ id: 'bad/m-bad', provider: 'bad', modelId: 'm-bad' }],
+    stateEnv: env2,
+    fetchImpl,
+  });
+  t.after(() => badOnly.close());
+  const sid2 = '404a404a-404a-404a-8404-404040404040';
+  const fail = await request(badOnly.port, {
+    body: {
+      model: 'claude-code/bad/m-bad', stream: false, max_tokens: 16,
+      tools: [{ name: 'Read', description: 'Read', input_schema: { type: 'object', properties: {} } }],
+      metadata: { user_id: `user_abc_session_${sid2}` },
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  });
+  assert.equal(fail.status, 404);
+  assert.equal(readSessionModel(sid2, { env: env2 }), null, 'a failed model route is never persisted as a session pin');
+});
+
 test('cli resume modes: bare --resume omits model seed, -m overrides resume, and --resume <id> seeds haiku env', async (t) => {
   const home = await mkdtemp(join(tmpdir(), 'ob-cli-resume-'));
   t.after(() => rm(home, { recursive: true, force: true }));
@@ -4604,7 +4773,10 @@ test('cli resume modes: bare --resume omits model seed, -m overrides resume, and
       google: { type: 'api', key: 'goog-test-1234567890' },
     }),
   );
-  await writeFile(join(configHome, 'opencode', 'opencode.json'), JSON.stringify({ model: 'opencode/big-pickle' }));
+  await writeFile(join(configHome, 'opencode', 'opencode.json'), JSON.stringify({
+    model: 'opencode/big-pickle',
+    provider: { google: { models: { 'gemini-2.5-pro': { limit: { context: 16384 } } } } },
+  }));
 
   const opencodeJs = join(home, 'fake-opencode.mjs');
   await writeFile(
@@ -4624,7 +4796,7 @@ test('cli resume modes: bare --resume omits model seed, -m overrides resume, and
       'const args = process.argv.slice(2);',
       'const si = args.indexOf("--settings");',
       'const settings = si >= 0 && args[si + 1] ? JSON.parse(readFileSync(args[si + 1], "utf8")) : null;',
-      'writeFileSync(process.env.FAKE_OUT, JSON.stringify({ args, settings, env: { model: process.env.ANTHROPIC_MODEL, sonnet: process.env.ANTHROPIC_DEFAULT_SONNET_MODEL, haiku: process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL } }));',
+      'writeFileSync(process.env.FAKE_OUT, JSON.stringify({ args, settings, env: { model: process.env.ANTHROPIC_MODEL, defaultModel: process.env.ANTHROPIC_DEFAULT_MODEL, sonnet: process.env.ANTHROPIC_DEFAULT_SONNET_MODEL, haiku: process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL, maxContext: process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, disable1m: process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT } }));',
       'process.exit(0);',
     ].join('\n'),
   );
@@ -4667,12 +4839,16 @@ test('cli resume modes: bare --resume omits model seed, -m overrides resume, and
   const bareData = JSON.parse(await readFile(outFile, 'utf8'));
   assert.deepEqual(bareData.settings, {});
   assert.ok(!bareData.args.includes('--model'));
+  assert.equal(bareData.env.model, undefined);
+  assert.equal(bareData.env.defaultModel, 'claude-code/opencode/big-pickle');
 
   // Explicit --resume <id>: seeds settings AND haiku env with the restored session model.
   const explicitResume = spawnSync(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), 'claude', '--resume', sid, '-p', 'hi'], { env, encoding: 'utf8', timeout: 60000 });
   assert.equal(explicitResume.status, 0, explicitResume.stderr);
   const expData = JSON.parse(await readFile(outFile, 'utf8'));
   assert.deepEqual(expData.settings, { model: 'claude-code/google/gemini-2.5-pro' });
+  assert.equal(expData.env.model, undefined, 'explicit resume does not lock ANTHROPIC_MODEL');
+  assert.equal(expData.env.defaultModel, 'claude-code/google/gemini-2.5-pro');
   assert.equal(expData.env.sonnet, 'claude-code/google/gemini-2.5-pro');
   assert.equal(expData.env.haiku, 'claude-code/google/gemini-2.5-pro');
 
@@ -4682,6 +4858,22 @@ test('cli resume modes: bare --resume omits model seed, -m overrides resume, and
   const ovrData = JSON.parse(await readFile(outFile, 'utf8'));
   assert.deepEqual(ovrData.settings, { model: 'claude-code/opencode/big-pickle' });
   assert.equal(ovrData.env.model, 'claude-code/opencode/big-pickle');
+  assert.equal(ovrData.env.defaultModel, 'claude-code/opencode/big-pickle');
+
+  // A saved preferred default from state is used for the next fresh launch,
+  // without putting `model` into --settings (so Claude's /model still wins).
+  rememberModelSelection({ provider: 'google', modelId: 'gemini-2.5-pro', env: { XDG_CACHE_HOME: cacheHome } });
+  await rm(outFile, { force: true });
+  const savedFresh = spawnSync(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), 'claude', '-p', 'hi'], { env, encoding: 'utf8', timeout: 60000 });
+  assert.equal(savedFresh.status, 0, savedFresh.stderr);
+  const savedFreshData = JSON.parse(await readFile(outFile, 'utf8'));
+  assert.deepEqual(savedFreshData.settings, {}, 'fresh modern launch does not override /model with --settings');
+  assert.ok(!savedFreshData.args.includes('--model'));
+  assert.equal(savedFreshData.env.model, undefined, 'fresh launch does not lock ANTHROPIC_MODEL');
+  assert.equal(savedFreshData.env.defaultModel, 'claude-code/google/gemini-2.5-pro');
+  assert.equal(savedFreshData.env.sonnet, 'claude-code/google/gemini-2.5-pro');
+  assert.equal(savedFreshData.env.maxContext, '16384', 'route context is forwarded to Claude Code');
+  assert.equal(savedFreshData.env.disable1m, '1', 'sub-1M routes disable Claude Code 1M context assumptions');
 });
 test('anthropicToOpenai: mixed tool_result and text in a user turn places tool messages before user message', () => {
   const out = anthropicToOpenai(

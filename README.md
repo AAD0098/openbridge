@@ -164,13 +164,22 @@ mid-conversation without restarting.
 
 ### Per-session model memory
 
-- A **fresh** session always starts on the configured default (`opencode.json[c]`
-  `"model"`, otherwise the best model of the highest-priority connected
-  provider). Earlier picks never change that default.
+- A **fresh** session starts on your saved `/model` preference, then the
+  configured default (`opencode.json[c]` `"model"`), then a deterministic
+  agent-friendly model from the highest-priority connected provider
+  (code-completion-only models such as StarCoder are not chosen while a chat
+  model is available).
 - Your `/model` choice is saved per Claude Code session in
   `~/.cache/openbridge/state.json` (honours `XDG_CACHE_HOME`), and resuming that
   session restores it — even if other sessions chose different models since.
-  Only the 100 most recent sessions are kept.
+  The latest explicit foreground choice is also stored as the preferred default
+  for new sessions. Only the 100 most recent sessions are kept.
+- Modern Claude Code launches receive `ANTHROPIC_DEFAULT_MODEL` (never an
+  implicit `ANTHROPIC_MODEL`) and an empty isolated `--settings` file, so
+  Claude's own `/model` choice remains authoritative; `-m` remains an explicit
+  per-launch lock. Route context metadata is forwarded through
+  `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (and `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` for
+  sub-1M routes) to avoid false 1M-context assumptions on small models.
 - Session identity is resolved in order: explicit `x-openbridge-session-id`,
   `x-claude-session-id`, or `x-session-id` headers; then body
   `metadata.session_id` / `session_id` (or camelCase); then Claude
