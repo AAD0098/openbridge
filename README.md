@@ -143,7 +143,14 @@ Pick a starting model or provider:
 openbridge -m opencode/big-pickle claude        # explicit model
 openbridge --provider nvidia claude             # start on another connected provider
 openbridge --provider openrouter --list         # inspect that provider's models
+openbridge doctor                               # diagnose prerequisites without launching Claude
+openbridge doctor --json                        # machine-readable diagnostics
+openbridge doctor --probe                       # optional provider catalog probe
 ```
+
+Put model overrides before `claude`. OpenBridge checks the primary and Haiku
+models against the connected catalog, including on resume. If a selection
+fails, run `openbridge --list` and check the [model override guide](docs/troubleshooting.md#cannot-resolve-a-model-override).
 
 ### Switching models
 
@@ -168,7 +175,8 @@ mid-conversation without restarting.
   configured default (`opencode.json[c]` `"model"`), then a deterministic
   agent-friendly model from the highest-priority connected provider
   (code-completion-only models such as StarCoder are not chosen while a chat
-  model is available).
+  model is available). Explicit `--model`/`--haiku-model` overrides must resolve
+  and take precedence over these defaults.
 - Your `/model` choice is saved per Claude Code session in
   `~/.cache/openbridge/state.json` (honours `XDG_CACHE_HOME`), and resuming that
   session restores it — even if other sessions chose different models since.
@@ -270,6 +278,15 @@ Claude Code.
 | `--verbose` | Log routing and translation to stderr (never stdout) |
 | `-h, --help` | Help |
 | `-v, --version` | Version |
+
+### Diagnostics
+
+`openbridge doctor [--json] [--probe]` runs without launching Claude Code or
+mutating the repository. It checks Node.js, OpenBridge, the OpenCode binary and
+config, Claude CLI, connected credentials/providers, state/cache health, and
+local loopback bindability. Credentials and environment values are redacted in
+both text and JSON output. Exit status is non-zero only when a `FAIL` check is
+reported; warnings still exit zero.
 
 ## How it works
 
@@ -419,15 +436,15 @@ Thanks to everyone who has contributed to **OpenBridge**!
 
 <!-- contributors:start -->
 <p align="left">
-  <a href="https://github.com/d-kavinraja" title="d-kavinraja (60 contributions)"><img src="assets/contributors/d-kavinraja.svg" width="64" height="64" alt="d-kavinraja"></a>
+  <a href="https://github.com/d-kavinraja" title="d-kavinraja (63 contributions)"><img src="assets/contributors/d-kavinraja.svg" width="64" height="64" alt="d-kavinraja"></a>
   <a href="https://github.com/jay23606" title="jay23606 (5 contributions)"><img src="assets/contributors/jay23606.svg" width="64" height="64" alt="jay23606"></a>
   <a href="https://github.com/mnhimnhi" title="mnhimnhi (5 contributions)"><img src="assets/contributors/mnhimnhi.svg" width="64" height="64" alt="mnhimnhi"></a>
   <a href="https://github.com/zt90nqm" title="zt90nqm (5 contributions)"><img src="assets/contributors/zt90nqm.svg" width="64" height="64" alt="zt90nqm"></a>
   <a href="https://github.com/kanalia7355" title="kanalia7355 (2 contributions)"><img src="assets/contributors/kanalia7355.svg" width="64" height="64" alt="kanalia7355"></a>
   <a href="https://github.com/mikemikimike" title="mikemikimike (2 contributions)"><img src="assets/contributors/mikemikimike.svg" width="64" height="64" alt="mikemikimike"></a>
+  <a href="https://github.com/mlscpqyz" title="mlscpqyz (2 contributions)"><img src="assets/contributors/mlscpqyz.svg" width="64" height="64" alt="mlscpqyz"></a>
   <a href="https://github.com/SANTHAN-KUMAR" title="SANTHAN-KUMAR (2 contributions)"><img src="assets/contributors/SANTHAN-KUMAR.svg" width="64" height="64" alt="SANTHAN-KUMAR"></a>
   <a href="https://github.com/cyber-suraj" title="cyber-suraj (1 contribution)"><img src="assets/contributors/cyber-suraj.svg" width="64" height="64" alt="cyber-suraj"></a>
-  <a href="https://github.com/mlscpqyz" title="mlscpqyz (1 contribution)"><img src="assets/contributors/mlscpqyz.svg" width="64" height="64" alt="mlscpqyz"></a>
   <a href="https://github.com/Phantom6Paradise7" title="Phantom6Paradise7 (1 contribution)"><img src="assets/contributors/Phantom6Paradise7.svg" width="64" height="64" alt="Phantom6Paradise7"></a>
 </p>
 <!-- contributors:end -->

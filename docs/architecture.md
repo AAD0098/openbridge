@@ -63,15 +63,20 @@ and no API keys are copied or rewritten.
    result is cached for 5 minutes (`--refresh` bypasses it). If the service is
    unavailable or `OPENBRIDGE_LIVE_CATALOG=0` is set, fall back with a warning
    to `opencode models` + provider `/models` + cache.
-4. **Resolve the default route.** Explicit flag → `OPENBRIDGE_MODEL` →
-   `opencode.json` `"model"` → best model of the highest-priority connected
-   provider. A separate haiku/background route is resolved the same way.
+4. **Resolve launch routes.** `--model` / `-m` and `--haiku-model` each take
+   precedence over their respective environment variables. Each explicit
+   choice, including an alias, must resolve to a routable chat model in the
+   synced catalog. An unresolved choice stops startup before proxy creation,
+   including on resume. Only a resolved primary override locks the session.
+   Without overrides, OpenBridge uses the configured defaults, optional
+   favorites and provider ranking, and restores the session model on resume.
 5. **Start the proxy.** Bind `127.0.0.1:0`; expose `/v1/models` and
    `/v1/messages`.
 6. **Launch Claude Code.** Pass `ANTHROPIC_BASE_URL`, a local token,
-   `ANTHROPIC_DEFAULT_*_MODEL`, and `--settings <isolated file>`. Fresh sessions
-   get their initial model from environment variables, not from `--model`, so an
-   in-session `/model` pick is not overridden.
+   `ANTHROPIC_DEFAULT_*_MODEL`, and `--settings <isolated file>`. An explicit
+   primary selection sets `ANTHROPIC_MODEL` and supplies `--model` unless
+   Claude's own arguments already specify one. An explicit Haiku selection
+   sets the child's background model even when restoring a session.
 7. **Cleanup.** When `claude` exits, close the proxy and any `opencode serve`
    child, restore terminal state, and exit with the child's code.
 

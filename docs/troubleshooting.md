@@ -39,6 +39,19 @@ unknown, disconnected, or disabled in OpenCode, the command exits with status
 1 and prints the connected provider IDs to stderr. Run `openbridge --list`
 without the filter to see the full catalog.
 
+## Cannot resolve a model override
+
+OpenBridge exits with status 1 if an explicit primary or Haiku model is
+unavailable at launch or on resume. Check `--model` (`-m`) and `--haiku-model`
+before the `claude` subcommand. Each flag takes priority over its respective
+`OPENBRIDGE_MODEL` or `OPENBRIDGE_HAIKU_MODEL` setting. Arguments after
+`claude` go directly to Claude Code.
+
+Run `openbridge --list` to see available IDs even with a stale environment
+setting. Check the spelling, alias target and `--provider` filter. Reconnect
+a missing provider with `opencode auth login`, or remove the override to use
+automatic selection.
+
 ## 401 or 403 from a provider
 
 The credential is missing, expired, or revoked. OpenBridge prefers active
@@ -220,12 +233,26 @@ not reachable from other machines. If Claude Code cannot reach it:
   proxy. Add `NO_PROXY=127.0.0.1,localhost` if needed.
 - Re-run with `--verbose` to see the bound address and routing decisions.
 
+## Run diagnostics with `openbridge doctor`
+
+Use `openbridge doctor` for a non-launching check of Node.js, OpenCode, Claude
+CLI, connected providers/credentials, state/cache health, and local proxy bind
+ability. Add `--json` for scripts or `--probe` to optionally test provider
+catalogs. Secrets and environment values are redacted; failures (not warnings)
+exit non-zero.
+
+```bash
+openbridge doctor
+openbridge doctor --json
+```
+
 ## Collecting a useful bug report
 
 Please include:
 
 ```bash
 openbridge --version
+openbridge doctor --json
 node --version
 opencode --version
 claude --version
