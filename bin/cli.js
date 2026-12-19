@@ -303,6 +303,20 @@ async function hydrateDiscoveryWithLiveCatalog(install, { env = process.env, ref
   return catalog;
 }
 
+/**
+ * Choose where the preflight banner writes and whether the interactive
+ * preflight UI may animate. The banner follows its actual target stream
+ * (stdout normally, stderr in print mode), while steps/summary write to
+ * stderr. Require BOTH streams to support ANSI for interactive UI so a piped
+ * stdout or piped stderr never receives escape sequences; banner rendering
+ * still independently falls back to a plain frame on a non-TTY target.
+ */
+export function preflightTarget({ printMode = false, stdout = process.stdout, stderr = process.stderr, env = process.env } = {}) {
+  const bannerStream = printMode ? stderr : stdout;
+  const interactive = !printMode && supportsAnsi(stdout, env) && supportsAnsi(stderr, env);
+  return { bannerStream, interactive };
+}
+
 /** Short, human-readable live-catalog status appended to doctor provider details. */
 function liveCatalogStatus(catalog, env = process.env) {
   if (env.OPENBRIDGE_LIVE_CATALOG === '0') return 'live catalog disabled';
@@ -673,12 +687,12 @@ async function main() {
   // normal launches (keeping --verbose stderr logs clean); print mode keeps
   // stdout pristine and falls back to a clean non-animated frame on stderr.
   const printMode = isPrintMode(claudeArgs);
-  const interactive = supportsAnsi(process.stderr, process.env) && !printMode;
+  const { bannerStream, interactive } = preflightTarget({ printMode, env: process.env });
   const ui = createPreflight({
     enabled: interactive,
     version: VERSION,
     env: process.env,
-    bannerStream: printMode ? process.stderr : process.stdout,
+    bannerStream,
     bannerAnimate: !printMode,
   });
   let uiCleaned = false;

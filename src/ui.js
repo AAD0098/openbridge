@@ -187,17 +187,50 @@ function rgbTo256([r, g, b]) {
   return grayDist < cubeDist ? grayIndex : cubeIndex;
 }
 
-/** Detect supported color depth: 24 (TrueColor), 8 (256-color) or 4 (16-color). */
+/** OPENBRIDGE_COLOR_DEPTH aliases mapped to the 4 / 8 / 24 depth scale. */
+const COLOR_DEPTH_OVERRIDES = new Map([
+  ['4', 4],
+  ['16', 4],
+  ['8', 8],
+  ['256', 8],
+  ['24', 24],
+  ['24bit', 24],
+  ['direct', 24],
+  ['truecolor', 24],
+  ['true-color', 24],
+]);
+
+/** Modern GPU-accelerated terminals that advertise TrueColor by name. */
+const TRUECOLOR_TERM_HINTS = [
+  'ghostty',
+  'kitty',
+  'wezterm',
+  'alacritty',
+  'foot',
+  'contour',
+  'rio',
+  'tabby',
+  'hyper',
+];
+
+/**
+ * Detect supported color depth: 24 (TrueColor), 8 (256-color) or 4 (16-color).
+ * OPENBRIDGE_COLOR_DEPTH (4/8/24, plus 16/256/truecolor aliases) wins over
+ * terminal sniffing. NO_COLOR / non-TTY gating stays in supportsAnsi(), so an
+ * override can never force color into a piped or NO_COLOR stream.
+ */
 export function detectColorDepth(env = process.env) {
+  const override = COLOR_DEPTH_OVERRIDES.get(
+    String(env?.OPENBRIDGE_COLOR_DEPTH || '').trim().toLowerCase(),
+  );
+  if (override) return override;
   const ct = String(env?.COLORTERM || '').toLowerCase();
   if (ct.includes('truecolor') || ct.includes('24bit')) return 24;
   const term = String(env?.TERM || '').toLowerCase();
   if (term.includes('truecolor') || term.includes('24bit') || term.includes('direct')) return 24;
+  if (TRUECOLOR_TERM_HINTS.some((hint) => term.includes(hint))) return 24;
   if (
     term.includes('256color') ||
-    term.includes('kitty') ||
-    term.includes('alacritty') ||
-    term.includes('wezterm') ||
     env?.TERM_PROGRAM === 'iTerm.app' ||
     env?.TERM_PROGRAM === 'vscode'
   ) {
@@ -244,49 +277,116 @@ function padPlain(text, width) {
   return `${text}${' '.repeat(Math.max(0, width - len))}`;
 }
 
-function wrapPlainText(text, max) {
+const ANSI_SEQUENCE_SOURCE = String.raw`\x1b\[[0-9;?]*[A-Za-z]`;
+const ANSI_SEQUENCE_RE = new RegExp(ANSI_SEQUENCE_SOURCE, 'g');
+const ANSI_TOKEN_RE = new RegExp(`${ANSI_SEQUENCE_SOURCE}|\\s+|[^\\s\\x1b]+`, 'g');
+
+function stripAnsi(text) {
+  return String(text || '').replace(ANSI_SEQUENCE_RE, '');
+}
+
+/**
+ * ANSI-safe word wrap: breaks colored lines by their VISIBLE width while
+ * keeping escape sequences intact. Active SGR styles are reset at each break
+ * and re-opened on the continuation line (which is indented like the source).
+ */
+export function wrapAnsiText(text, max) {
   const value = String(text || '');
-  if (visibleWidth(value) <= max) return [value];
-  const indentMatch = /^(\s*)/.exec(value);
-  const contIndent = `${indentMatch ? indentMatch[1] : ''}  `;
-  const words = value.split(/(\s+)/).filter((w) => w.length); // keep spaces
+  const width = Math.max(1, Math.floor(Number(max) || 1));
+  if (visibleWidth(value) <= width) return [value];
+
+  const plain = stripAnsi(value);
+  const indent = (/^(\s*)/.exec(plain) || ['', ''])[1];
+  const contIndent = `${indent}  `.slice(0, Math.max(0, width - 1));
+  const tokens = value.match(ANSI_TOKEN_RE) || [];
+
   const lines = [];
-  let current = '';
-  const flush = () => {
-    if (current.trim() !== '') lines.push(current.replace(/\s+$/, ''));
-    current = '';
+  let line = '';
+  let lineWidth = 0;
+  let style = '';
+  let pendingSpace = false;
+  let hasContent = false;
+
+  const startLine = (first) => {
+    line = style + (first ? '' : contIndent);
+    lineWidth = first ? 0 : contIndent.length;
+    hasContent = false;
+    pendingSpace = false;
   };
-  for (const word of words) {
-    if (/^\s+$/.test(word)) {
-      if (current) current += ' ';
+  const breakLine = () => {
+    if (hasContent) lines.push(style ? `${line}\x1b[0m` : line);
+    startLine(false);
+  };
+
+  startLine(true);
+  for (const token of tokens) {
+    if (token.startsWith('\x1b[')) {
+      line += token;
+      if (token === '\x1b[0m' || token === '\x1b[m') style = '';
+      else style += token;
       continue;
     }
-    if (visibleWidth(current + word) <= max) {
-      current += word;
+    if (/^\s+$/.test(token)) {
+      if (hasContent) pendingSpace = true;
+      else if (!lines.length && lineWidth === 0) {
+        // Preserve the first line's leading indentation verbatim.
+        line += token;
+        lineWidth += token.length;
+      }
       continue;
     }
-    if (current.trim() !== '') {
-      flush();
-      current = contIndent;
+    let rest = token; // visible word, no embedded escapes
+    while (rest) {
+      const space = pendingSpace && hasContent ? 1 : 0;
+      if (hasContent && space + rest.length > width - lineWidth) {
+        breakLine();
+        continue;
+      }
+      if (space) {
+        line += ' ';
+        lineWidth += 1;
+        pendingSpace = false;
+      }
+      const take = Math.min(rest.length, width - lineWidth);
+      if (take <= 0) {
+        breakLine();
+        continue;
+      }
+      line += rest.slice(0, take);
+      lineWidth += take;
+      hasContent = true;
+      rest = rest.slice(take);
+      if (rest) breakLine();
     }
-    // Hard-split a token longer than the line (e.g. a long path).
-    let rest = word;
-    while (visibleWidth((current ? '' : contIndent) + rest) > max) {
-      const room = Math.max(8, max - visibleWidth(current || contIndent));
-      lines.push(`${current || contIndent}${rest.slice(0, room)}`);
-      rest = rest.slice(room);
-      current = contIndent;
-    }
-    current = (current || contIndent) + rest;
   }
-  if (current.trim() !== '') lines.push(current);
+  if (hasContent) lines.push(style ? `${line}\x1b[0m` : line);
   return lines.length ? lines : [value];
 }
 
-function truncatePlain(text, max) {
-  if (visibleWidth(text) <= max) return text;
-  const plain = String(text).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
-  return plain.slice(0, Math.max(0, max - 1)) + '…';
+/** Truncate to a visible width without cutting ANSI escapes in half. */
+function truncateAnsi(text, max) {
+  const value = String(text || '');
+  const limit = Math.max(0, Math.floor(Number(max) || 0));
+  if (visibleWidth(value) <= limit) return value;
+  if (limit === 0) return '';
+  if (limit === 1) return '…';
+  let out = '';
+  let width = 0;
+  let i = 0;
+  const re = new RegExp(ANSI_SEQUENCE_SOURCE, 'y');
+  while (i < value.length && width < limit - 1) {
+    re.lastIndex = i;
+    const match = re.exec(value);
+    if (match) {
+      out += match[0];
+      i = re.lastIndex;
+      continue;
+    }
+    out += value[i];
+    width += 1;
+    i += 1;
+  }
+  return `${out}…\x1b[0m`;
 }
 
 function colorizeLine(text, rgb, depth) {
@@ -294,23 +394,23 @@ function colorizeLine(text, rgb, depth) {
 }
 
 function boxLines(contents, width, depth) {
-  const inner = width - 2;
+  const inner = Math.max(1, width - 2);
   const borderRgb = gradientRgb(0.42);
   const border = (s) => `${ansiFg(borderRgb, depth)}${s}`;
   const reset = '\x1b[0m';
   const out = [];
-  const title = ' OPENBRIDGE PREFLIGHT ';
+  const title = inner >= 23 ? ' OPENBRIDGE PREFLIGHT ' : inner >= 12 ? ' PREFLIGHT ' : '';
   out.push(`${border(`╭─${title}`)}${border('─'.repeat(Math.max(0, inner - title.length - 1)))}${border('╮')}${reset}`);
+  const pad = inner >= 6 ? 2 : 0;
+  const contentWidth = Math.max(1, inner - pad * 2);
   for (let i = 0; i < contents.length; i++) {
     const item = contents[i];
     if (item && item.kind === 'sep') {
       out.push(`${border('├')}${border('─'.repeat(inner))}${border('┤')}${reset}`);
       continue;
     }
-    const plain = truncatePlain(item.plain, inner - 4);
-    const colored = item.colored && visibleWidth(plain) < visibleWidth(item.plain) ? plain : item.colored || item.plain;
-    const padded = padPlain(colored, inner - 4);
-    out.push(`${border('│')}${reset}  ${padded}  ${border('│')}${reset}`);
+    const padded = padPlain(truncateAnsi(item.colored || item.plain || '', contentWidth), contentWidth);
+    out.push(`${border('│')}${reset}${' '.repeat(pad)}${padded}${' '.repeat(pad)}${border('│')}${reset}`);
   }
   out.push(`${border('╰')}${border('─'.repeat(inner))}${border('╯')}${reset}`);
   return out.join('\n');
@@ -599,15 +699,23 @@ export function createPreflight(options = {}) {
           item.colored = colorizeLine(`▸ ${original}`, THEME.opencodeCyan, depth);
         }
       }
-      const maxContentWidth = Math.max(58, Math.min(100, (Number(stream.columns) || 110) - 8));
+      const columns = Math.max(1, Math.floor(Number(stream.columns) || 110));
+      // Leave a small margin, but never force the old 58-column floor into a
+      // narrower terminal: content wraps to whatever the box can actually hold.
+      const maxContentWidth = Math.max(10, Math.min(100, columns - 8));
       const wrappedItems = [];
       for (const item of items) {
-        if (item.kind === 'sep' || item.colored !== item.plain || visibleWidth(item.plain) <= maxContentWidth) {
+        if (item.kind === 'sep') {
           wrappedItems.push(item);
           continue;
         }
-        for (const part of wrapPlainText(item.plain, maxContentWidth)) {
-          wrappedItems.push({ kind: 'line', plain: part, colored: part });
+        const text = item.colored || item.plain || '';
+        if (visibleWidth(text) <= maxContentWidth) {
+          wrappedItems.push(item);
+          continue;
+        }
+        for (const part of wrapAnsiText(text, maxContentWidth)) {
+          wrappedItems.push({ kind: 'line', plain: stripAnsi(part), colored: part });
         }
       }
       items.length = 0;
@@ -617,7 +725,9 @@ export function createPreflight(options = {}) {
         if (item.kind === 'sep') continue;
         maxLen = Math.max(maxLen, visibleWidth(item.colored));
       }
-      const width = Math.max(68, maxLen + 6);
+      // Keep the classic 68-column box on normal terminals, shrink it to fit
+      // narrow ones instead of overflowing the viewport.
+      const width = Math.min(Math.max(4, columns - 2), Math.max(68, maxLen + 6));
       write(`\n${boxLines(items, width, depth)}\n\n`);
     },
 
