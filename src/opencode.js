@@ -1,7 +1,7 @@
 // src/opencode.js — local OpenCode discovery & auth reader.
 //
-// Zero-dependency. Every reader is defensive: a missing or malformed file is
-// simply "not found", never a crash. All functions accept injected
+// Zero-dependency. Every reader is defensive: malformed config files are
+// recorded for diagnostics instead of crashing. All functions accept injected
 // { homedir, env, platform } so tests can point discovery at mock files.
 
 import { randomUUID } from 'node:crypto';
