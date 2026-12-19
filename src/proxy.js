@@ -16,6 +16,7 @@ import {
   normalizeServedModel,
   readFavorites,
   readSessionModelAsync,
+  recordStatsAsync,
   rememberSessionModelAsync,
   resolveModelAliases,
   sanitizeQuotaDetail,
@@ -809,6 +810,7 @@ export function bridgeNonStreamIntoSse(openaiResp, requestedModel, writeEvent, r
     usage,
   });
   writeEvent('message_stop', { type: 'message_stop' });
+  return { usage, estimatedInput: tokenCount(openaiResp?.usage?.prompt_tokens) === undefined, estimatedOutput: tokenCount(openaiResp?.usage?.completion_tokens) === undefined };
 }
 
 // ---------------------------------------------------------------------------
@@ -1071,12 +1073,14 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
       }
       closeText();
 
+      const finalUsage = currentUsage();
       writeEvent('message_delta', {
         type: 'message_delta',
         delta: { stop_reason: mapFinishReason(finishReason, hadTools), stop_sequence: null },
-        usage: currentUsage(),
+        usage: finalUsage,
       });
       writeEvent('message_stop', { type: 'message_stop' });
+      return { usage: finalUsage, estimatedInput: tokenCount(usage?.prompt_tokens) === undefined, estimatedOutput: tokenCount(usage?.completion_tokens) === undefined };
     },
   };
 }
@@ -1167,8 +1171,8 @@ export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = 
   if (requireFinish && !complete) {
     return { complete: false, ...sink.finishPartial() };
   }
-  sink.finish();
-  return { complete: true, hadToolBlocks: false, nextIndex: null };
+  const fin = sink.finish();
+  return { complete: true, hadToolBlocks: false, nextIndex: null, ...fin };
 }
 
 // ---------------------------------------------------------------------------
@@ -2132,7 +2136,7 @@ async function attemptRoute({
       }
       return await recoverTruncatedStream({ res, body, route, opts, log, writeEvent, nextIndex: served.nextIndex, usage: served.usage });
     }
-    return { ok: true };
+    return { ok: true, usage: served?.usage, estimatedInput: served?.estimatedInput, estimatedOutput: served?.estimatedOutput };
   }
 
   const text = up.body ? await up.text().catch(() => '') : '';
@@ -2142,9 +2146,10 @@ async function attemptRoute({
     return { ok: false, status: 502, type: 'api_error', message: 'OpenBridge: upstream returned a non-JSON response' };
   }
   if (beforeResponse) await beforeResponse();
+  const anth = openaiToAnthropic(json, requestedModel);
   res.writeHead(200, JSON_HDR);
-  res.end(JSON.stringify(openaiToAnthropic(json, requestedModel)));
-  return { ok: true };
+  res.end(JSON.stringify(anth));
+  return { ok: true, usage: anth.usage, estimatedInput: tokenCount(json.usage?.prompt_tokens) === undefined, estimatedOutput: tokenCount(json.usage?.completion_tokens) === undefined };
 }
 
 /**
@@ -2272,16 +2277,18 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
       ],
       usage: {},
     };
+    let sseMeta = null;
     if (wantsStream) {
       res.writeHead(200, SSE_HDR);
-      bridgeNonStreamIntoSse(synth, requestedModel, writeEvent, body);
+      sseMeta = bridgeNonStreamIntoSse(synth, requestedModel, writeEvent, body);
       if (typeof writeEvent.drain === 'function') await writeEvent.drain();
       await endResponse(res);
     } else {
+      sseMeta = { usage: openaiToAnthropic(synth, requestedModel).usage };
       res.writeHead(200, JSON_HDR);
       res.end(JSON.stringify(openaiToAnthropic(synth, requestedModel)));
     }
-    return { ok: true };
+    return { ok: true, usage: sseMeta?.usage, estimatedInput: true, estimatedOutput: true };
   } catch (err) {
     const cause = err && err.cause;
     const causeText = cause ? ` (cause ${[err.causeCode || cause.code, cause.message].filter(Boolean).join(': ')})` : '';
@@ -2473,18 +2480,19 @@ async function writeLaneResponse({ res, up, requestBody, requestedModel, writeEv
       streamErr = err;
     }
     if (json && sanitizeThink) json = sanitizeOpenaiLike(json);
+    let meta = null;
     res.writeHead(200, SSE_HDR);
     if (streamErr) {
       writeSseError(writeEvent, `Upstream stream error: ${streamErr.message}`);
     } else if (json) {
-      bridgeNonStreamIntoSse(json, requestedModel, writeEvent, requestBody);
+      meta = bridgeNonStreamIntoSse(json, requestedModel, writeEvent, requestBody);
     } else {
       writeEvent('error', { type: 'error', error: { type: 'api_error', message: 'OpenBridge: background lane returned a non-JSON response' } });
       writeEvent('message_stop', { type: 'message_stop' });
     }
     await drain();
     await endResponse(res);
-    return { truncated: false };
+    return { truncated: false, ...meta };
   }
 
   if (wantsStream) {
@@ -2495,14 +2503,14 @@ async function writeLaneResponse({ res, up, requestBody, requestedModel, writeEv
         if (bridged.complete === false) return { truncated: true, nextIndex: bridged.nextIndex, usage: bridged.usage };
         await drain();
         await endResponse(res);
-        return { truncated: false };
+        return { truncated: false, usage: bridged.usage, estimatedInput: bridged.estimatedInput, estimatedOutput: bridged.estimatedOutput };
       }
       let json = safeParseJson(await up.text());
       if (json && sanitizeThink) json = sanitizeOpenaiLike(json);
-      if (json) bridgeNonStreamIntoSse(json, requestedModel, writeEvent, requestBody);
+      const meta = json ? bridgeNonStreamIntoSse(json, requestedModel, writeEvent, requestBody) : null;
       await drain();
       await endResponse(res);
-      return { truncated: false };
+      return { truncated: false, ...meta };
     } catch (err) {
       log(`[openbridge] free-lane stream bridge failed: ${err.message}`);
       writeEvent('error', { type: 'error', error: { type: 'api_error', message: `Upstream stream error: ${err.message}` } });
@@ -2527,9 +2535,10 @@ async function writeLaneResponse({ res, up, requestBody, requestedModel, writeEv
     sendAnthropicError(res, 502, 'api_error', 'OpenBridge: free lane returned a non-JSON response');
     return { truncated: false };
   }
+  const anth = openaiToAnthropic(json, requestedModel);
   res.writeHead(200, JSON_HDR);
-  res.end(JSON.stringify(openaiToAnthropic(json, requestedModel)));
-  return { truncated: false };
+  res.end(JSON.stringify(anth));
+  return { truncated: false, usage: anth.usage, estimatedInput: tokenCount(json.usage?.prompt_tokens) === undefined, estimatedOutput: tokenCount(json.usage?.completion_tokens) === undefined };
 }
 
 /** Wait for a response write to drain when backpressure is signaled. */
@@ -2772,6 +2781,7 @@ async function handleMessages(req, res, opts, log) {
   let current = route;
   let lastOutcome = null;
   let failedOver = false;
+  let failoverReason = null;
   let successfulRoutePersisted = false;
   const persistSuccessfulRoute = async () => {
     if (successfulRoutePersisted || !sessionId || !(failedOver || (storedSessionModel && !storedUsable && !opts.lockModel))) return;
@@ -2794,6 +2804,7 @@ async function handleMessages(req, res, opts, log) {
 
     log(`[openbridge] route: ${current.provider} -> ${current.modelId}`);
 
+    const attemptStart = Date.now();
     const outcome = await attemptRoute({
       res,
       body,
@@ -2808,6 +2819,9 @@ async function handleMessages(req, res, opts, log) {
       sessionId,
       beforeResponse: persistSuccessfulRoute,
     });
+    try {
+      opts.recordStat?.({ provider: current.provider, modelId: current.modelId, ok: Boolean(outcome?.ok), status: outcome?.ok ? 200 : (outcome?.status || 502), latencyMs: Date.now() - attemptStart, free: routeIsFreeOpencode(current.provider, current.modelId, provider), inputTokens: outcome?.usage?.input_tokens || 0, outputTokens: outcome?.usage?.output_tokens || 0, cacheReadTokens: outcome?.usage?.cache_read_input_tokens || 0, cacheWriteTokens: outcome?.usage?.cache_creation_input_tokens || 0, estimatedInput: Boolean(outcome?.estimatedInput), estimatedOutput: Boolean(outcome?.estimatedOutput), authFailure: Boolean(outcome?.authFailure), failover: attempt > 0, failoverReason: attempt > 0 ? failoverReason : null });
+    } catch { /* stats must never break request handling */ }
     if (outcome && outcome.ok) {
       // Heal a stale per-session pin (e.g. an old opencode-go haiku entry)
       // only after the failover route actually served the answer.
@@ -2833,6 +2847,7 @@ async function handleMessages(req, res, opts, log) {
       log,
     });
     if (!next) break;
+    failoverReason = `${current.provider}:${lastOutcome.status || 401}`;
     failedOver = true;
     current = next;
   }
@@ -3010,6 +3025,7 @@ export function startProxy(opts) {
     server: null,
     serverGeneration: 0,
     starting: null,
+    startingController: null,
     startingGeneration: 0,
     generation: 0,
     closed: false,
@@ -3035,7 +3051,9 @@ export function startProxy(opts) {
     // a concurrent request may already be starting its replacement, and that
     // startup must not be clobbered (nor invalidated) by this one.
     if (serveState.starting && serveState.startingGeneration <= cachedGeneration) {
+      try { serveState.startingController?.abort(); } catch { /* best effort */ }
       serveState.starting = null;
+      serveState.startingController = null;
       serveState.startingGeneration = 0;
     }
     closeServerQuietly(cached);
@@ -3049,12 +3067,15 @@ export function startProxy(opts) {
     if (serveState.server && serveState.server.exited) {
       serveState.server = null;
       serveState.starting = null;
+      serveState.startingController = null;
       serveState.startingGeneration = 0;
     }
     if (!serveState.starting) {
       const generation = ++serveState.generation;
+      const controller = new AbortController();
       serveState.startingGeneration = generation;
-      serveState.starting = startServerImpl({ binary: opts?.opencodeBinary, log })
+      serveState.startingController = controller;
+      serveState.starting = startServerImpl({ binary: opts?.opencodeBinary, signal: controller.signal, log })
         .then((server) => {
           // `proxy.close()` (or a newer invalidation) landed while the child was
           // starting: never cache or leak it, close it immediately.
@@ -3065,12 +3086,14 @@ export function startProxy(opts) {
           serveState.server = server;
           serveState.serverGeneration = generation;
           serveState.starting = null;
+          serveState.startingController = null;
           if (server && typeof server.onExit === 'function') {
             server.onExit(() => {
               if (serveState.server === server) {
                 serveState.server = null;
                 serveState.serverGeneration = 0;
                 serveState.starting = null;
+                serveState.startingController = null;
                 serveState.startingGeneration = 0;
               }
             });
@@ -3080,6 +3103,7 @@ export function startProxy(opts) {
         .catch((err) => {
           if (serveState.startingGeneration === generation) {
             serveState.starting = null;
+            serveState.startingController = null;
             serveState.startingGeneration = 0;
           }
           throw err;
@@ -3087,16 +3111,48 @@ export function startProxy(opts) {
     }
     return serveState.starting;
   });
-  const closeServe = () => {
+  const closeServe = async (waitMs = 500) => {
     serveState.closed = true;
     serveState.generation += 1;
     const server = serveState.server;
+    const pending = serveState.starting;
+    const controller = serveState.startingController;
     serveState.server = null;
-    // Keep a reference to the in-flight startup: its `.then` closes the child.
+    serveState.serverGeneration = 0;
     serveState.starting = null;
+    serveState.startingController = null;
     serveState.startingGeneration = 0;
     closeServerQuietly(server);
+    if (controller) {
+      try { controller.abort(); } catch { /* best effort */ }
+    }
+    if (pending) {
+      let timer;
+      await Promise.race([
+        pending.then((late) => closeServerQuietly(late), () => {}),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, waitMs);
+          if (typeof timer.unref === 'function') timer.unref();
+        }),
+      ]);
+      clearTimeout(timer);
+    }
   };
+
+  const statsEnabled = opts?.recordStats !== false && (!process.env.NODE_TEST_CONTEXT || Boolean(opts?.stateEnv) || opts?.recordStats === true);
+  const pendingStats = [];
+  let flushTimer = null, flushChain = Promise.resolve();
+  const flushStats = () => {
+    if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+    if (!pendingStats.length) return flushChain;
+    const batch = pendingStats.splice(0);
+    return (flushChain = flushChain.then(() => recordStatsAsync(batch, { env: opts?.stateEnv || process.env })).catch((e) => log(`[openbridge] stats write failed: ${e?.message || e}`)));
+  };
+  const recordStat = statsEnabled ? (ev) => {
+    pendingStats.push({ ...ev, ts: Date.now() });
+    if (pendingStats.length >= 20) flushStats();
+    else if (!flushTimer) { flushTimer = setTimeout(flushStats, 200); flushTimer.unref?.(); }
+  } : null;
 
   const sharedOpts = {
     providers,
@@ -3120,6 +3176,7 @@ export function startProxy(opts) {
     resumeMode: Boolean(opts?.resumeMode),
     lockModel: Boolean(opts?.lockModel),
     invalidProviders,
+    recordStat,
   };
 
   const server = http.createServer((req, res) => {
@@ -3140,6 +3197,7 @@ export function startProxy(opts) {
     sockets.add(s);
     s.on('close', () => sockets.delete(s));
   });
+  let closePromise = null;
 
   return new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -3156,8 +3214,14 @@ export function startProxy(opts) {
           quietState.on = Boolean(flag);
         },
         close: async () => {
-          closeServe();
-          await shutdown(server, sockets);
+          if (!closePromise) {
+            closePromise = (async () => {
+              await flushStats();
+              await closeServe();
+              await shutdown(server, sockets);
+            })();
+          }
+          return closePromise;
         },
       });
     });

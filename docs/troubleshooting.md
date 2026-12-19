@@ -177,6 +177,11 @@ keyless public lane.
   partial sentence into the TUI.
 - **`opencode serve` cannot start** — it needs the OpenCode binary that discovery
   already found. The error includes the underlying reason.
+- **Lingering `opencode` process after shutdown or timeout** — OpenBridge kills
+  the whole child tree: POSIX sends `SIGTERM` to the process group and escalates
+  to `SIGKILL` after a short grace period; Windows uses `taskkill /T /F` (with a
+  `child.kill` fallback). Pending serve starts are aborted and awaited for a
+  bounded time, so a late server is closed instead of left running.
 - **Offline catalog** — set `OPENBRIDGE_LIVE_CATALOG=0` to skip the live service
   catalog and use the offline fallback explicitly; the same fallback runs with a
   warning when the service is unreachable.

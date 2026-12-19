@@ -2098,7 +2098,13 @@ export async function runOpencodeModels({
   const exec = (args, ms) =>
     new Promise((resolve) => {
       let child;
-      const spawnOpts = { cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] };
+      const spawnOpts = {
+        cwd,
+        env,
+        windowsHide: true,
+        detached: platform !== 'win32',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      };
       try {
         child = spawnSafe(execPath, args, spawnOpts, {
           platform,
@@ -2119,11 +2125,7 @@ export async function runOpencodeModels({
         resolve(value);
       };
       const timer = setTimeout(() => {
-        try {
-          child.kill();
-        } catch {
-          /* already gone */
-        }
+        killProcessTree(child, platform);
         done({ ok: false, code: null, stdout, stderr, error: `opencode models timed out after ${ms}ms` });
       }, ms);
       if (timer.unref) timer.unref();
@@ -2514,8 +2516,12 @@ const SERVER_STDERR_TAIL_MAX = 4096;
  * tail for failure diagnostics. The returned object exposes `pid`, `exited`,
  * `exitCode`, `exitSignal`, `stderrTail`, `close()` and `onExit(fn)`.
  */
-export function startOpencodeServer({ binary, env = process.env, platform = process.platform, spawnImpl = null, timeoutMs = 30000, log = () => {} } = {}) {
+export function startOpencodeServer({ binary, env = process.env, platform = process.platform, spawnImpl = null, timeoutMs = 30000, signal = null, log = () => {} } = {}) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new OpenBridgeError('opencode serve startup aborted', { code: 'SERVER_ABORTED' }));
+      return;
+    }
     if (!binary) {
       reject(new OpenBridgeError('The opencode binary is required for the local server fallback.', { code: 'NO_OPENCODE_BINARY' }));
       return;
@@ -2526,7 +2532,7 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
       child = spawnSafe(
         exe,
         ['serve', '--hostname', '127.0.0.1', '--port', '0', '--print-logs'],
-        { env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+        { env, windowsHide: true, detached: platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] },
         { platform, env, ...(spawnImpl ? { spawnImpl } : {}) },
       );
     } catch (err) {
@@ -2537,6 +2543,8 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
     let buffer = '';
     let settled = false;
     let timer = null;
+    let onAbort = null;
+    let closeRequested = false;
     let stderrTail = '';
     const exitListeners = [];
     const server = {
@@ -2563,7 +2571,11 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
           if (idx >= 0) exitListeners.splice(idx, 1);
         };
       },
-      close: () => killProcessTree(child, platform),
+      close: () => {
+        if (closeRequested || server.exited) return;
+        closeRequested = true;
+        killProcessTree(child, platform);
+      },
     };
     const appendStderrTail = (text) => {
       if (!text) return;
@@ -2573,6 +2585,7 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
     const stopReading = () => {
       child.stdout?.removeListener('data', onStdout);
       child.stderr?.removeListener('data', onStderr);
+      if (onAbort && signal?.removeEventListener) signal.removeEventListener('abort', onAbort);
     };
     const fail = (err) => {
       if (settled) return;
@@ -2604,6 +2617,7 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
       if (!urlMatch || !pwMatch) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      if (onAbort && signal?.removeEventListener) signal.removeEventListener('abort', onAbort);
       buffer = '';
       server.url = urlMatch[1].replace(/\/+$/, '');
       server.password = pwMatch[1];
@@ -2646,19 +2660,75 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
       fail(new OpenBridgeError(`opencode serve did not report a URL within ${timeoutMs}ms`, { code: 'SERVER_TIMEOUT' }));
     }, timeoutMs);
     if (timer.unref) timer.unref();
+    if (signal) {
+      onAbort = () => {
+        killProcessTree(child, platform);
+        fail(new OpenBridgeError('opencode serve startup aborted', { code: 'SERVER_ABORTED' }));
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener?.('abort', onAbort, { once: true });
+    }
     log('[openbridge] started local opencode serve for the free-model fallback');
   });
 }
 
-function killProcessTree(child, platform) {
+export function killProcessTree(child, platform = process.platform, { graceMs = 1500, killImpl = process.kill, spawnImpl = null } = {}) {
   try {
-    if (!child || child.exitCode !== null) return;
+    if (!child || child.exitCode != null || child.signalCode != null) return;
+    const fallbackKill = (sig = 'SIGKILL') => {
+      try {
+        if (child.exitCode == null && child.signalCode == null) child.kill(sig);
+      } catch {
+        /* already gone */
+      }
+    };
     if (platform === 'win32') {
-      const killer = spawnSafe('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }, { platform });
-      killer?.on?.('error', () => {});
-    } else {
-      child.kill('SIGTERM');
+      if (!child.pid) {
+        fallbackKill('SIGKILL');
+        return;
+      }
+      let killer;
+      try {
+        killer = spawnSafe(
+          'taskkill',
+          ['/pid', String(child.pid), '/T', '/F'],
+          { stdio: 'ignore', windowsHide: true },
+          { platform, ...(spawnImpl ? { spawnImpl } : {}) },
+        );
+      } catch {
+        fallbackKill('SIGKILL');
+        return;
+      }
+      killer?.on?.('error', () => fallbackKill('SIGKILL'));
+      killer?.on?.('exit', (code) => {
+        if (code && code !== 0) fallbackKill('SIGKILL');
+      });
+      return;
     }
+
+    const sendGroupOrChild = (sig) => {
+      if (child.pid) {
+        try {
+          killImpl(-child.pid, sig);
+          return;
+        } catch {
+          /* not a process group leader or already gone */
+        }
+      }
+      fallbackKill(sig);
+    };
+    sendGroupOrChild('SIGTERM');
+    const escalate = setTimeout(() => {
+      if (child.exitCode != null || child.signalCode != null) return;
+      sendGroupOrChild('SIGKILL');
+    }, graceMs);
+    if (typeof escalate.unref === 'function') escalate.unref();
+    const cancel = () => clearTimeout(escalate);
+    child.once?.('exit', cancel);
+    child.once?.('close', cancel);
   } catch {
     /* best effort */
   }
@@ -3813,4 +3883,71 @@ export function readRememberedModel(opts = {}) {
   const raw = state && typeof state.lastModel === 'string' ? state.lastModel.trim() : '';
   const lastModel = raw ? stripModelIdPrefix(raw) : null;
   return lastModel ? { lastModel, updatedAt: state.updatedAt || null } : null;
+}
+
+const MAX_STATS_DAYS = 30, MAX_STATS_SAMPLES = 128;
+const num = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : 0);
+const pct = (s, p) => (s.length ? s[Math.min(s.length - 1, Math.floor((s.length - 1) * p))] : null);
+const blankCounters = () => ({ requests: 0, ok: 0, errors: 0, authFailures: 0, inputTokens: 0, outputTokens: 0, estimatedInputTokens: 0, estimatedOutputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, latencySum: 0, latencyCount: 0, latencyMin: null, latencyMax: null });
+const addLat = (t, minV, maxV, sum, cnt) => { t.latencySum += sum; t.latencyCount += cnt; if (Number.isFinite(minV)) t.latencyMin = t.latencyMin === null ? minV : Math.min(t.latencyMin, minV); if (Number.isFinite(maxV)) t.latencyMax = t.latencyMax === null ? maxV : Math.max(t.latencyMax, maxV); };
+const bumpEntry = (cur, ev, inp, out, cr, cw, estIn, estOut, ms) => {
+  const e = { ...blankCounters(), ...cur };
+  e.requests += 1; e[ev.ok ? 'ok' : 'errors'] += 1; if (ev.authFailure) e.authFailures += 1;
+  e.inputTokens += inp; e.outputTokens += out; e.cacheReadTokens += cr; e.cacheWriteTokens += cw;
+  if (estIn) e.estimatedInputTokens += inp; if (estOut) e.estimatedOutputTokens += out;
+  if (ms !== null) addLat(e, ms, ms, ms, 1);
+  return e;
+};
+
+function applyStatsEvents(state, events) {
+  const prev = state.stats && typeof state.stats === 'object' && !Array.isArray(state.stats) ? state.stats : {};
+  const buckets = prev.buckets && typeof prev.buckets === 'object' && !Array.isArray(prev.buckets) ? { ...prev.buckets } : {};
+  for (const ev of Array.isArray(events) ? events : [events]) {
+    if (!ev || typeof ev !== 'object') continue;
+    const day = new Date(ev.ts || Date.now()).toISOString().slice(0, 10), cur = buckets[day] && typeof buckets[day] === 'object' ? buckets[day] : {};
+    const inp = num(ev.inputTokens), out = num(ev.outputTokens), cr = num(ev.cacheReadTokens), cw = num(ev.cacheWriteTokens), estIn = ev.estimatedInput ?? ev.estimated, estOut = ev.estimatedOutput ?? ev.estimated;
+    const ms = Number.isFinite(ev.latencyMs) && ev.latencyMs >= 0 ? Math.round(ev.latencyMs) : null;
+    const b = { free: 0, paid: 0, failovers: 0, ...bumpEntry(cur, ev, inp, out, cr, cw, estIn, estOut, ms), failoverReasons: { ...(cur.failoverReasons || {}) }, latencySamples: Array.isArray(cur.latencySamples) ? [...cur.latencySamples] : [], byModel: { ...(cur.byModel || {}) } };
+    b[ev.free ? 'free' : 'paid'] += 1;
+    if (ev.failover) { b.failovers += 1; const r = String(ev.failoverReason || ev.status || 'auth'); b.failoverReasons[r] = num(b.failoverReasons[r]) + 1; }
+    if (ms !== null) b.latencySamples = [...b.latencySamples, ms].slice(-MAX_STATS_SAMPLES);
+    const provider = String(ev.provider || 'unknown'), modelId = String(ev.modelId || 'unknown');
+    b.byModel[`${provider}/${modelId}`] = { provider, modelId, free: Boolean(ev.free), ...bumpEntry(b.byModel[`${provider}/${modelId}`], ev, inp, out, cr, cw, estIn, estOut, ms) };
+    buckets[day] = b;
+  }
+  const pruned = {}; for (const d of Object.keys(buckets).sort().slice(-MAX_STATS_DAYS)) pruned[d] = buckets[d];
+  return { stats: { version: 1, updatedAt: new Date().toISOString(), buckets: pruned } };
+}
+
+export const recordStats = (events, opts = {}) => updateOpenbridgeState((state) => applyStatsEvents(state, events), opts);
+export const recordStatsAsync = (events, opts = {}) => updateOpenbridgeStateAsync((state) => applyStatsEvents(state, events), opts);
+export const resetStats = (opts = {}) => updateOpenbridgeState(() => ({ stats: { version: 1, updatedAt: new Date().toISOString(), buckets: {} } }), opts);
+
+export function parseSinceWindow(since, now = Date.now()) {
+  if (!since || since === 'all') return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(since)) return since;
+  const m = String(since).trim().match(/^(\d+)([hdw])$/i);
+  if (!m) throw Object.assign(new Error(`Invalid --since window "${since}" (expected e.g. 24h, 7d, 2w, YYYY-MM-DD, or all)`), { usageError: true });
+  return new Date(now - Number(m[1]) * { h: 3600e3, d: 86400e3, w: 7 * 86400e3 }[m[2].toLowerCase()]).toISOString().slice(0, 10);
+}
+
+export function readStats({ since = null, now = Date.now(), ...opts } = {}) {
+  const cutoff = parseSinceWindow(since, now), raw = readOpenbridgeState(opts)?.stats, samples = [], modelMap = new Map();
+  const agg = { ...blankCounters(), free: 0, paid: 0, failovers: 0 }, reasons = {};
+  const mergeSum = (dst, src) => { for (const f of Object.keys(blankCounters())) if (!f.startsWith('latency')) dst[f] += num(src[f]); addLat(dst, src.latencyMin, src.latencyMax, num(src.latencySum), num(src.latencyCount)); };
+  for (const [day, b] of Object.entries(raw && typeof raw.buckets === 'object' ? raw.buckets : {})) {
+    if (!b || (cutoff && day < cutoff)) continue;
+    mergeSum(agg, b); agg.free += num(b.free); agg.paid += num(b.paid); agg.failovers += num(b.failovers);
+    for (const [r, c] of Object.entries(b.failoverReasons || {})) reasons[r] = num(reasons[r]) + num(c);
+    if (Array.isArray(b.latencySamples)) samples.push(...b.latencySamples.filter(Number.isFinite));
+    for (const [k, m] of Object.entries(b.byModel || {})) { const cur = modelMap.get(k) || { provider: m.provider, modelId: m.modelId, free: Boolean(m.free), ...blankCounters() }; mergeSum(cur, m); modelMap.set(k, cur); }
+  }
+  samples.sort((a, b) => a - b);
+  const models = [...modelMap.values()].map((m) => ({ ...m, estimatedTokens: m.estimatedInputTokens + m.estimatedOutputTokens, avgLatencyMs: m.latencyCount ? Math.round(m.latencySum / m.latencyCount) : null })).sort((a, b) => b.requests - a.requests || a.provider.localeCompare(b.provider));
+  return { statePath: openbridgeStatePath(opts), since: since || 'all', updatedAt: raw?.updatedAt || null, retentionDays: MAX_STATS_DAYS, totals: { requests: agg.requests, ok: agg.ok, errors: agg.errors, free: agg.free, paid: agg.paid }, tokens: { input: agg.inputTokens, output: agg.outputTokens, estimatedInput: agg.estimatedInputTokens, estimatedOutput: agg.estimatedOutputTokens }, cache: { read: agg.cacheReadTokens, write: agg.cacheWriteTokens, hitRate: agg.inputTokens + agg.cacheReadTokens > 0 ? Number((agg.cacheReadTokens / (agg.inputTokens + agg.cacheReadTokens)).toFixed(4)) : 0 }, latency: { avgMs: agg.latencyCount ? Math.round(agg.latencySum / agg.latencyCount) : null, p50Ms: pct(samples, 0.5), p95Ms: pct(samples, 0.95), minMs: agg.latencyMin, maxMs: agg.latencyMax }, failover: { attempts: agg.failovers, authFailures: agg.authFailures, reasons }, models };
+}
+
+export function formatStats(s) {
+  const ms = (v) => (v == null ? '-' : `${v}ms`), reasons = Object.entries(s.failover.reasons).map(([k, v]) => `${k}:${v}`).join(', ');
+  return [`OpenBridge stats (since: ${s.since}, file: ${s.statePath})`, `Requests: ${s.totals.requests} (${s.totals.ok} ok, ${s.totals.errors} err) | free: ${s.totals.free}, paid: ${s.totals.paid}`, `Tokens:   in=${s.tokens.input} (est ${s.tokens.estimatedInput}), out=${s.tokens.output} (est ${s.tokens.estimatedOutput})`, `Cache:    read=${s.cache.read}, write=${s.cache.write} (hit rate ${(s.cache.hitRate * 100).toFixed(1)}%)`, `Latency:  avg=${ms(s.latency.avgMs)}, p50=${ms(s.latency.p50Ms)}, p95=${ms(s.latency.p95Ms)}, min=${ms(s.latency.minMs)}, max=${ms(s.latency.maxMs)}`, `Failover: attempts=${s.failover.attempts}, auth_failures=${s.failover.authFailures}${reasons ? ` (${reasons})` : ''}`, ...(s.models.length ? ['By provider/model:', ...s.models.map((m) => `  ${m.provider}/${m.modelId}${m.free ? ' [free]' : ''}: req=${m.requests} ok=${m.ok} err=${m.errors} in=${m.inputTokens} out=${m.outputTokens} avg=${ms(m.avgLatencyMs)}`)] : [])].join('\n') + '\n';
 }
