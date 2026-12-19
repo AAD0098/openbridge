@@ -17,7 +17,7 @@ import {
   writeFile as writeFileAsync,
 } from 'node:fs/promises';
 import { homedir as osHomedir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { resolveExecutablePath, spawnSafe, spawnSyncSafe } from './spawn.js';
 import { VERSION as PACKAGE_VERSION } from './version.js';
 
@@ -133,6 +133,24 @@ function firstEnv(env, names) {
 }
 
 /**
+ * Like firstEnv, but a relative value is resolved against the given home
+ * directory rather than the process cwd, so the result is the same no matter
+ * where openbridge is launched from.
+ */
+function absoluteEnv(env, names, homedir) {
+  const v = firstEnv(env, names);
+  return v === undefined ? undefined : resolve(homedir, v);
+}
+
+/**
+ * The user's home directory, shared by doctor, list and launch so they all
+ * agree. HOME wins over USERPROFILE (Windows), then the OS-reported home.
+ */
+export function resolveHomedir(env = process.env) {
+  return firstEnv(env, ['HOME', 'USERPROFILE']) || osHomedir();
+}
+
+/**
  * Base URL for a provider whose endpoint can be overridden from the
  * environment, or null when the provider has no such override. This is the
  * single resolution chain shared by discovery (`providerConnection`) and
@@ -153,7 +171,7 @@ function envBaseUrlFor(pid, env) {
  * OpenCode respects XDG_*_HOME; on macOS/Windows it also uses the platform
  * app-data locations, and `~/.opencode` is supported as a legacy fallback.
  */
-export function candidateDirs({ homedir = osHomedir(), env = process.env, platform = process.platform } = {}) {
+export function candidateDirs({ env = process.env, homedir = resolveHomedir(env), platform = process.platform } = {}) {
   const config = [];
   const data = [];
   const cache = [];
@@ -164,10 +182,11 @@ export function candidateDirs({ homedir = osHomedir(), env = process.env, platfo
   const win = platform === 'win32';
   const mac = platform === 'darwin';
 
-  // Explicit env overrides always win.
-  add(config, firstEnv(env, ['XDG_CONFIG_HOME']));
-  add(data, firstEnv(env, ['XDG_DATA_HOME']));
-  add(cache, firstEnv(env, ['XDG_CACHE_HOME']));
+  // Explicit env overrides always win. Relative XDG values resolve against the
+  // home directory so the result does not depend on the process cwd.
+  add(config, absoluteEnv(env, ['XDG_CONFIG_HOME'], homedir));
+  add(data, absoluteEnv(env, ['XDG_DATA_HOME'], homedir));
+  add(cache, absoluteEnv(env, ['XDG_CACHE_HOME'], homedir));
   add(data, firstEnv(env, ['OPENCODE_HOME'])); // opencode "data root" style override
 
   const appData = firstEnv(env, win ? ['APPDATA'] : []);
@@ -196,7 +215,7 @@ export function candidateDirs({ homedir = osHomedir(), env = process.env, platfo
 }
 
 /** Candidate paths for the running OpenCode service descriptor (`service.json`). */
-export function opencodeServiceStatePaths({ homedir = osHomedir(), env = process.env, platform = process.platform } = {}) {
+export function opencodeServiceStatePaths({ env = process.env, homedir = resolveHomedir(env), platform = process.platform } = {}) {
   const paths = [];
   const add = (p) => {
     if (p && !paths.includes(p)) paths.push(p);
@@ -204,7 +223,8 @@ export function opencodeServiceStatePaths({ homedir = osHomedir(), env = process
   add(firstEnv(env, ['OPENCODE_SERVICE_JSON']));
   const stateDir = firstEnv(env, ['OPENCODE_STATE_DIR']);
   if (stateDir) add(join(stateDir, 'service.json'));
-  add(firstEnv(env, ['XDG_STATE_HOME']) && join(firstEnv(env, ['XDG_STATE_HOME']), 'opencode', 'service.json'));
+  const xdgState = absoluteEnv(env, ['XDG_STATE_HOME'], homedir);
+  if (xdgState) add(join(xdgState, 'opencode', 'service.json'));
   if (platform === 'win32') {
     const localAppData = firstEnv(env, ['LOCALAPPDATA']);
     const appData = firstEnv(env, ['APPDATA']);
@@ -524,6 +544,7 @@ export function mergeDiscoveryAuth(discovery, extraAuth, source = 'service') {
 }
 
 export function findOpenCode({ homedir, env = process.env, platform = process.platform, cwd = process.cwd(), loadSqlite } = {}) {
+  homedir ??= resolveHomedir(env);
   const dirs = candidateDirs({ homedir, env, platform });
 
   const authPath =
@@ -1310,6 +1331,7 @@ export function findOpenCodeBinary({ env = process.env, platform = process.platf
  * as a diagnostic for the installation guide.
  */
 export function detectInstallation({ homedir, env = process.env, platform = process.platform, loadSqlite } = {}) {
+  homedir ??= resolveHomedir(env);
   const binary = findOpenCodeBinary({ env, platform });
   const discovery = findOpenCode({ homedir, env, platform, ...(loadSqlite ? { loadSqlite } : {}) });
   const dirsFound = [...discovery.dirs.data, ...discovery.dirs.config].some((d) => existsSync(d));
@@ -3917,9 +3939,9 @@ export const MAX_REMEMBERED_SESSIONS = 100;
 const STATE_SERVED_PREFIX = 'claude-code/';
 
 /** Path of openbridge's own state file (respects XDG_CACHE_HOME). */
-export function openbridgeStatePath({ homedir = osHomedir(), env = process.env } = {}) {
+export function openbridgeStatePath({ env = process.env, homedir = resolveHomedir(env) } = {}) {
   // Exactly ~/.cache/openbridge/state.json, overridable with XDG_CACHE_HOME.
-  const base = firstEnv(env, ['XDG_CACHE_HOME']) || join(homedir, '.cache');
+  const base = absoluteEnv(env, ['XDG_CACHE_HOME'], homedir) || join(homedir, '.cache');
   return join(base, 'openbridge', 'state.json');
 }
 
