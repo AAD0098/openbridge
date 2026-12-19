@@ -275,27 +275,41 @@ const createVerboseLog = (verbose) => (m) => {
 
 const syncTimeoutFromEnv = (env = process.env) => Number(env.OPENBRIDGE_SYNC_TIMEOUT_MS) || undefined;
 
-async function hydrateDiscoveryWithLiveCatalog(install, { refresh = false, log = () => {}, warn = null } = {}) {
-  const enabled = process.env.OPENBRIDGE_LIVE_CATALOG !== '0';
+async function hydrateDiscoveryWithLiveCatalog(install, { env = process.env, refresh = false, log = () => {}, warn = null, homedir = undefined, timeoutMs = undefined } = {}) {
+  const disabled = env.OPENBRIDGE_LIVE_CATALOG === '0';
+  const offline = env.OPENBRIDGE_OFFLINE === '1';
+  const enabled = !disabled && !offline;
   const catalog = enabled
     ? await fetchOpencodeServiceCatalog({
         discovery: install.discovery,
         binary: install.binary,
+        env,
+        ...(homedir ? { homedir } : {}),
+        ...(timeoutMs ? { timeoutMs } : {}),
         forceRefresh: Boolean(refresh),
-        allowSpawn: process.env.OPENBRIDGE_OFFLINE !== '1',
+        allowSpawn: !offline,
         log,
       })
-    : { ok: false, reason: 'disabled', models: [], providers: [], providerById: {}, credentials: {} };
+    : { ok: false, reason: disabled ? 'disabled' : 'offline', models: [], providers: [], providerById: {}, credentials: {} };
   if (catalog.ok) {
     const discovery = mergeDiscoveryAuth(install.discovery, catalog.credentials, 'service');
     discovery.liveCatalog = catalog;
     install.discovery = discovery;
-  } else if (enabled && process.env.OPENBRIDGE_OFFLINE !== '1') {
+  } else if (enabled) {
     const msg = `[openbridge] live OpenCode catalog unavailable (${catalog.reason || 'offline'}); using fallback catalog`;
     if (warn) warn(msg);
     else log(msg);
   }
   return catalog;
+}
+
+/** Short, human-readable live-catalog status appended to doctor provider details. */
+function liveCatalogStatus(catalog, env = process.env) {
+  if (env.OPENBRIDGE_LIVE_CATALOG === '0') return 'live catalog disabled';
+  if (env.OPENBRIDGE_OFFLINE === '1') return 'offline';
+  if (catalog && catalog.ok) return 'live catalog ok';
+  const reason = (catalog && (catalog.reason || catalog.error)) || 'unavailable';
+  return `live catalog unavailable (${reason})`;
 }
 
 async function doFavorites([rawAction = 'list', target] = [], flags = {}) {
@@ -406,6 +420,12 @@ export async function runDoctor({ env = process.env, probe = false, loadSqlite }
   else if (!install.binary) add('opencode', 'OpenCode', 'WARN', `config found without binary on PATH${ocNote}`, 'Install `opencode` on PATH so serve-backed providers work.');
   else add('opencode', 'OpenCode', 'PASS', `${install.binary}${ocVer ? ` (${ocVer})` : ''}${ocNote}`);
 
+  // Match --list/launch precedence: the live OpenCode service catalog is
+  // authoritative for credentials and providers when it is available. Doctor
+  // stays read-only (no refresh) and bounded by the catalog's own timeouts.
+  const liveCatalog = await hydrateDiscoveryWithLiveCatalog(install, { env, homedir, log: () => {} });
+  const liveStatus = liveCatalogStatus(liveCatalog, env);
+
   const claudeExec = findClaudeExecutable({ env });
   const claudeVer = claudeExec ? detectClaudeVersion({ execPath: claudeExec, env }) : null;
   const redactedEnv = Object.fromEntries(DOCTOR_ENV_KEYS.filter((k) => env[k] && String(env[k]).trim()).map((k) => [k, redactEnvValue(k, String(env[k]).trim())]));
@@ -424,13 +444,13 @@ export async function runDoctor({ env = process.env, probe = false, loadSqlite }
   if (authCorrupt || !connected.length) {
     const detail = authCorrupt ? `corrupt auth.json at ${install.discovery.authPath}` : dbCorrupt ? `failed to parse opencode.db at ${install.discovery.dbPath}${install.discovery.dbAuthError ? ` (${install.discovery.dbAuthError})` : ''}` : dbUnavailable ? `0 connected providers (opencode.db at ${install.discovery.dbPath} requires node:sqlite on Node >=22.5.0)` : '0 connected providers';
     const hint = authCorrupt ? `Fix invalid JSON in ${install.discovery.authPath}.` : dbCorrupt ? 'Repair or re-authenticate opencode.db (`opencode auth login`), or export OPENBRIDGE_ZEN_API_KEY.' : dbUnavailable ? 'Upgrade Node.js to >=22.5.0 to read opencode.db offline, start the live OpenCode service, or export OPENBRIDGE_ZEN_API_KEY.' : 'Run `opencode auth login` or export OPENBRIDGE_ZEN_API_KEY.';
-    add('providers', 'Providers & credentials', 'FAIL', detail, hint);
+    add('providers', 'Providers & credentials', 'FAIL', `${detail}; ${liveStatus}`, hint);
   } else if (badCreds.length || connected.every((p) => !p.routable) || probeFails.length || dbCorrupt) {
     const why = badCreds.length ? `invalid credentials (${badCreds.map((p) => p.id).join(', ')})` : probeFails.length ? `probe failed for ${probeFails.map((s) => s.provider).join(', ')}` : dbCorrupt ? `failed to parse opencode.db at ${install.discovery.dbPath}${install.discovery.dbAuthError ? ` (${install.discovery.dbAuthError})` : ''}` : 'no routable providers';
     const hint = probeFails.length ? 'Check network access or credentials for failing providers.' : dbCorrupt ? 'Repair or re-authenticate opencode.db (`opencode auth login`).' : 'Verify provider credentials in auth.json or env.';
-    add('providers', 'Providers & credentials', 'WARN', `${connected.length} connected (${connected.map((p) => p.id).join(', ')}); ${why}`, hint);
+    add('providers', 'Providers & credentials', 'WARN', `${connected.length} connected (${connected.map((p) => p.id).join(', ')}); ${why}; ${liveStatus}`, hint);
   } else {
-    add('providers', 'Providers & credentials', 'PASS', `${connected.length} connected (${connected.map((p) => p.id).join(', ')})${probeSummary ? `; probed ${probeSummary.map((s) => `${s.provider}:${s.count}`).join(', ')}` : ''}`);
+    add('providers', 'Providers & credentials', 'PASS', `${connected.length} connected (${connected.map((p) => p.id).join(', ')})${probeSummary ? `; probed ${probeSummary.map((s) => `${s.provider}:${s.count}`).join(', ')}` : ''}; ${liveStatus}`);
   }
 
   const stateFile = openbridgeStatePath({ homedir, env }), stateDir = dirname(stateFile), lockFile = `${stateFile}.lock`;
