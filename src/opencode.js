@@ -2934,8 +2934,35 @@ const CLAUDE_CONTROL_BLOCK_RE = new RegExp(
 );
 const CLAUDE_CONTROL_TAG_ONLY_RE = new RegExp(`</?(?:${CLAUDE_CONTROL_TAGS.join('|')})\\b[^>]*>`, 'gi');
 const SERVE_BRIDGE_PROMPT =
-  'You are a helpful coding assistant. Reply directly to the user request in plain text without calling tools.';
-const SERVE_PROMPT_MAX_CHARS = 8000;
+  'You are a helpful coding assistant answering through OpenBridge, the gateway between Claude Code and OpenCode. Follow the conversation history and the latest user request.';
+const SERVE_TEXT_ONLY_PROMPT =
+  'No client tools are available for this request. Reply directly in plain text and do not call any OpenCode built-in tools.';
+const DEFAULT_SERVE_PROMPT_MAX_CHARS = 64000;
+const SERVE_TOOL_CALL_OPEN = '<openbridge_tool_call>';
+const SERVE_TOOL_CALL_CLOSE = '</openbridge_tool_call>';
+
+/** Resolve the serve prompt character budget (env override, bounded). */
+function servePromptMaxChars(options = {}) {
+  const raw =
+    options && Number.isFinite(options.maxChars)
+      ? options.maxChars
+      : process.env.OPENBRIDGE_SERVE_PROMPT_MAX_CHARS;
+  const n = Number(raw);
+  if (Number.isFinite(n) && n >= 512) return Math.min(240000, Math.floor(n));
+  return DEFAULT_SERVE_PROMPT_MAX_CHARS;
+}
+
+/** Keep the beginning and end of an oversized block with an explicit marker. */
+function truncateMiddle(text, maxChars) {
+  const value = String(text || '');
+  if (!maxChars || value.length <= maxChars) return value;
+  const marker = '\n[...truncated...]\n';
+  if (maxChars <= marker.length + 2) return value.slice(0, Math.max(0, maxChars));
+  const remaining = maxChars - marker.length;
+  const head = Math.ceil(remaining * 0.65);
+  const tail = remaining - head;
+  return value.slice(0, head) + marker + (tail > 0 ? value.slice(-tail) : '');
+}
 
 /** Remove Claude Code local-command/control blocks from one text fragment. */
 function stripClaudeControlBlocks(text) {
@@ -2943,34 +2970,272 @@ function stripClaudeControlBlocks(text) {
   return text.replace(CLAUDE_CONTROL_BLOCK_RE, '').replace(CLAUDE_CONTROL_TAG_ONLY_RE, '').trim();
 }
 
-/**
- * Flatten an Anthropic messages payload into the bounded plain-text prompt
- * OpenCode needs. Claude Code can merge a previous task block, local-command
- * metadata, tool results, and the actual follow-up into one user message, so
- * only the trailing visible text block is the real prompt. Tool results are
- * intentionally dropped rather than sent as a literal "[tool result]", and
- * the huge Claude Code system prompt is replaced with a short bridge prompt.
- */
-export function anthropicPromptText(body) {
-  const messages = Array.isArray(body?.messages) ? body.messages : [];
-  const lastUser = [...messages].reverse().find((m) => m?.role === 'user');
-  let userText = '';
-  if (typeof lastUser?.content === 'string') {
-    userText = stripClaudeControlBlocks(lastUser.content);
-  } else if (Array.isArray(lastUser?.content)) {
-    const textBlocks = lastUser.content
-      .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
-      .map((b) => stripClaudeControlBlocks(b.text))
-      .filter(Boolean);
-    userText = textBlocks.length ? textBlocks[textBlocks.length - 1] : '';
+/** Extract visible system text from an Anthropic system field. */
+function anthropicSystemText(system) {
+  if (typeof system === 'string') return system.trim();
+  if (!Array.isArray(system)) return '';
+  return system
+    .map((block) => {
+      if (typeof block === 'string') return block;
+      if (block && typeof block.text === 'string') return block.text;
+      return '';
+    })
+    .filter((part) => part && part.trim())
+    .join('\n\n')
+    .trim();
+}
+
+/** Client tools that can be advertised to the serve-lane model for this request. */
+function serveEnabledTools(body) {
+  const tools = Array.isArray(body?.tools)
+    ? body.tools.filter((t) => t && typeof t.name === 'string' && t.name.trim())
+    : [];
+  if (!tools.length) return [];
+  const choice = body?.tool_choice;
+  if (choice === 'none' || (choice && typeof choice === 'object' && choice.type === 'none')) return [];
+  return tools.map((t) => ({
+    name: t.name.trim(),
+    description: typeof t.description === 'string' ? t.description : '',
+    input_schema:
+      t.input_schema && typeof t.input_schema === 'object' && !Array.isArray(t.input_schema)
+        ? t.input_schema
+        : { type: 'object', properties: {} },
+  }));
+}
+
+/** JSON description of available tools, shrinking descriptions to fit the budget. */
+function serializeServeToolsForPrompt(tools, maxChars) {
+  for (const descriptionLimit of [600, 240, 100, 0]) {
+    const listed = tools.map((t) => {
+      const entry = { name: t.name };
+      if (descriptionLimit > 0 && t.description) {
+        entry.description =
+          t.description.length > descriptionLimit
+            ? `${t.description.slice(0, descriptionLimit)}…`
+            : t.description;
+      }
+      entry.input_schema = t.input_schema;
+      return entry;
+    });
+    const text = JSON.stringify(listed);
+    if (text.length <= maxChars) return text;
   }
-  if (userText.length > SERVE_PROMPT_MAX_CHARS) userText = userText.slice(0, SERVE_PROMPT_MAX_CHARS);
-  const hasSystem =
-    (typeof body?.system === 'string' && body.system.trim().length > 0) ||
-    (Array.isArray(body?.system) && body.system.some((b) => b && b.type === 'text' && typeof b.text === 'string' && b.text.trim()));
-  let prompt = [hasSystem ? SERVE_BRIDGE_PROMPT : '', userText].filter(Boolean).join('\n\n').trim();
-  if (!prompt) prompt = hasSystem ? SERVE_BRIDGE_PROMPT : 'Please continue.';
-  return prompt.length > SERVE_PROMPT_MAX_CHARS ? prompt.slice(0, SERVE_PROMPT_MAX_CHARS) : prompt;
+  return JSON.stringify(tools.map((t) => ({ name: t.name, input_schema: t.input_schema })));
+}
+
+/** Instructions that let the model call Claude Code's tools via tagged JSON. */
+function serveToolSection(tools, toolChoice, maxChars) {
+  let choiceNote = '';
+  if (toolChoice === 'any' || toolChoice === 'required' || (toolChoice && typeof toolChoice === 'object' && toolChoice.type === 'any')) {
+    choiceNote = 'You must call at least one tool before finishing.';
+  } else if (toolChoice && typeof toolChoice === 'object' && toolChoice.type === 'tool' && toolChoice.name) {
+    choiceNote = `You must call the tool named "${toolChoice.name}".`;
+  } else if (toolChoice && typeof toolChoice === 'object' && toolChoice.type === 'auto') {
+    choiceNote = 'Use a tool when it helps answer the request; otherwise answer directly.';
+  }
+  const intro = [
+    '## Client tools (Claude Code)',
+    'You can call the Claude Code tools listed below. To call a tool, end your reply with one tag per call using exactly this format:',
+    `${SERVE_TOOL_CALL_OPEN}{"name":"TOOL_NAME","input":{...}}${SERVE_TOOL_CALL_CLOSE}`,
+    'The client executes the tool and sends the result back in the next user turn. Do not invent tool results, do not execute shell commands yourself, and do not call OpenCode built-in tools.',
+    choiceNote,
+    'Available tools (JSON):',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const remaining = Math.max(256, maxChars - intro.length - 2);
+  return `${intro}\n${serializeServeToolsForPrompt(tools, remaining)}`;
+}
+
+/** Text content of a tool_result block (text blocks and image placeholders). */
+function serveToolResultText(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && part.type === 'text' && typeof part.text === 'string') return part.text;
+        if (part && part.type === 'image') return '[image attachment omitted]';
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  if (content && typeof content === 'object') {
+    try {
+      return JSON.stringify(content);
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+/** Serialize one Anthropic message into one transcript entry. */
+function serveTranscriptEntry(msg) {
+  const role = msg?.role === 'assistant' ? 'assistant' : 'user';
+  const parts = [];
+  const addText = (raw) => {
+    const text = role === 'user' ? stripClaudeControlBlocks(raw) : String(raw || '').trim();
+    if (text) parts.push(text);
+  };
+  if (typeof msg?.content === 'string') {
+    addText(msg.content);
+  } else if (Array.isArray(msg?.content)) {
+    for (const block of msg.content) {
+      if (!block || typeof block !== 'object') continue;
+      if (block.type === 'text') {
+        if (typeof block.text === 'string') addText(block.text);
+      } else if (block.type === 'image') {
+        parts.push('[image attachment omitted]');
+      } else if (block.type === 'tool_use') {
+        const name = typeof block.name === 'string' && block.name ? block.name : 'unknown_tool';
+        let input = '{}';
+        try {
+          input = JSON.stringify(block.input ?? {});
+        } catch {
+          /* keep empty object */
+        }
+        const id = typeof block.id === 'string' && block.id ? ` (${block.id})` : '';
+        parts.push(`[Assistant called tool ${name}${id}]\n${input}`);
+      } else if (block.type === 'tool_result') {
+        const id = typeof block.tool_use_id === 'string' && block.tool_use_id ? ` (${block.tool_use_id})` : '';
+        const error = block.is_error ? ' error' : '';
+        const result = serveToolResultText(block.content).trim();
+        parts.push(`[Tool result${id}${error}]\n${result || '(empty)'}`);
+      }
+    }
+  }
+  if (!parts.length) return '';
+  const label = role === 'assistant' ? 'Assistant' : 'User';
+  return `${label}:\n${parts.join('\n')}`;
+}
+
+/** Keep the newest transcript entries and fit inside maxChars. */
+function fitServePrompt(header, entries, maxChars) {
+  const sep = '\n\n';
+  const cleanHeader = header ? String(header).trim() : '';
+  const cleanEntries = entries.filter(Boolean);
+  if (!cleanHeader && cleanEntries.length === 1) {
+    const single = cleanEntries[0];
+    return single.length > maxChars ? single.slice(0, maxChars) : single;
+  }
+  const headerBlock = cleanHeader;
+  const headerCost = headerBlock ? headerBlock.length + sep.length : 0;
+  if (headerCost >= maxChars) return headerBlock.slice(0, maxChars);
+  const available = maxChars - headerCost;
+  const kept = [];
+  let used = 0;
+  for (let i = cleanEntries.length - 1; i >= 0; i -= 1) {
+    const entry = cleanEntries[i];
+    const cost = entry.length + (kept.length ? sep.length : 0);
+    if (used + cost <= available) {
+      kept.unshift(entry);
+      used += cost;
+      continue;
+    }
+    if (!kept.length) {
+      const room = Math.max(0, available);
+      if (room > 1) kept.unshift(entry.length > room ? `${entry.slice(0, room - 1)}…` : entry);
+      used = room;
+    }
+    break;
+  }
+  const omitted = kept.length < cleanEntries.length ? '[...earlier conversation omitted to fit the context budget...]' : '';
+  const body = [omitted, ...kept].filter(Boolean).join(sep);
+  let prompt = [headerBlock, body].filter(Boolean).join(sep).trim();
+  if (prompt.length > maxChars) prompt = prompt.slice(0, maxChars);
+  if (!prompt) prompt = 'Please continue.';
+  return prompt;
+}
+
+/**
+ * Flatten an Anthropic messages payload into the bounded plain-text prompt the
+ * local `opencode serve` session API accepts. Full multi-turn history
+ * (user/assistant text plus tool calls and tool results) is preserved in order,
+ * Claude Code local-command/control blocks are stripped, the system prompt is
+ * included in a bounded form, and client tools are advertised with a tagged
+ * JSON tool-call protocol. When the budget is exceeded, older turns are dropped
+ * first and the newest turn is always retained.
+ */
+export function anthropicPromptText(body, options = {}) {
+  const maxChars = servePromptMaxChars(options);
+  const messages = Array.isArray(body?.messages) ? body.messages : [];
+  const systemText = anthropicSystemText(body?.system);
+  const tools = serveEnabledTools(body);
+  const entries = messages.map(serveTranscriptEntry).filter(Boolean);
+
+  // Simple one-turn, no-system, no-tools request: keep the plain prompt.
+  if (!systemText && !tools.length && entries.length <= 1) {
+    const single = entries[0] ? entries[0].replace(/^User:\n/, '') : '';
+    return fitServePrompt('', single ? [single] : [], maxChars);
+  }
+
+  const systemCap = Math.min(12000, Math.max(256, Math.floor(maxChars * 0.2)));
+  const toolsCap = Math.min(36000, Math.max(512, Math.floor(maxChars * 0.55)));
+  const headerParts = [SERVE_BRIDGE_PROMPT];
+  if (systemText) {
+    headerParts.push(`## System instructions (from Claude Code)\n${truncateMiddle(systemText, systemCap)}`);
+  }
+  if (tools.length) {
+    headerParts.push(serveToolSection(tools, body?.tool_choice, toolsCap));
+  } else {
+    headerParts.push(SERVE_TEXT_ONLY_PROMPT);
+  }
+  const historyLabel = '## Conversation history';
+  const header = `${headerParts.join('\n\n')}\n\n${historyLabel}`;
+  const prompt = fitServePrompt(header, entries, maxChars);
+  return prompt.trim() || 'Please continue.';
+}
+
+/**
+ * Parse `<openbridge_tool_call>{"name":...,"input":...}</openbridge_tool_call>`
+ * tags emitted by a serve-lane model into Anthropic-shaped tool calls. Unknown
+ * or malformed calls are ignored; tags are stripped from the visible text when
+ * at least one valid call was extracted.
+ */
+export function parseServeToolCalls(text, tools = []) {
+  const raw = typeof text === 'string' ? text : '';
+  const list = Array.isArray(tools) ? tools : [];
+  const allowed = new Set(
+    list
+      .map((t) => (typeof t === 'string' ? t : t && typeof t.name === 'string' ? t.name.trim() : ''))
+      .filter(Boolean),
+  );
+  if (!allowed.size || !raw.includes(SERVE_TOOL_CALL_OPEN)) {
+    return { text: raw.trim(), toolCalls: [] };
+  }
+  const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`${escapeRe(SERVE_TOOL_CALL_OPEN)}([\\s\\S]*?)${escapeRe(SERVE_TOOL_CALL_CLOSE)}`, 'g');
+  const matches = [...raw.matchAll(re)];
+  if (!matches.length) return { text: raw.trim(), toolCalls: [] };
+  const toolCalls = [];
+  for (const match of matches) {
+    let payload = String(match[1] || '').trim();
+    payload = payload.replace(/^\s*```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '');
+    let parsed;
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+    const name = typeof parsed.name === 'string' ? parsed.name.trim() : '';
+    if (!name || !allowed.has(name)) continue;
+    let input = parsed.input ?? parsed.arguments ?? {};
+    if (typeof input === 'string') {
+      try {
+        input = JSON.parse(input);
+      } catch {
+        input = {};
+      }
+    }
+    if (!input || typeof input !== 'object' || Array.isArray(input)) input = {};
+    toolCalls.push({ id: `toolu_${randomUUID().replace(/-/g, '').slice(0, 24)}`, name, input });
+  }
+  if (!toolCalls.length) return { text: raw.trim(), toolCalls: [] };
+  const visible = raw.replace(re, '').trim();
+  return { text: visible, toolCalls };
 }
 
 /** Flatten an opencode serve message item into its text parts. */
@@ -3232,6 +3497,7 @@ export async function serveChat({
   if (!server || !server.url) throw new OpenBridgeError('opencode serve is not running', { code: 'SERVER_UNAVAILABLE' });
   const headers = serveHeaders(server.password);
   const base = server.url;
+  const allowedTools = serveEnabledTools(body);
 
   const describeCause = (err) => {
     const cause = err && err.cause;
@@ -3514,8 +3780,13 @@ export async function serveChat({
             ...(detail.retryAfter !== undefined ? { retryAfter: detail.retryAfter } : {}),
           });
         }
-        // Run finished: answer with the newest assistant text, or fail fast
-        // instead of burning the whole deadline on a genuinely empty answer.
+        // Run finished: answer with the newest assistant text (or the tool
+        // calls encoded in it), or fail fast instead of burning the whole
+        // deadline on a genuinely empty answer.
+        const served = parseServeToolCalls(textOut || '', allowedTools);
+        if (served.toolCalls.length) {
+          return { text: served.text, modelId: modelIdFrom(ordered, modelId), sessionId, toolCalls: served.toolCalls };
+        }
         if (textOut === null || textOut === '') {
           throw new OpenBridgeError('opencode serve finished the run without any assistant text', {
             code: 'SERVE_EMPTY_ANSWER',
@@ -3538,6 +3809,10 @@ export async function serveChat({
           if (key !== stableCompleteKey) {
             stableCompleteKey = key;
             continue;
+          }
+          const served = parseServeToolCalls(finalText, allowedTools);
+          if (served.toolCalls.length) {
+            return { text: served.text, modelId: modelIdFrom(ordered, modelId), sessionId, toolCalls: served.toolCalls };
           }
           return { text: finalText, modelId: modelIdFrom(ordered, modelId), sessionId };
         }

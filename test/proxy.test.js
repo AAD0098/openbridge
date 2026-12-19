@@ -37,6 +37,7 @@ import {
   modelProtocolFromPackage,
   noProvidersGuide,
   parseOpencodeModelsOutput,
+  parseServeToolCalls,
   readFavorites,
   readJsoncFile,
   readOpenbridgeState,
@@ -4490,6 +4491,90 @@ test('truncated foreground stream recovers through opencode serve before surfaci
   assert.equal(secondEvents.at(-1).event, 'message_stop');
 });
 
+test('truncated foreground stream recovery forwards serve-lane tool calls as tool_use', async (t) => {
+  const realFetch = globalThis.fetch;
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    if (u.host !== 'serve.test') return realFetch(url, init);
+    const method = init.method || 'GET';
+    if (u.pathname === '/api/session' && method === 'POST') return jsonReply({ data: { id: 'ses_rec_tool' } });
+    if (u.pathname.endsWith('/model') || u.pathname.endsWith('/prompt')) return jsonReply({ data: {} });
+    if (u.pathname.endsWith('/permission') && method === 'GET') return jsonReply({ data: [] });
+    if (u.pathname.endsWith('/message') && method === 'GET') {
+      return jsonReply({
+        data: [
+          { type: 'idle', outcome: 'succeeded', time: { created: 20 } },
+          {
+            type: 'assistant',
+            model: { id: 'muse-ember-1.1-free', providerID: 'zenmock' },
+            time: { created: 10, completed: 11 },
+            finish: 'stop',
+            content: [
+              {
+                type: 'text',
+                text: '<openbridge_tool_call>{"name":"Read","input":{"file_path":"package.json"}}</openbridge_tool_call>',
+              },
+            ],
+          },
+        ],
+      });
+    }
+    if (method === 'DELETE') return jsonReply({});
+    return jsonReply({}, 404);
+  };
+  const lane = await startServer((req, res) => {
+    req.on('data', () => {});
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(sse({ choices: [{ index: 0, delta: { content: 'partial answer' }, finish_reason: null }] }));
+      res.end();
+    });
+  });
+  t.after(() => lane.close());
+  const proxy = await startProxy({
+    providers: new Map([
+      ['zenmock', { baseUrl: `http://127.0.0.1:${portOf(lane)}`, token: 'tok', compat: 'openai' }],
+    ]),
+    defaultRoute: { provider: 'zenmock', modelId: 'muse-ember-1.1-free' },
+    models: [{ id: 'zenmock/muse-ember-1.1-free', provider: 'zenmock', modelId: 'muse-ember-1.1-free', free: true }],
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
+    fetchImpl,
+  });
+  t.after(() => proxy.close());
+  const res = await request(proxy.port, {
+    body: {
+      model: 'claude-code/zenmock/muse-ember-1.1-free',
+      stream: true,
+      max_tokens: 64,
+      system: 'sys',
+      tools: [
+        {
+          name: 'Read',
+          description: 'Read a file',
+          input_schema: { type: 'object', properties: { file_path: { type: 'string' } } },
+        },
+      ],
+      messages: [
+        { role: 'user', content: 'read package.json' },
+        { role: 'assistant', content: 'calling Read' },
+        { role: 'user', content: 'continue' },
+      ],
+    },
+  });
+  const events = parseSseEvents(res.raw);
+  const toolStart = events.find((e) => e.event === 'content_block_start' && e.data.content_block?.type === 'tool_use');
+  assert.ok(toolStart, 'recovered tool call is emitted as a tool_use content block');
+  assert.equal(toolStart.data.content_block.name, 'Read');
+  const delta = events.find((e) => e.event === 'message_delta');
+  assert.equal(delta.data.delta.stop_reason, 'tool_use');
+  const inputJson = events
+    .filter((e) => e.event === 'content_block_delta' && e.data.delta?.type === 'input_json_delta')
+    .map((e) => e.data.delta.partial_json)
+    .join('');
+  assert.deepEqual(JSON.parse(inputJson), { file_path: 'package.json' });
+  assert.equal(events.at(-1).event, 'message_stop');
+});
+
 test('concurrent multi-session isolation: parallel proxies, background helper calls, and interleaved resume', async (t) => {
   const cacheHome = await mkdtemp(join(tmpdir(), 'ob-concurrent-'));
   t.after(() => rm(cacheHome, { recursive: true, force: true }));
@@ -6316,22 +6401,46 @@ test('serveChat: legacy no-idle terminal message is still accepted after stable 
   assert.ok(mock.calls.includes('DELETE /api/session/ses_x'));
 });
 
-test('anthropicPromptText: strips control blocks/tool results and merged prior task, bounds system prompt', () => {
-  const priorTask = 'Continue setting up the skills that were installed earlier. '.repeat(8);
+test('anthropicPromptText: preserves full multi-turn history, system, tools and control-block stripping', () => {
   const hugeSystem = 'CLAUDE CODE SYSTEM PROMPT '.repeat(5000);
-  const merged = anthropicPromptText({
+  const prompt = anthropicPromptText({
     system: hugeSystem,
+    tools: [
+      {
+        name: 'Read',
+        description: 'Read a file',
+        input_schema: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] },
+      },
+    ],
+    tool_choice: 'auto',
     messages: [
+      { role: 'user', content: [{ type: 'text', text: 'SECRET_TOKEN_TURN1: inspect package.json' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'TURN1_ASSISTANT_REPLY' },
+          { type: 'tool_use', id: 'toolu_1', name: 'Read', input: { file_path: 'package.json' } },
+        ],
+      },
       {
         role: 'user',
-        content: [{ type: 'text', text: `${priorTask}\n` }, { type: 'text', text: 'hi' }],
+        content: [
+          { type: 'tool_result', tool_use_id: 'toolu_1', content: [{ type: 'text', text: 'TOOL_RESULT_BODY' }] },
+          { type: 'text', text: 'Now summarize it.' },
+        ],
       },
     ],
   });
-  assert.ok(merged.endsWith('hi'), 'the trailing follow-up is the prompt');
-  assert.ok(!merged.includes('Continue setting up'), 'earlier merged task block is not re-sent');
-  assert.ok(!merged.includes('CLAUDE CODE SYSTEM PROMPT'), 'Claude Code system prompt is not prepended wholesale');
-  assert.ok(merged.length < 1000, 'bridge prompt is bounded');
+  assert.ok(prompt.includes('SECRET_TOKEN_TURN1'), 'turn 1 user text is preserved');
+  assert.ok(prompt.includes('TURN1_ASSISTANT_REPLY'), 'turn 1 assistant text is preserved');
+  assert.ok(prompt.includes('TOOL_RESULT_BODY'), 'tool_result content is preserved');
+  assert.ok(prompt.includes('Assistant called tool Read'), 'tool_use history is preserved');
+  assert.ok(prompt.endsWith('Now summarize it.'), 'latest user turn stays last');
+  assert.ok(prompt.includes('CLAUDE CODE SYSTEM PROMPT'), 'system instructions are included');
+  assert.ok(!prompt.includes(hugeSystem), 'system prompt is bounded, not copied wholesale');
+  assert.ok(prompt.includes('Read') && prompt.includes('file_path'), 'tool definitions are advertised');
+  assert.ok(prompt.includes('<openbridge_tool_call>'), 'tool-call protocol is advertised');
+  assert.ok(prompt.length <= 64000, 'prompt stays within the default budget');
 
   const noisy = anthropicPromptText({
     system: ['huge system block'],
@@ -6350,18 +6459,275 @@ test('anthropicPromptText: strips control blocks/tool results and merged prior t
     ],
   });
   assert.ok(noisy.endsWith('hi'));
-  assert.ok(!noisy.includes('[tool result]'));
-  assert.ok(!noisy.includes('tool output'));
+  assert.ok(noisy.includes('tool output'), 'tool_result content is kept for context');
   assert.ok(!noisy.includes('<local-command-caveat>'));
   assert.ok(!noisy.includes('/model'));
   assert.ok(!noisy.includes('Set model to something'));
-  assert.ok(noisy.length < 1000);
 
   assert.equal(anthropicPromptText(SESSION_BODY), 'hi');
   const onlyTool = anthropicPromptText({
     messages: [{ role: 'user', content: [{ type: 'tool_result', content: 'result' }] }],
   });
-  assert.ok(!onlyTool.includes('[tool result]'));
+  assert.ok(onlyTool.includes('result'), 'tool_result content survives even without text blocks');
+
+  const many = [];
+  for (let i = 0; i < 200; i += 1) {
+    many.push({ role: i % 2 ? 'assistant' : 'user', content: `TURN_${i} ` + 'x'.repeat(500) });
+  }
+  const bounded = anthropicPromptText(
+    {
+      tools: [{ name: 'Read', description: 'Read', input_schema: { type: 'object', properties: {} } }],
+      messages: many,
+    },
+    { maxChars: 5000 },
+  );
+  assert.ok(bounded.length <= 5000, 'custom budget is enforced');
+  assert.ok(bounded.includes('TURN_199'), 'newest turn is retained');
+  assert.ok(!bounded.includes('TURN_0 '), 'oldest turn is dropped first');
+  assert.ok(bounded.includes('earlier conversation omitted'), 'truncation is disclosed');
+});
+
+test('parseServeToolCalls: parses allowed tagged calls, strips tags, ignores invalid/unknown calls', () => {
+  const tools = [{ name: 'Read' }, { name: 'Bash' }];
+  const parsed = parseServeToolCalls(
+    'Checking files.\n<openbridge_tool_call>{"name":"Read","input":{"file_path":"a.txt"}}</openbridge_tool_call>\n<openbridge_tool_call>{"name":"Bash","arguments":"{\\"command\\":\\"ls\\"}"}</openbridge_tool_call>',
+    tools,
+  );
+  assert.equal(parsed.text, 'Checking files.');
+  assert.equal(parsed.toolCalls.length, 2);
+  assert.equal(parsed.toolCalls[0].name, 'Read');
+  assert.deepEqual(parsed.toolCalls[0].input, { file_path: 'a.txt' });
+  assert.match(parsed.toolCalls[0].id, /^toolu_/);
+  assert.equal(parsed.toolCalls[1].name, 'Bash');
+  assert.deepEqual(parsed.toolCalls[1].input, { command: 'ls' });
+
+  const fenced = parseServeToolCalls(
+    '<openbridge_tool_call>```json\n{"name":"Read","input":{"file_path":"b.txt"}}\n```</openbridge_tool_call>',
+    tools,
+  );
+  assert.equal(fenced.toolCalls.length, 1);
+  assert.deepEqual(fenced.toolCalls[0].input, { file_path: 'b.txt' });
+
+  assert.equal(parseServeToolCalls('<openbridge_tool_call>{"name":"Unknown","input":{}}</openbridge_tool_call>', tools).toolCalls.length, 0);
+  assert.equal(parseServeToolCalls('<openbridge_tool_call>{not json}</openbridge_tool_call>', tools).toolCalls.length, 0);
+  assert.equal(parseServeToolCalls('plain text', []).toolCalls.length, 0);
+});
+
+test('serveChat: sends full multi-turn transcript and tools, returning parsed tool calls', async () => {
+  let promptBody = null;
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    const method = init.method || 'GET';
+    calls.push(`${method} ${u.pathname}`);
+    if (u.pathname === '/api/session' && method === 'POST') return jsonReply({ data: { id: 'ses_multi' } });
+    if (u.pathname.endsWith('/model')) return jsonReply({ data: {} });
+    if (u.pathname.endsWith('/prompt')) {
+      promptBody = JSON.parse(init.body);
+      return jsonReply({ data: {} });
+    }
+    if (u.pathname.endsWith('/permission') && method === 'GET') return jsonReply({ data: [] });
+    if (u.pathname.endsWith('/message') && method === 'GET') {
+      return jsonReply({
+        data: [
+          { type: 'idle', outcome: 'succeeded', time: { created: 30 } },
+          {
+            type: 'assistant',
+            model: { id: 'iceman-free', providerID: 'opencode' },
+            time: { created: 20, completed: 21 },
+            finish: 'stop',
+            content: [
+              {
+                type: 'text',
+                text: 'Calling tool.\n<openbridge_tool_call>{"name":"Read","input":{"file_path":"package.json"}}</openbridge_tool_call>',
+              },
+            ],
+          },
+          { type: 'user', time: { created: 10 }, content: [{ type: 'text', text: 'continue' }] },
+        ],
+      });
+    }
+    if (method === 'DELETE') return jsonReply({});
+    return new Response('not found', { status: 404 });
+  };
+  const answer = await serveChat({
+    server: { url: 'http://serve.test', password: 'pw' },
+    modelId: 'iceman-free',
+    body: {
+      system: 'SYSTEM_MARKER',
+      tools: [
+        {
+          name: 'Read',
+          description: 'Read a file',
+          input_schema: { type: 'object', properties: { file_path: { type: 'string' } } },
+        },
+      ],
+      tool_choice: 'auto',
+      messages: [
+        { role: 'user', content: 'TURN1_TOKEN: inspect package.json' },
+        { role: 'assistant', content: [{ type: 'text', text: 'TURN1_ASSISTANT_REPLY' }] },
+        {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'toolu_1', content: 'TOOL_RESULT_MARKER' },
+            { type: 'text', text: 'Continue with TURN2_TOKEN' },
+          ],
+        },
+      ],
+    },
+    fetchImpl,
+    pollMs: 1,
+    timeoutMs: 5000,
+  });
+  assert.equal(promptBody.text.includes('TURN1_TOKEN'), true, 'turn 1 user text reaches the session prompt');
+  assert.equal(promptBody.text.includes('TURN1_ASSISTANT_REPLY'), true, 'turn 1 assistant reply reaches the session prompt');
+  assert.equal(promptBody.text.includes('TOOL_RESULT_MARKER'), true, 'tool result reaches the session prompt');
+  assert.equal(promptBody.text.includes('Continue with TURN2_TOKEN'), true, 'latest user text reaches the session prompt');
+  assert.equal(promptBody.text.includes('SYSTEM_MARKER'), true, 'system instructions reach the session prompt');
+  assert.equal(promptBody.text.includes('Read'), true, 'client tools reach the session prompt');
+  assert.equal(promptBody.text.includes('<openbridge_tool_call>'), true, 'tool protocol reaches the session prompt');
+  assert.equal(answer.text, 'Calling tool.');
+  assert.equal(answer.modelId, 'iceman-free');
+  assert.equal(answer.toolCalls.length, 1);
+  assert.equal(answer.toolCalls[0].name, 'Read');
+  assert.deepEqual(answer.toolCalls[0].input, { file_path: 'package.json' });
+  assert.ok(calls.includes('DELETE /api/session/ses_multi'));
+});
+
+test('serve lane: tool calls become Anthropic tool_use blocks in JSON and SSE responses', async (t) => {
+  let lastBody = null;
+  const proxy = await startProxy({
+    providers: new Map([
+      ['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'test-token', compat: 'openai', integrationID: 'opencode' }],
+    ]),
+    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+    models: [{ id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true }],
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
+    chatImpl: async (args) => {
+      lastBody = args.body;
+      return {
+        text: 'Reading the file.',
+        modelId: 'iceman-free',
+        toolCalls: [{ id: 'toolu_read_1', name: 'Read', input: { file_path: 'package.json' } }],
+      };
+    },
+  });
+  t.after(() => proxy.close());
+  const body = {
+    model: 'claude-code/opencode/iceman-free',
+    stream: false,
+    max_tokens: 64,
+    tools: [
+      { name: 'Read', description: 'Read a file', input_schema: { type: 'object', properties: { file_path: { type: 'string' } } } },
+    ],
+    messages: [
+      { role: 'user', content: 'first turn' },
+      { role: 'assistant', content: 'first answer' },
+      { role: 'user', content: 'read package.json' },
+    ],
+  };
+  const reply = await request(proxy.port, { body });
+  assert.equal(reply.status, 200, reply.raw);
+  const json = reply.json();
+  assert.equal(json.model, 'claude-code/opencode/iceman-free');
+  assert.equal(json.stop_reason, 'tool_use');
+  assert.deepEqual(json.content.map((b) => b.type), ['text', 'tool_use']);
+  assert.equal(json.content[1].name, 'Read');
+  assert.deepEqual(json.content[1].input, { file_path: 'package.json' });
+  assert.equal(lastBody.messages.length, 3, 'proxy passes the full conversation to the serve lane');
+
+  const streamed = await request(proxy.port, { body: { ...body, stream: true } });
+  assert.equal(streamed.status, 200, streamed.raw);
+  const events = parseSseEvents(streamed.raw);
+  assert.equal(events.find((e) => e.event === 'message_start').data.message.model, 'claude-code/opencode/iceman-free');
+  const toolStart = events.find((e) => e.event === 'content_block_start' && e.data.content_block?.type === 'tool_use');
+  assert.ok(toolStart, 'streamed response contains a tool_use content block');
+  assert.equal(toolStart.data.content_block.name, 'Read');
+  assert.equal(events.find((e) => e.event === 'message_delta').data.delta.stop_reason, 'tool_use');
+  assert.equal(events.at(-1).event, 'message_stop');
+});
+
+test('serve lane: response model label uses the actual served modelId, not the route label', async (t) => {
+  const proxy = await startProxy({
+    providers: new Map([
+      ['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'test-token', compat: 'openai', integrationID: 'opencode' }],
+    ]),
+    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+    models: [
+      { id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true },
+      { id: 'opencode/muse-ember-1.1-free', provider: 'opencode', modelId: 'muse-ember-1.1-free', free: true },
+    ],
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
+    chatImpl: async () => ({ text: 'actual model reply', modelId: 'muse-ember-1.1-free' }),
+  });
+  t.after(() => proxy.close());
+  const body = {
+    model: 'claude-code/opencode/iceman-free',
+    stream: false,
+    max_tokens: 16,
+    messages: [{ role: 'user', content: 'hi' }],
+  };
+  const reply = await request(proxy.port, { body });
+  assert.equal(reply.status, 200, reply.raw);
+  assert.equal(reply.json().model, 'claude-code/opencode/muse-ember-1.1-free');
+
+  const streamed = await request(proxy.port, { body: { ...body, stream: true } });
+  const events = parseSseEvents(streamed.raw);
+  assert.equal(
+    events.find((e) => e.event === 'message_start').data.message.model,
+    'claude-code/opencode/muse-ember-1.1-free',
+  );
+});
+
+test('serve lane: idle errorStatus 401/403/404 propagates auth/model-missing failover', async (t) => {
+  for (const statusCode of [401, 403, 404]) {
+    let otherHits = 0;
+    const proxy = await startProxy({
+      providers: new Map([
+        ['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'test-token', compat: 'openai', integrationID: 'opencode' }],
+        ['other', { baseUrl: 'https://other.test/v1', token: 'test-token', compat: 'openai' }],
+      ]),
+      defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+      haikuRoute: { provider: 'opencode', modelId: 'iceman-free' },
+      models: [
+        { id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true },
+        { id: 'other/m', provider: 'other', modelId: 'm' },
+      ],
+      ensureServe: async () => ({ url: 'http://serve.test', password: 'pw', pid: 1, exited: false, close() {} }),
+      chatImpl: async () => {
+        throw new OpenBridgeError('opencode serve run failed: upstream rejected', {
+          code: 'SERVE_RUN_FAILED',
+          outcome: 'failed',
+          errorType: statusCode === 404 ? 'ModelNotFoundError' : 'AuthError',
+          errorStatus: statusCode,
+        });
+      },
+      fetchImpl: async (url) => {
+        if (new URL(url).host === 'other.test') {
+          otherHits += 1;
+          return jsonReply({
+            id: 'c-failover',
+            model: 'm',
+            choices: [{ index: 0, message: { role: 'assistant', content: `failover-${statusCode}` }, finish_reason: 'stop' }],
+            usage: {},
+          });
+        }
+        return new Response('unexpected', { status: 500 });
+      },
+    });
+    t.after(() => proxy.close());
+    const reply = await request(proxy.port, {
+      body: {
+        model: 'claude-code/opencode/iceman-free',
+        stream: false,
+        max_tokens: 16,
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+    });
+    assert.equal(reply.status, 200, `HTTP ${statusCode}: ${reply.raw}`);
+    assert.match(reply.raw, new RegExp(`failover-${statusCode}`));
+    assert.equal(otherHits, 1, `HTTP ${statusCode} triggered exactly one failover`);
+  }
 });
 
 test('serveChat: creates a plain session without deny-all permissions and sends a msg_ idempotency id', async () => {

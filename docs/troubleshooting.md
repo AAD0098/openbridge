@@ -201,9 +201,12 @@ keyless public lane.
   seconds), `x-should-retry: false`, and a human-readable reset time. Try another
   live free model or a connected provider via `/model`. OpenBridge no longer
   sends deny-all session permissions (which caused a false 429 on free models).
-- **Tool permission requested** — a text-only bridge session auto-rejects tool
-  permissions and reports `SERVE_PERMISSION_REJECTED` instead of silently
-  running a tool-enabled session.
+- **Tool calls** — Claude Code's tool definitions and full conversation history
+  are serialized into the serve prompt, and tagged `<openbridge_tool_call>`
+  replies become native `tool_use` blocks. If a model tries to call an OpenCode
+  built-in tool instead, the permission is auto-rejected and reported as
+  `SERVE_PERMISSION_REJECTED`; raise `OPENBRIDGE_SERVE_PROMPT_MAX_CHARS` if a
+  long transcript is being truncated (older turns are dropped first).
 - **Truncated foreground stream** — retried once through `opencode serve`; if
   that also fails you get one structured error instead of a half answer.
 - **Background/alias requests** — buffered, so a dropped stream cannot inject a
