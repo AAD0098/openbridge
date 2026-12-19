@@ -24,12 +24,15 @@ import {
   installationGuide,
   listConnectedProviders,
   mergeDiscoveryAuth,
+  modelContextLimit,
   modelFamily,
   noProvidersGuide,
   normalizeServedModel,
   readFavorites,
+  readRememberedModel,
   readSessionModel,
   readStats,
+  rememberModelSelection,
   removeFavorite,
   resetStats,
   resolveModelAliases,
@@ -44,11 +47,14 @@ import { servedModelId, startProxy } from '../src/proxy.js';
 import {
   buildClaudeEnv,
   claudeNotFoundHint,
+  claudeSupportsDefaultModel,
   createClaudeSettingsGuard,
   createLaunchSettings,
+  detectClaudeVersion,
   extractResumeSessionId,
   findClaudeExecutable,
   hasResumeFlag,
+  readClaudeUserModel,
   runClaude,
   withInitialModel,
   withSettingsFile,
@@ -235,13 +241,13 @@ async function opencodeModelList(install, log = () => {}, { refresh = false } = 
   return res;
 }
 
-export function resolveLaunchModels({ flags, models, config, providerIds, env = process.env }) {
+export function resolveLaunchModels({ flags, models, config, providerIds, env = process.env, persistedModel = null }) {
   const modelOverride = flags.model || env.OPENBRIDGE_MODEL?.trim();
   const haikuOverride = flags.haikuModel || env.OPENBRIDGE_HAIKU_MODEL?.trim();
   const aliases = resolveModelAliases({ config, env, models, providerIds });
   const scope = flags.provider ? providerIds.filter((id) => id === flags.provider) : providerIds;
   const initial = selectInitialModel({
-    models, config, providerIds: scope, aliases, modelOverride,
+    models, config, providerIds: scope, aliases, modelOverride, persistedModel,
     overrideSource: flags.model ? '--model flag' : 'OPENBRIDGE_MODEL env',
     preferFavorites: env.OPENBRIDGE_PREFER_FAVORITES === '1',
     favorites: readFavorites({ env }),
@@ -607,11 +613,30 @@ async function main() {
 
   // ---- Resolve the initial default route (flags / config) ----------------
   const providerFlag = flags.provider;
+  const hasExplicitOverride = Boolean(flags.model || (process.env.OPENBRIDGE_MODEL || '').trim());
   const resumeMode = hasResumeFlag(claudeArgs);
   const resumeSessionId = extractResumeSessionId(claudeArgs);
   const restoredSession = resumeSessionId
     ? readSessionModel(resumeSessionId, { env: process.env })
     : null;
+  const savedClaudeModel = readClaudeUserModel({ env: process.env });
+  const rememberedModel = readRememberedModel({ env: process.env });
+  const rememberGatewayModel = (value) => {
+    if (typeof value !== 'string') return;
+    const clean = value.trim().replace(/\[[^\]]*\]$/, '');
+    if (!/^(?:claude-code\/|claude-ob-)/.test(clean)) return;
+    const normalized = normalizeServedModel(clean);
+    const ref = normalized && normalized.startsWith('claude-code/') ? normalized.slice('claude-code/'.length) : normalized;
+    const slash = ref ? ref.indexOf('/') : -1;
+    if (slash > 0 && slash < ref.length - 1) {
+      rememberModelSelection({ provider: ref.slice(0, slash), modelId: ref.slice(slash + 1), env: process.env });
+    }
+  };
+  rememberGatewayModel(savedClaudeModel);
+  const restoredPinModel = resumeMode && !hasExplicitOverride && restoredSession?.model ? restoredSession.model : null;
+  const persistedForDefault = hasExplicitOverride
+    ? null
+    : restoredPinModel || savedClaudeModel || rememberedModel?.lastModel || null;
   const stepDefault = ui.beginStep('Resolving default model');
   const routableIds = connected.filter((p) => p.routable).map((p) => p.id);
   let routes;
@@ -619,6 +644,7 @@ async function main() {
   try {
     routes = resolveLaunchModels({
       flags, models: sync.models, config: install.discovery.config, providerIds: routableIds,
+      persistedModel: persistedForDefault,
     });
     const { initial, small } = routes;
     if (initial) {
@@ -636,6 +662,7 @@ async function main() {
         haikuProvider: small.provider || initial.provider,
         haikuModel: small.modelId,
         family: modelFamily(initial.modelId),
+        contextTokens: modelContextLimit(sync.models, initial.provider, initial.modelId),
         anthropicNative: entry.nativeAnthropic === true,
         authScheme: entry.authScheme,
         models: sync.models.filter((m) => m.provider === initial.provider),
@@ -772,8 +799,11 @@ async function main() {
       modelCount: count,
     };
   });
-  const hasRestoredRoute = Boolean(resumeMode && !explicitModel && restoredSession?.model);
-  const sessionModel = hasRestoredRoute ? restoredSession.model : servedDefault;
+  const hasRestoredRoute = Boolean(
+    resumeMode && !explicitModel && restoredSession?.model &&
+    normalizeServedModel(restoredSession.model)?.replace(/\[[^\]]*\]$/, '') === servedDefault,
+  );
+  const sessionModel = servedDefault;
   ui.summary({
     installation: {
       installed: true,
@@ -820,11 +850,13 @@ async function main() {
   let forwardArgs = withInitialModel(claudeArgs, servedDefault, {
     force: explicitModel,
   });
+  const claudeVersion = detectClaudeVersion({ execPath: claudeExec, env: process.env });
+  const supportsDefaultModel = claudeSupportsDefaultModel(claudeVersion);
   const initialSettingsModel = explicitModel
     ? servedDefault
     : resumeMode
-      ? (hasRestoredRoute ? restoredSession.model : null)
-      : servedDefault;
+      ? (hasRestoredRoute ? servedDefault : null)
+      : (supportsDefaultModel ? null : servedDefault);
   let launchSettings = null;
   let settingsGuard = null;
   const cleanupLaunchFiles = () => {
@@ -841,11 +873,15 @@ async function main() {
   };
   try {
     // Snapshot ~/.claude/settings.json and keep any gateway model leak out of
-    // it, both before launch and on exit.
-    settingsGuard = createClaudeSettingsGuard({ env: process.env });
+    // it, both before launch and on exit; capture a `/model` choice into the
+    // global preferred default before sanitizing the user settings file.
+    settingsGuard = createClaudeSettingsGuard({
+      env: process.env,
+      onSelectedGatewayModel: rememberGatewayModel,
+    });
     launchSettings = createLaunchSettings({
       model: initialSettingsModel,
-      allowEmpty: resumeMode && !explicitModel && !hasRestoredRoute,
+      allowEmpty: !initialSettingsModel && (resumeMode || supportsDefaultModel),
       env: process.env,
     });
     if (launchSettings) forwardArgs = withSettingsFile(forwardArgs, launchSettings.path);
@@ -869,6 +905,7 @@ async function main() {
     lockModel: explicitModel,
     model: sessionModel,
     haikuModel: hasRestoredRoute && !routes.small?.explicit ? restoredSession.model : servedHaiku,
+    contextTokens: upstream.contextTokens,
     interactive,
   });
 

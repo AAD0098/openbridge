@@ -4,11 +4,11 @@
 // tightly scoped environment pointing at the ephemeral local proxy, forwards
 // signals, and guarantees proxy shutdown when claude exits.
 
-import { spawnSafe } from './spawn.js';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { spawnSafe, spawnSyncSafe } from './spawn.js';
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir as osHomedir } from 'node:os';
 import { constants as osConstants } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 
 /** Locate the claude executable. Returns null when not installed. */
 export function findClaudeExecutable({ env = process.env, platform = process.platform } = {}) {
@@ -251,15 +251,88 @@ function safeParseObject(text) {
   }
 }
 
+/** Read Claude Code's saved `/model` default (raw value, before sanitizing). */
+export function readClaudeUserModel({ env = process.env, homedir = osHomedir() } = {}) {
+  const file = claudeUserSettingsPath({ env, homedir });
+  try {
+    if (!existsSync(file)) return null;
+    const parsed = safeParseObject(readFileSync(file, 'utf8'));
+    const model = parsed && typeof parsed.model === 'string' ? parsed.model.trim() : '';
+    return model || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Detect the installed Claude Code version for backward-compatible env flags. */
+export function detectClaudeVersion({ execPath, env = process.env, platform = process.platform } = {}) {
+  if (!execPath) return null;
+  try {
+    const res = spawnSyncSafe(execPath, ['--version'], { encoding: 'utf8', timeout: 5000, env, windowsHide: true }, { platform, env });
+    const text = `${res.stdout || ''}${res.stderr || ''}`;
+    const match = text.match(/(\d+)\.(\d+)\.(\d+)/);
+    return match ? `${match[1]}.${match[2]}.${match[3]}` : null;
+  } catch {
+    return null;
+  }
+}
+
+/** `ANTHROPIC_DEFAULT_MODEL` exists in Claude Code v2.1.236+. */
+export function claudeSupportsDefaultModel(version) {
+  if (!version) return true; // unknown/new builds: use the modern, non-locking default
+  const [major, minor, patch] = String(version).split('.').map((n) => Number.parseInt(n, 10) || 0);
+  return major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 236)));
+}
+
+const SETTINGS_LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4));
+function sleepSync(ms) {
+  Atomics.wait(SETTINGS_LOCK_SLEEP, 0, 0, ms);
+}
+
+function withSettingsLock(file, fn) {
+  const lockFile = `${file}.openbridge.lock`;
+  let fd = null;
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    try {
+      fd = openSync(lockFile, 'wx');
+      break;
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        try { mkdirSync(dirname(file), { recursive: true }); } catch { /* best effort */ }
+        continue;
+      }
+      if (err?.code === 'EEXIST') {
+        try {
+          const st = statSync(lockFile);
+          if (Date.now() - st.mtimeMs > 5000) unlinkSync(lockFile);
+        } catch { /* lock released */ }
+        sleepSync(10);
+        continue;
+      }
+      break; // unreadable/read-only settings dir: proceed best-effort
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* best effort */ }
+      try { unlinkSync(lockFile); } catch { /* best effort */ }
+    }
+  }
+}
+
 /**
  * Snapshot `~/.claude/settings.json` before launching claude and make sure a
  * gateway model id (`claude-code/...`) is never left behind in it. Claude Code
  * writes /model picks into its global settings; our per-launch `--settings`
- * isolates that, and this guard repairs any leak on launch and exit.
+ * isolates that, and this guard captures/repairs any leak on launch and exit.
  */
 export function createClaudeSettingsGuard({
   env = process.env,
   homedir = osHomedir(),
+  onSelectedGatewayModel = null,
 } = {}) {
   const file = claudeUserSettingsPath({ env, homedir });
   let snapshot = { exists: false, raw: null, json: null };
@@ -276,20 +349,26 @@ export function createClaudeSettingsGuard({
       ? snapshot.json.model
       : null;
 
-  const sanitize = () => {
+  const sanitize = ({ capture = false } = {}) => {
     try {
       if (!existsSync(file)) return;
-      const raw = readFileSync(file, 'utf8');
-      const current = safeParseObject(raw);
-      if (!current || !isGatewayModelValue(current.model)) return;
-      if (originalModel) current.model = originalModel;
-      else delete current.model;
-      const keys = Object.keys(current);
-      if (!snapshot.exists && keys.length === 0) {
-        unlinkSync(file);
-        return;
-      }
-      writeFileSync(file, JSON.stringify(current, null, 2) + '\n');
+      withSettingsLock(file, () => {
+        if (!existsSync(file)) return;
+        const raw = readFileSync(file, 'utf8');
+        const current = safeParseObject(raw);
+        if (!current || !isGatewayModelValue(current.model)) return;
+        if (capture && typeof onSelectedGatewayModel === 'function') {
+          try { onSelectedGatewayModel(current.model); } catch { /* best effort */ }
+        }
+        if (originalModel) current.model = originalModel;
+        else delete current.model;
+        const keys = Object.keys(current);
+        if (!snapshot.exists && keys.length === 0) {
+          unlinkSync(file);
+          return;
+        }
+        writeFileSync(file, JSON.stringify(current, null, 2) + '\n');
+      });
     } catch {
       /* never let settings cleanup break the session */
     }
@@ -305,7 +384,7 @@ export function createClaudeSettingsGuard({
     cleanup() {
       if (cleaned) return;
       cleaned = true;
-      sanitize();
+      sanitize({ capture: true });
     },
   };
 }
@@ -324,6 +403,7 @@ export function buildClaudeEnv({
   token = 'openbridge-local',
   model,
   haikuModel,
+  contextTokens = null,
   lockModel = false,
   interactive = false,
 } = {}) {
@@ -332,10 +412,18 @@ export function buildClaudeEnv({
   e.ANTHROPIC_AUTH_TOKEN = token;
   if (lockModel && model) e.ANTHROPIC_MODEL = model;
   else delete e.ANTHROPIC_MODEL; // never inherit/pin a stale model for /model to fight
+  if (model) e.ANTHROPIC_DEFAULT_MODEL = model;
+  else delete e.ANTHROPIC_DEFAULT_MODEL;
   e.ANTHROPIC_DEFAULT_SONNET_MODEL = model;
   e.ANTHROPIC_DEFAULT_OPUS_MODEL = model;
   e.ANTHROPIC_DEFAULT_HAIKU_MODEL = haikuModel || model;
   e.ANTHROPIC_SMALL_FAST_MODEL = haikuModel || model;
+  const ctx = Number(contextTokens);
+  if (Number.isFinite(ctx) && ctx > 0) {
+    e.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(ctx);
+    if (ctx < 1_000_000) e.CLAUDE_CODE_DISABLE_1M_CONTEXT = '1';
+    else delete e.CLAUDE_CODE_DISABLE_1M_CONTEXT;
+  }
   e.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
   // Populate Claude Code's /model picker from our /v1/models endpoint.
   e.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = '1';

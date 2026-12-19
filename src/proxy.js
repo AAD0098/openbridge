@@ -17,6 +17,7 @@ import {
   readFavorites,
   readSessionModelAsync,
   recordStatsAsync,
+  rememberModelSelectionAsync,
   rememberSessionModelAsync,
   resolveModelAliases,
   sanitizeQuotaDetail,
@@ -128,6 +129,8 @@ export function buildModelCatalog(models, { defaultRoute = null, favorites = nul
       : typeof m.created_at === 'string' && m.created_at.trim()
         ? m.created_at.trim()
         : null;
+    const contextNumber = Number(m.context ?? m.context_window ?? m.max_input_tokens ?? m.limit?.context);
+    const contextTokens = Number.isFinite(contextNumber) && contextNumber > 0 ? Math.floor(contextNumber) : null;
     picked.push({
       provider,
       modelId,
@@ -135,6 +138,7 @@ export function buildModelCatalog(models, { defaultRoute = null, favorites = nul
       free: Boolean(m.free),
       isFavorite: favSet.has(servedModelId(provider, modelId).toLowerCase()),
       createdAt: createdAtRaw,
+      contextTokens,
     });
   }
 
@@ -219,6 +223,10 @@ export function buildModelCatalog(models, { defaultRoute = null, favorites = nul
       is_favorite: Boolean(e.isFavorite),
     };
     if (e.createdAt) entry.created_at = e.createdAt;
+    if (e.contextTokens) {
+      entry.max_input_tokens = e.contextTokens;
+      entry.context_window = e.contextTokens;
+    }
     data.push(entry);
     entries.push({
       id: served,
@@ -229,6 +237,7 @@ export function buildModelCatalog(models, { defaultRoute = null, favorites = nul
       free: e.free,
       isFavorite: Boolean(e.isFavorite),
       createdAt: e.createdAt,
+      contextTokens: e.contextTokens,
     });
   }
   return {
@@ -2141,7 +2150,13 @@ async function attemptRoute({
 
   const text = up.body ? await up.text().catch(() => '') : '';
   timeout.settled();
-  const json = safeParseJson(text);
+  const ctype = (up.headers && typeof up.headers.get === 'function' ? up.headers.get('content-type') : '') || '';
+  let json = null;
+  if (ctype.includes('text/event-stream')) {
+    try { json = collectSseToOpenai(text); } catch { log('[openbridge] upstream stream error while buffering non-stream response'); }
+  } else {
+    json = safeParseJson(text);
+  }
   if (!json) {
     return { ok: false, status: 502, type: 'api_error', message: 'OpenBridge: upstream returned a non-JSON response' };
   }
@@ -2176,7 +2191,8 @@ async function selectFailoverRoute({ requestedRoute, defaultRoute, haikuRoute, p
     const sessionRef = sessionId ? await lookupSessionModelRef(sessionId, opts) : null;
     if (sessionRef) {
       const parsed = parseModelRef(sessionRef, { providers, defaultRoute, haikuRoute, aliasMap: catalog?.aliasMap });
-      if (parsed && providers.has(parsed.provider) && !invalidProviders.has(parsed.provider)) return parsed;
+      const sameAsCurrent = parsed && parsed.provider === requestedRoute.provider && parsed.modelId === requestedRoute.modelId;
+      if (parsed && !sameAsCurrent && providers.has(parsed.provider) && !invalidProviders.has(parsed.provider)) return parsed;
     }
   } catch {
     /* best effort */
@@ -2278,15 +2294,17 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
       usage: {},
     };
     let sseMeta = null;
+    const actualModel = servedModelId(route.provider, route.modelId);
     if (wantsStream) {
       res.writeHead(200, SSE_HDR);
-      sseMeta = bridgeNonStreamIntoSse(synth, requestedModel, writeEvent, body);
+      sseMeta = bridgeNonStreamIntoSse(synth, actualModel, writeEvent, body);
       if (typeof writeEvent.drain === 'function') await writeEvent.drain();
       await endResponse(res);
     } else {
-      sseMeta = { usage: openaiToAnthropic(synth, requestedModel).usage };
+      const anth = openaiToAnthropic(synth, actualModel);
+      sseMeta = { usage: anth.usage };
       res.writeHead(200, JSON_HDR);
-      res.end(JSON.stringify(openaiToAnthropic(synth, requestedModel)));
+      res.end(JSON.stringify(anth));
     }
     return { ok: true, usage: sseMeta?.usage, estimatedInput: true, estimatedOutput: true };
   } catch (err) {
@@ -2736,6 +2754,7 @@ async function handleMessages(req, res, opts, log) {
     (route.provider === haikuRoute.provider && route.modelId === haikuRoute.modelId);
   const explicitModelRef = looksServed || isKnownProviderModel || isCustomModelAlias || switchedAway;
   const storedCanonical = storedSessionModel ? normalizeServedModel(storedSessionModel) : null;
+  let pendingSessionSelection = null;
   if (sessionId && !sessionEnforced && explicitModelRef) {
     const backgroundNoise =
       !isConversationTurn &&
@@ -2743,16 +2762,13 @@ async function handleMessages(req, res, opts, log) {
         (canonicalModel === servedDefault && storedCanonical && storedCanonical !== canonicalModel));
     const unswitchedDefault = !storedCanonical && canonicalModel === servedDefault;
     if (!backgroundNoise && !unswitchedDefault && canonicalModel !== storedCanonical) {
-      await saveSessionModelSelection(opts, {
-        sessionId,
-        provider: route.provider,
-        modelId: route.modelId,
-        model: canonicalModel,
-        expectedRevision,
-        expectedModel: storedSessionModel,
-      });
+      pendingSessionSelection = { expectedRevision, expectedModel: storedSessionModel };
     }
   }
+  const saveGlobalDefault = Boolean(
+    pendingSessionSelection && !opts.lockModel && isConversationTurn &&
+    rawModel && (looksServed || isKnownProviderModel || isCustomModelAlias),
+  );
   const isBackground =
     !isConversationTurn &&
     (targetsBackgroundRoute ||
@@ -2784,16 +2800,25 @@ async function handleMessages(req, res, opts, log) {
   let failoverReason = null;
   let successfulRoutePersisted = false;
   const persistSuccessfulRoute = async () => {
-    if (successfulRoutePersisted || !sessionId || !(failedOver || (storedSessionModel && !storedUsable && !opts.lockModel))) return;
+    const heal = failedOver || (storedSessionModel && !storedUsable && !opts.lockModel);
+    const selection = pendingSessionSelection && !opts.lockModel;
+    if (successfulRoutePersisted || !sessionId || (!heal && !selection)) return;
     successfulRoutePersisted = true;
     await saveSessionModelSelection(opts, {
       sessionId,
       provider: current.provider,
       modelId: current.modelId,
       model: servedModelId(current.provider, current.modelId),
-      expectedRevision,
-      expectedModel: storedSessionModel,
+      expectedRevision: selection ? pendingSessionSelection.expectedRevision : expectedRevision,
+      expectedModel: selection ? pendingSessionSelection.expectedModel : storedSessionModel,
     });
+    if (saveGlobalDefault) {
+      try {
+        await rememberModelSelectionAsync({ provider: current.provider, modelId: current.modelId, env: opts.stateEnv || process.env });
+      } catch {
+        /* remembering the default is best effort */
+      }
+    }
   };
   for (let attempt = 0; attempt < 4; attempt += 1) {
     const provider = providers.get(current.provider);
@@ -2831,10 +2856,16 @@ async function handleMessages(req, res, opts, log) {
 
     lastOutcome = outcome || { ok: false, status: 502, type: 'api_error', message: 'OpenBridge: no upstream response' };
     const rejected = lastOutcome.authFailure === true;
-    if (!rejected) break;
+    const modelMissing = !rejected && (
+      lastOutcome.status === 404 ||
+      /model[_\s-]?not[_\s-]?found|unknown model|does not exist/i.test(`${lastOutcome.type || ''} ${lastOutcome.message || ''}`)
+    );
+    if (!rejected && !modelMissing) break;
 
-    invalidProviders.add(current.provider);
-    warnAuthOnce(current.provider);
+    if (rejected) {
+      invalidProviders.add(current.provider);
+      warnAuthOnce(current.provider);
+    }
     const next = await selectFailoverRoute({
       requestedRoute: current,
       defaultRoute,
@@ -2847,7 +2878,7 @@ async function handleMessages(req, res, opts, log) {
       log,
     });
     if (!next) break;
-    failoverReason = `${current.provider}:${lastOutcome.status || 401}`;
+    failoverReason = `${current.provider}:${lastOutcome.status || (modelMissing ? 404 : 401)}`;
     failedOver = true;
     current = next;
   }

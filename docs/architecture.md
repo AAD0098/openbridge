@@ -147,9 +147,18 @@ A `/model` pick is stored in:
 ~/.cache/openbridge/state.json          # honours XDG_CACHE_HOME
 ```
 
-The file keeps at most the 100 most recent sessions. Fresh sessions always use
-the configured default, and `openbridge claude --resume` restores that session's
-own model even if other sessions changed models in the meantime.
+The file keeps at most the 100 most recent sessions and the preferred global
+`lastModel` from the latest explicit foreground `/model` choice (plus any gateway
+model captured from Claude's user settings before cleanup). Fresh sessions use
+that saved preference, then configured defaults, then a deterministic
+chat-capable fallback (StarCoder-style completion-only models are penalized and
+skipped when another provider has a chat model). `openbridge claude --resume`
+reconciles that session's pin as the effective launch route/default; bare
+`--resume` restores the pin when Claude sends the launch default. Modern launches
+set `ANTHROPIC_DEFAULT_MODEL` and keep launch `--settings` empty (no `model` key),
+so Claude's own `/model` setting outranks the fallback; `-m` locks only that run.
+Route context metadata feeds `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, with
+`CLAUDE_CODE_DISABLE_1M_CONTEXT=1` for sub-1M routes.
 
 The same file stores `favorites: [{ provider, modelId, addedAt, note? }]`
 (deduplicated case-insensitively, capped at 50). Favorite writes use the shared
@@ -165,11 +174,11 @@ environment, so the model cannot be restored that way.
 ### Pin self-healing
 
 If a stored session pin points at a provider that now returns 401/403 (expired
-key, revoked access), the proxy records the provider as invalid for the rest of
-the process, fails over to the session's saved working route (or the default
-route when that is unusable), and rewrites the session entry to the route that
-actually served the answer. A poisoned pin therefore heals instead of breaking
-every future resume.
+key, revoked access) or a route that returns `404 model_not_found`, the proxy
+fails over to a working route (marking providers invalid only for credential
+failures) and rewrites the session entry only after the alternative route
+actually served the answer. Session pins are never saved before a request
+succeeds, so a failed or missing model cannot poison a future resume.
 
 ### Aliases and pin concurrency
 

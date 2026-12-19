@@ -1576,6 +1576,7 @@ function normalizeServiceCatalog({ modelsJson, providersJson, credentialsJson })
       status: status || 'active',
       free: pid === 'opencode' ? isFreeOpencodeModel(modelId) : false,
       tools: raw.capabilities && raw.capabilities.tools === false ? false : true,
+      context: raw.limit?.context ?? raw.limit_context ?? raw.context_window ?? raw.context ?? null,
       variants: raw.variants && typeof raw.variants === 'object' ? raw.variants : null,
     };
     const bucket = modelGroups.get(pid) || [];
@@ -1887,23 +1888,30 @@ export async function syncProviderCatalog({ provider, discovery, timeoutMs = SYN
   const liveServiceModels = Array.isArray(provider.liveModels) && provider.liveModels.length ? provider.liveModels : null;
   if (liveServiceModels) {
     const source = 'opencode-service';
+    const cfgForLive = config || (discovery && discovery.config) || {};
+    const cachedForLive = new Map(applyConfigFilters(modelIdsFromCache(discovery && discovery.modelsCache, { provider: provider.id }), cfgForLive).map((m) => [m.id, m]));
+    const configForLive = new Map(modelsFromProviderConfig(cfgForLive, provider.id).map((m) => [m.id, m]));
     const models = liveServiceModels
       .filter((m) => m && m.tools !== false)
-      .map((m) => ({
-        id: `${provider.id}/${m.modelId}`,
-        modelId: m.modelId,
-        provider: provider.id,
-        name: m.name || m.modelId,
-        free: Boolean(m.free),
-        tools: m.tools !== false,
-        live: true,
-        source,
-        baseUrl: m.baseUrl || provider.baseUrl || null,
-        headers: { ...(provider.headers || {}), ...(m.headers || {}) },
-        package: m.package || provider.package || null,
-        protocol: m.protocol || provider.protocol || null,
-        integrationID: m.integrationID || provider.integrationID || provider.id,
-      }));
+      .map((m) => {
+        const meta = configForLive.get(m.modelId) || cachedForLive.get(m.modelId) || {};
+        return {
+          id: `${provider.id}/${m.modelId}`,
+          modelId: m.modelId,
+          provider: provider.id,
+          name: m.name || meta.name || m.modelId,
+          free: Boolean(m.free),
+          tools: m.tools !== false,
+          context: m.context ?? m.limit?.context ?? m.context_window ?? meta.context ?? meta.limit?.context ?? meta.context_window ?? null,
+          live: true,
+          source,
+          baseUrl: m.baseUrl || provider.baseUrl || null,
+          headers: { ...(provider.headers || {}), ...(m.headers || {}) },
+          package: m.package || provider.package || null,
+          protocol: m.protocol || provider.protocol || null,
+          integrationID: m.integrationID || provider.integrationID || provider.id,
+        };
+      });
     return { provider: provider.id, ok: true, status: 200, source, models, count: models.length };
   }
 
@@ -1947,6 +1955,7 @@ export async function syncProviderCatalog({ provider, discovery, timeoutMs = SYN
         // `opencode models` already vetted what OpenCode can use, so only the
         // live endpoint may veto a model (stale cache flags must not).
         tools: liveM.tools !== false,
+        context: liveM.context ?? cacheM.context ?? conf.context ?? conf.limit?.context ?? null,
       };
     });
   } else if (live.ok && live.models.length) {
@@ -1958,6 +1967,7 @@ export async function syncProviderCatalog({ provider, discovery, timeoutMs = SYN
         name: meta && meta.name && meta.name !== meta.id ? meta.name : m.name || m.id,
         free: Boolean(m.free || (meta && meta.free)),
         tools: m.tools !== false && (!meta || meta.tools !== false),
+        context: m.context ?? (meta && (meta.context ?? meta.limit?.context ?? meta.context_window)) ?? null,
       };
     });
     entries.push(...configExtras(new Set(entries.map((m) => m.id))));
@@ -1976,6 +1986,7 @@ export async function syncProviderCatalog({ provider, discovery, timeoutMs = SYN
       name: m.name || m.id,
       free: Boolean(m.free),
       tools: m.tools !== false,
+      context: m.context ?? m.limit?.context ?? m.context_window ?? null,
       live: Boolean(m.live) || source === 'live',
       source,
     }));
@@ -2214,7 +2225,7 @@ export function modelsFromProviderConfig(config = {}, pid) {
         name: typeof meta.name === 'string' && meta.name ? meta.name : id,
         free: Boolean(meta.cost && Number(meta.cost.input) === 0 && Number(meta.cost.output) === 0),
         tools: meta.tool_call !== false,
-        context: meta.limit?.context ?? null,
+        context: meta.limit?.context ?? meta.context ?? meta.context_window ?? null,
         source: 'config',
       };
     });
@@ -2255,11 +2266,15 @@ export function resolveProviderCredential({ pid, auth = {}, env = process.env, c
  * the live endpoint confirmed, general chat/coding names — and never
  * vision/audio/embedding/guardrail specialists as a coding default.
  */
+const CODE_COMPLETION_MODEL_RE = /(starcoder|bigcode|codegen|code-completion|code_completion|bladecoder)/i;
+
 function pickProviderModel(candidates, pid) {
   const SPECIALIST = /(vl|vision|omni|cosmos|audio|tts|whisper|embed|guard|rerank|image|safety|transcribe)/i;
   const CHAT = /(instruct|chat|coder|code|reasoning|nemotron|llama|qwen|glm|deepseek|mistral|gemma|gpt|claude)/i;
+  const CODE_COMPLETION = CODE_COMPLETION_MODEL_RE;
   let best = null;
   let bestScore = -Infinity;
+  let bestId = '';
   for (const m of candidates) {
     const id = String(m.modelId || m.id || '');
     let score = 0;
@@ -2267,13 +2282,35 @@ function pickProviderModel(candidates, pid) {
     if (m.live) score += 2; // confirmed by the provider's /models
     if (CHAT.test(id)) score += 1;
     if (SPECIALIST.test(id)) score -= 5;
+    if (CODE_COMPLETION.test(id)) score -= 8; // code-completion-only models are poor agent defaults
+    const ctx = Number(m.context ?? m.limit?.context ?? m.context_window);
+    if (Number.isFinite(ctx) && ctx > 0) score += ctx >= 32768 ? 1 : -1;
     if (m.free) score += 0;
-    if (score > bestScore) {
+    if (score > bestScore || (score === bestScore && id.localeCompare(bestId) < 0)) {
       bestScore = score;
+      bestId = id;
       best = m;
     }
   }
   return best || candidates[0];
+}
+
+/** Real context window for a catalog route, or null when the source has no metadata. */
+export function modelContextLimit(models, provider, modelId) {
+  const targetProvider = String(provider || '').trim();
+  const targetModel = String(modelId || '').trim().replace(/^claude-code\//, '').replace(/\[[^\]]*\]$/, '');
+  if (!targetProvider || !targetModel) return null;
+  for (const m of models || []) {
+    if (!m || m.provider !== targetProvider) continue;
+    const rawId = String(m.modelId || m.id || '');
+    const normalized = rawId.replace(/^claude-code\//, '');
+    const collapsed = normalized.startsWith(`${targetProvider}/`) ? normalized.slice(targetProvider.length + 1) : normalized;
+    if (normalized !== targetModel && collapsed !== targetModel) continue;
+    const raw = m.context ?? m.context_window ?? m.max_input_tokens ?? m.limit?.context;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+  }
+  return null;
 }
 
 function providerRank(pid) {
@@ -2319,7 +2356,9 @@ export function selectInitialModel({
   const serves = (provider, modelId) => list.some((m) => m.provider === provider && idOf(m) === modelId);
 
   const resolve = (ref, source) => {
-    const raw = stripModelIdPrefix(String(ref || '').trim());
+    let raw = stripModelIdPrefix(String(ref || '').trim());
+    const bracket = raw.indexOf('[');
+    if (bracket > 0) raw = raw.slice(0, bracket).trim();
     if (!raw) return null;
     const slash = raw.indexOf('/');
     const provider = slash > 0 ? raw.slice(0, slash) : null;
@@ -2379,9 +2418,14 @@ export function selectInitialModel({
   }
   const ranked = [...byProvider.keys()].sort((a, b) => providerRank(a) - providerRank(b) || a.localeCompare(b));
   if (!ranked.length) return null;
-  const pid = ranked[0];
-  const best = pickProviderModel(byProvider.get(pid), pid);
-  return { provider: pid, modelId: idOf(best), source: `first model from ${pid}` };
+  for (const pid of ranked) {
+    const best = pickProviderModel(byProvider.get(pid), pid);
+    if (CODE_COMPLETION_MODEL_RE.test(String(idOf(best) || '')) && ranked.length > 1) continue;
+    return { provider: pid, modelId: idOf(best), source: `first model from ${pid}` };
+  }
+  const fallbackPid = ranked[0];
+  const fallbackBest = pickProviderModel(byProvider.get(fallbackPid), fallbackPid);
+  return { provider: fallbackPid, modelId: idOf(fallbackBest), source: `first model from ${fallbackPid}` };
 }
 
 export function selectSmallModel({
@@ -3905,6 +3949,15 @@ export const removeFavorite = (opts = {}) => updateFavorites(opts, (cur, p) => {
 export function rememberModelSelection({ provider, modelId, now = Date.now(), ...opts } = {}) {
   if (!provider || !modelId) return false;
   return updateOpenbridgeState(() => ({
+    lastModel: provider + '/' + modelId,
+    updatedAt: new Date(now).toISOString(),
+  }), opts);
+}
+
+/** Async variant used by the request path so a saved `/model` default never blocks. */
+export async function rememberModelSelectionAsync({ provider, modelId, now = Date.now(), ...opts } = {}) {
+  if (!provider || !modelId) return false;
+  return updateOpenbridgeStateAsync(() => ({
     lastModel: provider + '/' + modelId,
     updatedAt: new Date(now).toISOString(),
   }), opts);
