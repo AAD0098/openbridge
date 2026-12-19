@@ -280,6 +280,11 @@ Claude Code.
 | `-h, --help` | Help |
 | `-v, --version` | Version |
 
+Use `--help` or `-h` with `favorites`, `pin`, `unpin`, `stats`, or `doctor` to
+see usage without running the command. Unknown flags and extra arguments
+still cause an error, even after `--help`. To pass help through to Claude
+Code, use `openbridge claude --help` or `openbridge -- --help`.
+
 ### Diagnostics
 
 `openbridge doctor [--json] [--probe]` runs without launching Claude Code or

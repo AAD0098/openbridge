@@ -153,6 +153,8 @@ lives only as long as the claude child process, and your normal claude runs
 are completely untouched.
 `;
 
+const isHelp = (arg) => arg === '--help' || arg === '-h';
+
 export function parseCli(argv) {
   const flags = { model: null, haikuModel: null, provider: null, list: false, favorites: false, refresh: false, verbose: false, help: false, version: false };
   const claudeArgs = [];
@@ -210,7 +212,7 @@ export function parseCli(argv) {
     if (a === '--favorites') { flags.favorites = true; continue; }
     if (a === '--refresh') { flags.refresh = true; continue; }
     if (a === '--verbose') { flags.verbose = true; continue; }
-    if (a === '--help' || a === '-h') { flags.help = true; continue; }
+    if (isHelp(a)) { flags.help = true; continue; }
     if (a === '--version' || a === '-v') { flags.version = true; continue; }
     if (a === '--model' || a === '-m') { if (!argv[i + 1] || argv[i + 1].startsWith('-')) needValue(a); flags.model = argv[++i]; continue; }
     if (a === '--haiku-model') { if (!argv[i + 1] || argv[i + 1].startsWith('-')) needValue(a); flags.haikuModel = argv[++i]; continue; }
@@ -329,14 +331,32 @@ function liveCatalogStatus(catalog, env = process.env) {
   return `live catalog unavailable (${reason})`;
 }
 
-async function doFavorites([rawAction = 'list', target] = [], flags = {}) {
+function showUsage(usage) {
+  process.stdout.write(`${usage}\n`);
+  process.exitCode = 0;
+}
+
+async function doFavorites(args = [], flags = {}) {
+  const usage = 'Usage: openbridge favorites <add|remove|list> [provider/model] (aliases: pin, unpin)';
+  const [rawAction = 'list', target, extra] = args.filter((arg) => !isHelp(arg));
   const action = rawAction.toLowerCase();
-  if (action === 'list' || action === 'ls') {
+  const list = action === 'list' || action === 'ls';
+  const add = action === 'add' || action === 'pin';
+  const remove = action === 'remove' || action === 'rm' || action === 'unpin';
+  if (!list && !add && !remove) {
+    throw Object.assign(new Error(`Unknown favorites subcommand: ${rawAction}\n\n${usage}`), { usageError: true });
+  }
+  const unexpected = list || target?.startsWith('-') ? target : extra;
+  if (unexpected !== undefined) {
+    throw Object.assign(new Error(`Unexpected favorites argument: ${unexpected}\n\n${usage}`), { usageError: true });
+  }
+  if (flags.help || args.some(isHelp)) return showUsage(usage);
+  if (list) {
     const favs = readFavorites({ env: process.env });
     process.stdout.write(`${[`Favorites (${favs.length}):`, ...(favs.length ? favs.map((f) => `  ${servedModelId(f.provider, f.modelId)}`) : ['  (none)'])].join('\n')}\n`);
     process.exitCode = 0; return;
   }
-  if (action === 'add' || action === 'pin') {
+  if (add) {
     if (!target) { process.stderr.write('Usage: openbridge favorites add <provider/model>\n'); process.exitCode = 1; return; }
     const ctx = await doList({ ...flags, _returnCatalog: true });
     if (!ctx) return;
@@ -351,16 +371,15 @@ async function doFavorites([rawAction = 'list', target] = [], flags = {}) {
     process.stdout.write(`Pinned ${servedModelId(hit.provider, hit.modelId)} to favorites.\n`);
     process.exitCode = 0; return;
   }
-  if (action === 'remove' || action === 'rm' || action === 'unpin') {
+  if (remove) {
     if (!target) { process.stderr.write('Usage: openbridge favorites remove <provider/model>\n'); process.exitCode = 1; return; }
     const ok = removeFavorite({ model: target, env: process.env });
     process[ok ? 'stdout' : 'stderr'].write(ok ? `Removed ${target} from favorites.\n` : `Model "${target}" is not in favorites.\n`);
     process.exitCode = ok ? 0 : 1; return;
   }
-  throw Object.assign(new Error(`Unknown favorites subcommand: ${rawAction}\n\nUsage: openbridge favorites <add|remove|list> [provider/model] (aliases: pin, unpin)`), { usageError: true });
 }
 
-function doStats(args = []) {
+function doStats(args = [], help = false) {
   let json = false, reset = false, since = null;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -368,9 +387,10 @@ function doStats(args = []) {
     else if (a === '--reset') reset = true;
     else if (a === '--since') { if (!args[i + 1] || args[i + 1].startsWith('-')) throw Object.assign(new Error('Flag --since requires a value'), { usageError: true }); since = args[++i]; }
     else if (a.startsWith('--since=')) { since = a.slice('--since='.length); if (!since) throw Object.assign(new Error('Flag --since requires a value'), { usageError: true }); }
-    else if (a === '--help' || a === '-h') { process.stdout.write('Usage: openbridge stats [--json] [--reset] [--since <24h|7d|YYYY-MM-DD|all>]\n'); process.exitCode = 0; return; }
+    else if (isHelp(a)) help = true;
     else throw Object.assign(new Error(`Unknown stats flag: ${a}`), { usageError: true });
   }
+  if (help) return showUsage('Usage: openbridge stats [--json] [--reset] [--since <24h|7d|YYYY-MM-DD|all>]');
   if (reset) {
     const ok = resetStats({ env: process.env });
     process.stdout.write(json ? `${JSON.stringify({ reset: ok })}\n` : (ok ? 'Reset local OpenBridge stats.\n' : 'Failed to reset local OpenBridge stats.\n'));
@@ -498,14 +518,15 @@ export async function runDoctor({ env = process.env, probe = false, loadSqlite }
   return { ok: !checks.some((c) => c.status === 'FAIL'), version: VERSION, platform: process.platform, arch: process.arch, checks, env: redactedEnv, nextSteps: checks.filter((c) => c.hint).map((c) => c.hint) };
 }
 
-async function doDoctor(args = []) {
+async function doDoctor(args = [], help = false) {
   let json = false, probe = false;
   for (const a of args) {
     if (a === '--json') json = true;
     else if (a === '--probe') probe = true;
-    else if (a === '--help' || a === '-h') { process.stdout.write('Usage: openbridge doctor [--json] [--probe]\n'); process.exitCode = 0; return; }
+    else if (isHelp(a)) help = true;
     else throw Object.assign(new Error(`Unknown doctor flag: ${a}`), { usageError: true });
   }
+  if (help) return showUsage('Usage: openbridge doctor [--json] [--probe]');
   const report = await runDoctor({ env: process.env, probe });
   if (json) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
@@ -648,19 +669,15 @@ async function doList(flags) {
 async function main() {
   const { flags, command, claudeArgs, favoritesArgs, statsArgs, doctorArgs } = parseCli(process.argv.slice(2));
 
-  if (flags.version) {
+  if (flags.version && !flags.help) {
     process.stdout.write(`openbridge ${VERSION}\n`);
     process.exitCode = 0;
     return;
   }
-  if (flags.help) {
-    process.stdout.write(`${HELP}\n`);
-    process.exitCode = 0;
-    return;
-  }
   if (command === 'favorites') { await doFavorites(favoritesArgs, flags); return; }
-  if (command === 'stats') { doStats(statsArgs); return; }
-  if (command === 'doctor') { await doDoctor(doctorArgs); return; }
+  if (command === 'stats') { doStats(statsArgs, flags.help); return; }
+  if (command === 'doctor') { await doDoctor(doctorArgs, flags.help); return; }
+  if (flags.help) return showUsage(HELP);
   if (flags.list) {
     await doList(flags);
     return;

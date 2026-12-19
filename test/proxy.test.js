@@ -1264,6 +1264,10 @@ test('cli: --version, --help, unknown flag, and no-command behaviors', () => {
   assert.equal(versionAlias.status, 0);
   assert.match(versionAlias.stdout, /^openbridge 0.2.1/);
 
+  const versionHelp = run(['version', '-h']);
+  assert.equal(versionHelp.status, 0);
+  assert.match(versionHelp.stdout, /USAGE/);
+
   const bad = run(['--bogus', 'claude']);
   assert.equal(bad.status, 1);
   assert.match(bad.stderr, /Unknown openbridge flag/);
@@ -1275,6 +1279,37 @@ test('cli: --version, --help, unknown flag, and no-command behaviors', () => {
   assert.equal(none.stdout, '', 'no-command usage must not pollute stdout');
   assert.match(none.stderr, /openbridge claude/);
   assert.match(none.stderr, /USAGE/);
+});
+
+test('cli: subcommand help validates all arguments before running a command', async (t) => {
+  const home = await makeHome(t);
+  const env = { ...process.env, HOME: home, USERPROFILE: home, XDG_CACHE_HOME: home, OPENBRIDGE_OFFLINE: '1', PATH: home };
+  const run = (args) => spawnSync(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), ...args.split(' ')], {
+    cwd: home, env, encoding: 'utf8', timeout: 10000,
+  });
+
+  for (const args of [
+    'favorites --help', 'favorites ls -h', 'pin -h', 'unpin --help', 'help favorites',
+    'stats --reset -h', 'stats --help --since=7d', 'doctor --probe --help', 'doctor -h',
+  ]) {
+    const result = run(args);
+    assert.equal(result.status, 0, args);
+    assert.match(result.stdout, /^Usage: openbridge (favorites|stats|doctor)\b/, args);
+    assert.equal(result.stderr, '', args);
+  }
+
+  for (const args of [
+    'favorites list extra', 'favorites ls -h extra', 'favorites add p/m extra', 'favorites rm --bogus',
+    'pin p/m extra', 'unpin p/m extra', 'favorites unknown -h', 'help favorites list extra',
+    'stats --help --bogus', 'stats --bogus -h', 'stats -h --since', 'stats --since -h',
+    'doctor -h extra', 'doctor --bogus --help', '--help doctor --bogus',
+  ]) {
+    const result = run(args);
+    assert.equal(result.status, 1, args);
+    assert.equal(result.stdout, '', args);
+    assert.match(result.stderr, /Unknown|Unexpected|requires a value/, args);
+    assert.doesNotMatch(result.stderr, /\n\s+at /, args);
+  }
 });
 
 test('cli: explicit launch overrides must resolve before locating Claude, including on resume', async (t) => {
