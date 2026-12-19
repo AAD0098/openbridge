@@ -474,7 +474,7 @@ async function doDoctor(args = []) {
 async function doList(flags) {
   const install = detectInstallation({ env: process.env });
   for (const issue of install.discovery.configErrors || []) {
-    process.stderr.write(`[openbridge] invalid JSONC: ${issue.path} (${issue.error})\\n`);
+    process.stderr.write(`[openbridge] invalid JSONC: ${issue.path} (${issue.error})\n`);
   }
   if (!install.installed) {
     process.stderr.write(`${installationGuide(install.discovery)}\n`);
