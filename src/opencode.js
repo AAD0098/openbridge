@@ -685,19 +685,15 @@ export function modelIdsFromCache(modelsCache, { provider } = {}) {
       if (!m || typeof m !== 'object') continue;
       if (!isChatModel(m)) continue; // skip image/audio/embedding models
       const id = m.id || key;
-      const pricing = m.pricing || m.cost || {};
-      // models.dev stores prices as strings ("0", "0.00"); normalize before
-      // the zero-price (free) check.
-      const numeric = (v) => (typeof v === 'string' && v.trim() !== '' ? Number(v) : v);
-      const priceIn = numeric(pricing.input ?? pricing.text?.input?.price ?? pricing.input_price);
-      const priceOut = numeric(pricing.output ?? pricing.text?.output?.price ?? pricing.output_price);
-      const freeById = /(-free|big-pickle)$/i.test(id);
-      const freeByPrice = priceIn === 0 && priceOut === 0 && (priceIn !== undefined || priceOut !== undefined);
+      const pricing = normalizeFreePricing(m);
+      // Pricing metadata is authoritative when present; name heuristics are only
+      // a documented fallback for catalogs that expose no pricing metadata.
+      const free = pricing.known ? pricing.free : isFreeOpencodeModel(id, m);
       out.push({
         id,
         name: m.name || id,
         provider,
-        free: Boolean(freeById || freeByPrice),
+        free,
         tools: m.tool_call ?? m.capabilities?.tools?.supported ?? true,
         context: m.limit?.context ?? m.limit_context ?? null,
         source: 'cache',
@@ -731,14 +727,15 @@ export async function fetchZenModels({ baseUrl = ZEN_BASE_URL, token, timeoutMs 
       .filter((m) => m && typeof m.id === 'string')
       .filter((m) => isChatModel(m))
       .map((m) => {
-        const cost = m.cost || {};
-        const priceIn = cost.text?.input?.price;
-        const priceOut = cost.text?.output?.price;
+        const pricing = normalizeFreePricing(m);
+        // Pricing metadata is authoritative when present; name heuristics are only
+        // a documented fallback for catalogs that expose no pricing metadata.
+        const free = pricing.known ? pricing.free : isFreeOpencodeModel(m.id, m);
         return {
           id: m.id,
           name: m.name || m.id,
           provider: providerId,
-          free: (priceIn === 0 && priceOut === 0) || /(-free|big-pickle)/i.test(m.id),
+          free,
           tools: m.capabilities?.tools?.supported ?? m.tool_call ?? true,
           context: m.limit?.context ?? null,
           recommendedApi: m.recommended_api ?? null,
@@ -1604,7 +1601,7 @@ function normalizeServiceCatalog({ modelsJson, providersJson, credentialsJson })
       headers: safeHeaderMap(provider.headers, raw.headers),
       type: type || 'chat',
       status: status || 'active',
-      free: pid === 'opencode' ? isFreeOpencodeModel(modelId) : false,
+      free: pid === 'opencode' ? isFreeOpencodeModel(modelId, raw) : false,
       tools: raw.capabilities && raw.capabilities.tools === false ? false : true,
       context: raw.limit?.context ?? raw.limit_context ?? raw.context_window ?? raw.context ?? null,
       variants: raw.variants && typeof raw.variants === 'object' ? raw.variants : null,
@@ -1814,7 +1811,7 @@ export function listConnectedProviders({ discovery, env = process.env } = {}) {
         free: m.free === true,
       };
     }
-    const freeModels = new Set(liveModels.filter((m) => m.free || isFreeOpencodeModel(m.modelId)).map((m) => m.modelId));
+    const freeModels = new Set(liveModels.filter((m) => m.free === true).map((m) => m.modelId));
     byId.set(pid, {
       id: pid,
       label: info.label || labelOf(pid),
@@ -1977,11 +1974,15 @@ export async function syncProviderCatalog({ provider, discovery, timeoutMs = SYN
       const cacheM = cachedById.get(id) || {};
       // models.dev (cache) names are the friendliest; live/config fill gaps.
       const friendly = (m) => (m.name && m.name !== id ? m.name : null);
+      const explicitFree = Boolean(liveM.free || cacheM.free || conf.free);
+      const hasSource = Boolean(liveM.id || cacheM.id || conf.id);
       return {
         id,
         live: Boolean(liveM.id),
         name: friendly(cacheM) || friendly(liveM) || friendly(conf) || id,
-        free: Boolean(liveM.free || cacheM.free || conf.free || /(-free|big-pickle)$/i.test(id)),
+        // Trust normalized parser results. Name heuristics are only a documented
+        // fallback when no source metadata exists for this id at all.
+        free: explicitFree || (!hasSource && isFreeOpencodeModel(id)),
         // `opencode models` already vetted what OpenCode can use, so only the
         // live endpoint may veto a model (stale cache flags must not).
         tools: liveM.tools !== false,
@@ -2248,12 +2249,13 @@ export function modelsFromProviderConfig(config = {}, pid) {
     .filter(([, m]) => isChatModel(m && typeof m === 'object' ? m : {}))
     .map(([id, m]) => {
       const meta = m && typeof m === 'object' ? m : {};
+      const pricing = normalizeFreePricing(meta);
       return {
         id,
         modelId: id,
         provider: pid,
         name: typeof meta.name === 'string' && meta.name ? meta.name : id,
-        free: Boolean(meta.cost && Number(meta.cost.input) === 0 && Number(meta.cost.output) === 0),
+        free: pricing.known ? pricing.free : isFreeOpencodeModel(id, meta),
         tools: meta.tool_call !== false,
         context: meta.limit?.context ?? meta.context ?? meta.context_window ?? null,
         source: 'config',
@@ -2577,17 +2579,86 @@ export function noProvidersGuide(discovery) {
 // ---------------------------------------------------------------------------
 // Free-tier public lane + local `opencode serve` bridge
 // ---------------------------------------------------------------------------
+
+function toFinitePriceNumber(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
 /**
- * True for OpenCode free-tier models: an explicit free flag/zero price, a
- * `-free`/`-free-...` suffix, or the big-pickle freebie.
+ * Normalize free-tier pricing from a model/catalog metadata object.
+ *
+ * Handles flat and nested `pricing`/`cost` shapes and string/numeric zeroes:
+ * - flat:    { pricing: { input, output } } / { prompt, completion } / { input_price, output_price }
+ * - nested:  { cost: { text: { input: { price }, output: { price } } } }
+ * - direct:  { price: 0 } (legacy/simple shape)
+ *
+ * Returns `{ known, free }` where `known` means pricing metadata was present
+ * and parseable. When `known` is true, `free` is the authoritative answer and
+ * name-based heuristics must not override it.
+ */
+function pricingObjectInfo(pricing) {
+  if (!pricing || typeof pricing !== 'object' || Array.isArray(pricing)) {
+    return { known: false, free: false };
+  }
+  const input = toFinitePriceNumber(
+    pricing.input ?? pricing.prompt ?? pricing.input_price ?? pricing.text?.input?.price
+  );
+  const output = toFinitePriceNumber(
+    pricing.output ?? pricing.completion ?? pricing.output_price ?? pricing.text?.output?.price
+  );
+  if (input === null && output === null) return { known: false, free: false };
+  return { known: true, free: input === 0 && output === 0 };
+}
+
+export function normalizeFreePricing(meta = {}) {
+  if (!meta || typeof meta !== 'object') return { known: false, free: false };
+
+  // Direct legacy price field (e.g. { price: 0 }).
+  if (Object.prototype.hasOwnProperty.call(meta, 'price')) {
+    const direct = toFinitePriceNumber(meta.price);
+    if (direct !== null) return { known: true, free: direct === 0 };
+  }
+
+  const pricing = meta.pricing ?? meta.cost;
+  if (Array.isArray(pricing)) {
+    // The OpenCode service exposes cost as an array of variant pricing records
+    // (e.g. [{ input: 0, output: 0, cache: ... }]). All parseable entries must
+    // be zero for the model to be free.
+    const parsed = pricing.map(pricingObjectInfo).filter((entry) => entry.known);
+    if (!parsed.length) return { known: false, free: false };
+    return { known: true, free: parsed.every((entry) => entry.free) };
+  }
+  return pricingObjectInfo(pricing);
+}
+
+/**
+ * True for OpenCode free-tier models.
+ *
+ * Pricing metadata is authoritative when present (flat/nested pricing or cost,
+ * string or numeric zeroes). Name-based heuristics (`-free` / `big-pickle`)
+ * are only a documented fallback for catalog entries that expose no pricing.
  */
 export function isFreeOpencodeModel(modelId, meta = {}) {
   const id = String(modelId || '').toLowerCase();
+  if (!id && !(meta && typeof meta === 'object')) return false;
+  if (meta && meta.free === true) return true;
+
+  const pricing = normalizeFreePricing(meta);
+  if (pricing.known) return pricing.free;
+  // An explicit non-free flag from a normalized catalog is authoritative when
+  // no pricing metadata is available (so a paid `*-free` id is not misrouted).
+  if (meta && meta.free === false) return false;
+
   if (!id) return false;
-  if (meta && (meta.free === true || meta.price === 0 || meta.price === '0')) return true;
+  // Documented fallback: some catalogs expose free-tier models only by name
+  // (no pricing metadata). Do not use when pricing metadata is present.
   if (id === 'big-pickle') return true;
   if (/(^|[-_/])free([-_/]|$)/.test(id)) return true;
-  if (/-free$/.test(id)) return true;
   return false;
 }
 
