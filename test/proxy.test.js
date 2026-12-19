@@ -130,7 +130,7 @@ import {
   supportsAnsi,
   visibleWidth,
 } from '../src/ui.js';
-import { handleEntrypointError, parseCli } from '../bin/cli.js';
+import { handleEntrypointError, parseCli, runDoctor } from '../bin/cli.js';
 
 const PROJECT_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -7203,4 +7203,52 @@ test('killProcessTree & lifecycle: POSIX/Windows tree kill, closeServe abort, an
   if (alive) { try { process.kill(pid, 'SIGKILL'); } catch {} }
   assert.equal(alive, false, `grandchild process ${pid} should be killed on timeout`);
 });
+
+test('doctor: healthy JSON/text output, secret redaction, --probe, and failure/warn diagnostics', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'ob-doc-')); t.after(() => rm(root, { recursive: true, force: true }));
+  const bin = join(root, 'bin'), home = join(root, 'home'), cache = join(root, 'cache'), cfgDir = join(home, '.config', 'opencode');
+  await mkdir(bin, { recursive: true }); await mkdir(cfgDir, { recursive: true }); await mkdir(join(cache, 'openbridge'), { recursive: true });
+  const ext = process.platform === 'win32' ? '.cmd' : '';
+  const ocBin = join(bin, `opencode${ext}`), clBin = join(bin, `claude${ext}`);
+  const verScript = (v) => process.platform === 'win32' ? `@echo off\r\necho ${v}\r\n` : `#!/bin/sh\necho ${v}\n`;
+  await writeFile(ocBin, verScript('1.4.0')); await writeFile(clBin, verScript('2.1.250'));
+  if (process.platform !== 'win32') { await chmod(ocBin, 0o755); await chmod(clBin, 0o755); }
+  const srv = await startServer((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"data":[{"id":"m1"}]}'); });
+  t.after(() => srv.close());
+  await writeFile(join(cfgDir, 'opencode.json'), JSON.stringify({ provider: { localp: { options: { baseURL: `http://127.0.0.1:${portOf(srv)}/v1`, apiKey: 'local-secret-999' }, models: { m1: { name: 'M1' } } } } }));
+  const stateFile = join(cache, 'openbridge', 'state.json');
+  await writeFile(stateFile, JSON.stringify({ lastModel: 'localp/m1' }));
+  const baseEnv = { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_DATA_HOME: join(home, '.local', 'share'), XDG_CACHE_HOME: cache, APPDATA: join(home, 'AppData'), LOCALAPPDATA: join(home, 'LocalAppData'), PATH: `${bin}${delimiter}${process.env.PATH || ''}`, CLAUDE_PATH: clBin, OPENBRIDGE_UPSTREAM_URL: '' };
+  const runCli = (extraEnv, ...args) => new Promise((res, rej) => { const c = spawn(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), ...args], { env: { ...baseEnv, ...extraEnv }, timeout: 12000 }); let stdout = '', stderr = ''; c.stdout.on('data', (d) => (stdout += d)); c.stderr.on('data', (d) => (stderr += d)); c.once('error', rej); c.once('close', (status) => res({ status, stdout, stderr })); });
+
+  const jsonRes = await runCli({ OPENBRIDGE_ZEN_API_KEY: 'secret-zen-123', ANTHROPIC_API_KEY: 'secret-ant-456' }, 'doctor', '--json');
+  assert.equal(jsonRes.status, 0);
+  assert.ok(!jsonRes.stdout.includes('secret-zen-123') && !jsonRes.stdout.includes('secret-ant-456') && !jsonRes.stdout.includes('local-secret-999'));
+  const report = JSON.parse(jsonRes.stdout);
+  assert.equal(report.ok, true);
+  assert.deepEqual(report.checks.map((c) => [c.id, c.status]), [['node', 'PASS'], ['openbridge', 'PASS'], ['opencode', 'PASS'], ['claude', 'PASS'], ['providers', 'PASS'], ['state', 'PASS'], ['proxy', 'PASS']]);
+  assert.equal(report.env.OPENBRIDGE_ZEN_API_KEY, '[redacted]');
+  const probeRes = await runCli({ OPENBRIDGE_ZEN_API_KEY: '', OPENCODE_ZEN_API_KEY: '' }, 'doctor', '--json', '--probe');
+  assert.equal(probeRes.status, 0);
+  assert.equal(JSON.parse(probeRes.stdout).checks.find((c) => c.id === 'providers').status, 'PASS');
+  assert.match((await runCli({}, 'doctor')).stdout, /\[PASS\] OpenCode:/);
+  assert.equal((await runCli({}, 'doctor', '--help')).status, 0);
+  assert.equal((await runCli({}, 'doctor', '--bogus')).status, 1);
+
+  const empty = join(root, 'empty'); await mkdir(empty, { recursive: true });
+  await writeFile(stateFile, '{bad-json');
+  const failReport = await runDoctor({ env: { HOME: empty, USERPROFILE: empty, XDG_CONFIG_HOME: empty, XDG_DATA_HOME: empty, XDG_CACHE_HOME: cache, APPDATA: empty, LOCALAPPDATA: empty, PATH: '', OPENBRIDGE_UPSTREAM_URL: 'not-a-url' } });
+  assert.equal(failReport.ok, false);
+  for (const id of ['opencode', 'claude', 'providers', 'state', 'proxy']) assert.equal(failReport.checks.find((c) => c.id === id).status, 'FAIL');
+  assert.ok(failReport.nextSteps.length >= 4);
+
+  await writeFile(stateFile, '{}');
+  await writeFile(`${stateFile}.lock`, '999999');
+  const old = new Date(Date.now() - 120000);
+  await utimes(`${stateFile}.lock`, old, old);
+  const warnReport = await runDoctor({ env: baseEnv });
+  assert.equal(warnReport.ok, true);
+  assert.equal(warnReport.checks.find((c) => c.id === 'state').status, 'WARN');
+});
+
 
