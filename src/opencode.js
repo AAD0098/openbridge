@@ -1,7 +1,7 @@
 // src/opencode.js — local OpenCode discovery & auth reader.
 //
-// Zero-dependency. Every reader is defensive: a missing or malformed file is
-// simply "not found", never a crash. All functions accept injected
+// Zero-dependency. Every reader is defensive: malformed config files are
+// recorded for diagnostics instead of crashing. All functions accept injected
 // { homedir, env, platform } so tests can point discovery at mock files.
 
 import { randomUUID } from 'node:crypto';
@@ -422,18 +422,35 @@ export function mergeOpenCodeConfig(target = {}, source = {}) {
   return target;
 }
 
+function readJsoncFileResult(path) {
+  try {
+    const text = stripJsoncTrailingCommas(stripJsoncComments(readFileSync(path, 'utf8')));
+    const config = JSON.parse(text);
+    if (!config || typeof config !== 'object' || Array.isArray(config)) {
+      return { config: null, error: 'expected a JSON object' };
+    }
+    return { config, error: null };
+  } catch (err) {
+    return { config: null, error: err instanceof Error ? err.message : 'invalid JSONC' };
+  }
+}
+
 /** Load and merge every global + project opencode.json[c]; JSONC comments allowed. */
 export function loadOpenCodeConfigs({ homedir, env, platform, cwd } = {}) {
   const paths = findConfigPaths({ homedir, env, platform, cwd });
   const config = {};
-  const loaded = [];
-  for (const p of paths) {
-    const parsed = readJsoncFile(p);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
-    mergeOpenCodeConfig(config, parsed);
-    loaded.push(p);
+  const loadedPaths = [];
+  const errors = [];
+  for (const path of paths) {
+    const result = readJsoncFileResult(path);
+    if (!result.config) {
+      errors.push({ path, error: result.error });
+      continue;
+    }
+    mergeOpenCodeConfig(config, result.config);
+    loadedPaths.push(path);
   }
-  return { config, paths: loaded };
+  return { config, paths, loadedPaths, errors };
 }
 
 const defaultLoadSqlite = () => createRequire(import.meta.url)('node:sqlite');
@@ -542,6 +559,8 @@ export function findOpenCode({ homedir, env = process.env, platform = process.pl
     dbAuthError: dbResult.error,
     configPath,
     configPaths,
+    configLoadedPaths: loadedConfigs.loadedPaths,
+    configErrors: loadedConfigs.errors,
     modelsPath,
     auth,
     authSources,

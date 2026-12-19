@@ -7440,3 +7440,70 @@ test('opencode.db diagnostics: surfaces ERR_UNKNOWN_BUILTIN_MODULE, parse failur
 });
 
 
+
+test('invalid OpenCode JSONC files remain visible to discovery, doctor, list, and launch', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'ob-invalid-config-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, 'home');
+  const project = join(root, 'project');
+  const configDir = join(home, '.config', 'opencode');
+  await mkdir(configDir, { recursive: true });
+  await mkdir(project, { recursive: true });
+
+  const validConfig = join(configDir, 'opencode.json');
+  const invalidGlobal = join(configDir, 'opencode.jsonc');
+  const invalidProject = join(project, 'opencode.jsonc');
+  await writeFile(validConfig, [
+    '{',
+    '  // JSONC comments and trailing commas remain supported',
+    '  "model": "opencode/test-model",',
+    '  "provider": {},',
+    '}',
+  ].join('\n'));
+  await writeFile(invalidGlobal, '{ "model": }');
+  await writeFile(invalidProject, '{ "provider": [ }');
+
+  const discovery = findOpenCode({
+    homedir: home,
+    env: { XDG_CONFIG_HOME: join(home, '.config'), XDG_DATA_HOME: join(home, '.local', 'share') },
+    platform: 'linux',
+    cwd: project,
+  });
+  assert.equal(discovery.found, true, 'a malformed config still counts as a discovered installation');
+  assert.equal(discovery.config.model, 'opencode/test-model', 'valid config still loads beside malformed files');
+  assert.deepEqual(discovery.configLoadedPaths, [validConfig]);
+  assert.deepEqual(discovery.configErrors.map((issue) => issue.path), [invalidGlobal, invalidProject]);
+  assert.ok(discovery.configErrors.every((issue) => issue.error), 'each invalid config includes a parse error');
+
+  const env = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    XDG_CONFIG_HOME: join(home, '.config'),
+    XDG_DATA_HOME: join(home, '.local', 'share'),
+    XDG_CACHE_HOME: join(home, '.cache'),
+    APPDATA: join(home, 'AppData'),
+    LOCALAPPDATA: join(home, 'LocalAppData'),
+    PATH: '',
+    OPENBRIDGE_LIVE_CATALOG: '0',
+    OPENBRIDGE_OFFLINE: '1',
+  };
+  const runCli = (...args) => spawnSync(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), ...args], {
+    encoding: 'utf8',
+    env,
+    timeout: 12000,
+  });
+
+  const doctor = runCli('doctor', '--json');
+  assert.equal(doctor.status, 1);
+  const report = JSON.parse(doctor.stdout);
+  const proxyCheck = report.checks.find((check) => check.id === 'proxy');
+  assert.equal(proxyCheck.status, 'FAIL');
+  assert.ok(proxyCheck.detail.includes(`invalid JSONC: ${invalidGlobal}`));
+
+  const list = runCli('--list');
+  assert.ok(list.stderr.includes(`invalid JSONC: ${invalidGlobal}`));
+
+  const launch = runCli('claude');
+  assert.ok(launch.stderr.includes(`invalid JSONC: ${invalidGlobal}`));
+});

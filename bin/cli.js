@@ -33,7 +33,6 @@ import {
   normalizeServedModel,
   openbridgeStatePath,
   readFavorites,
-  readJsoncFile,
   readRememberedModel,
   readSessionModel,
   readStats,
@@ -450,11 +449,11 @@ export async function runDoctor({ env = process.env, probe = false, loadSqlite }
   else add('state', 'State & cache', 'PASS', `${stateFile} (${stateExists ? 'valid JSON' : 'missing; dir ready'}, writable)`);
 
   const bind = await checkLocalBind();
-  const badConfigs = (install.discovery.configPaths || []).filter((p) => readJsoncFile(p) === null);
+  const badConfigs = install.discovery.configErrors || [];
   const badUrls = urlOverrides.filter((k) => { try { const u = new URL(env[k]); return u.protocol !== 'http:' && u.protocol !== 'https:'; } catch { return true; } });
   if (!bind.ok || badConfigs.length || badUrls.length) {
-    const issues = [...(!bind.ok ? [`127.0.0.1 bind failed (${bind.error})`] : []), ...badConfigs.map((p) => `invalid JSONC: ${p}`), ...badUrls.map((k) => `invalid URL: ${k}`)];
-    add('proxy', 'Local proxy & config', 'FAIL', issues.join('; '), 'Ensure 127.0.0.1 TCP bind is allowed and config/URL overrides are valid.');
+    const issues = [...(!bind.ok ? [`127.0.0.1 bind failed (${bind.error})`] : []), ...badConfigs.map(({ path }) => `invalid JSONC: ${path}`), ...badUrls.map((k) => `invalid URL: ${k}`)];
+    add('proxy', 'Local proxy & config', 'FAIL', issues.join('; '), 'Ensure 127.0.0.1 TCP bind is allowed and fix invalid OpenCode JSONC files and URL overrides.');
   } else {
     add('proxy', 'Local proxy & config', 'PASS', `127.0.0.1 bind ok (ephemeral port ${bind.port}), config ok`);
   }
@@ -488,6 +487,9 @@ async function doDoctor(args = []) {
 
 async function doList(flags) {
   const install = detectInstallation({ env: process.env });
+  for (const issue of install.discovery.configErrors || []) {
+    process.stderr.write(`[openbridge] invalid JSONC: ${issue.path} (${issue.error})\n`);
+  }
   if (!install.installed) {
     process.stderr.write(`${installationGuide(install.discovery)}\n`);
     process.exitCode = 1;
@@ -701,6 +703,9 @@ async function main() {
   // ---- Step 1: OpenCode installation check --------------------------------
   const stepInstall = ui.beginStep('Checking OpenCode installation');
   const install = detectInstallation({ env: process.env });
+  for (const issue of install.discovery.configErrors || []) {
+    warn(`invalid JSONC: ${issue.path} (${issue.error})`);
+  }
   if (!install.installed) {
     stepInstall.fail('not found');
     cleanupUi();
