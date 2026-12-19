@@ -632,7 +632,7 @@ async function doList(flags) {
     lines.push(`Default route: ${servedModelId(initial.provider, initial.modelId)} (${initial.source})`);
     lines.push(`Haiku/background route: ${servedModelId(small.provider || initial.provider, small.modelId)}`);
   } else {
-    lines.push('Default route: (none resolved) — pass --model <provider>/<model>');
+    lines.push('Default route: (none resolved) — pass --model <provider>/<model> or connect a provider');
   }
   const favSet = new Set(readFavorites({ env: process.env }).map((f) => servedModelId(f.provider, f.modelId).toLowerCase()));
   const isFav = (m) => favSet.has(servedModelId(m.provider, m.modelId).toLowerCase());
@@ -642,7 +642,7 @@ async function doList(flags) {
   if (listed.length > 40) lines.push(`  … and ${listed.length - 40} more`);
 
   process.stdout.write(`${lines.join('\n')}\n`);
-  process.exitCode = 0;
+  process.exitCode = initial ? 0 : 1;
 }
 
 async function main() {
