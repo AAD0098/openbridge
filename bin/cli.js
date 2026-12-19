@@ -303,6 +303,17 @@ async function hydrateDiscoveryWithLiveCatalog(install, { env = process.env, ref
   return catalog;
 }
 
+/**
+ * Choose where the preflight banner writes and whether it may animate.
+ * Interactivity follows the stream the banner actually targets: with stdout
+ * piped (JSON consumers) the banner must stay plain even when stderr is a TTY,
+ * and print mode never animates because stdout belongs to claude's output.
+ */
+export function preflightTarget({ printMode = false, stdout = process.stdout, stderr = process.stderr, env = process.env } = {}) {
+  const bannerStream = printMode ? stderr : stdout;
+  return { bannerStream, interactive: !printMode && supportsAnsi(bannerStream, env) };
+}
+
 /** Short, human-readable live-catalog status appended to doctor provider details. */
 function liveCatalogStatus(catalog, env = process.env) {
   if (env.OPENBRIDGE_LIVE_CATALOG === '0') return 'live catalog disabled';
@@ -673,12 +684,12 @@ async function main() {
   // normal launches (keeping --verbose stderr logs clean); print mode keeps
   // stdout pristine and falls back to a clean non-animated frame on stderr.
   const printMode = isPrintMode(claudeArgs);
-  const interactive = supportsAnsi(process.stderr, process.env) && !printMode;
+  const { bannerStream, interactive } = preflightTarget({ printMode, env: process.env });
   const ui = createPreflight({
     enabled: interactive,
     version: VERSION,
     env: process.env,
-    bannerStream: printMode ? process.stderr : process.stdout,
+    bannerStream,
     bannerAnimate: !printMode,
   });
   let uiCleaned = false;
