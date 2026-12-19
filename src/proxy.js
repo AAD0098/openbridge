@@ -450,6 +450,19 @@ function positiveInt(value) {
   return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
+/**
+ * Reject a malformed `max_tokens` before the request reaches the upstream
+ * provider: the value must be a positive, finite, safe integer. An omitted
+ * value keeps the translator default; anything else fails with a 400.
+ */
+function validateMaxTokens(body) {
+  const raw = body?.max_tokens;
+  if (raw === undefined) return;
+  if (typeof raw !== 'number' || positiveInt(raw) === null) {
+    throw httpError(400, 'OpenBridge: max_tokens must be a positive finite integer');
+  }
+}
+
 /** Estimated decoded size of a base64 string, without allocating a buffer. */
 function base64DecodedBytes(data) {
   if (typeof data !== 'string' || !data) return 0;
@@ -667,6 +680,7 @@ function convertMessage(msg, out, { targetModel = '' } = {}) {
  */
 export function anthropicToOpenai(body, { model, haikuModel, maxImageBytes, maxImagesPerRequest } = {}) {
   validateInlineImages(body, { maxImageBytes, maxImagesPerRequest });
+  validateMaxTokens(body);
   // Tier-aware target resolution for direct/legacy callers; the proxy router
   // passes an already-resolved model and haikuModel === model.
   const requested = String(body.model || '').toLowerCase().trim();
@@ -675,7 +689,7 @@ export function anthropicToOpenai(body, { model, haikuModel, maxImageBytes, maxI
     model: target,
     messages: [],
     stream: Boolean(body.stream),
-    max_tokens: typeof body.max_tokens === 'number' ? body.max_tokens : 8192,
+    max_tokens: body.max_tokens === undefined ? 8192 : body.max_tokens,
   };
   if (out.stream) out.stream_options = { include_usage: true };
 
@@ -3206,6 +3220,7 @@ async function handleMessages(req, res, opts, log) {
   }
   try {
     validateInlineImages(body, opts);
+    validateMaxTokens(body);
   } catch (err) {
     sendAnthropicError(res, err.statusCode || 400, 'invalid_request_error', err.message);
     return;

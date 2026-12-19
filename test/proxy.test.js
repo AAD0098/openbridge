@@ -526,6 +526,20 @@ test('anthropicToOpenai: tool_choice variants, url images, stop slicing, default
   assert.equal(out2.messages[0].content, 'be brief');
 });
 
+test('anthropicToOpenai: rejects non-positive, non-integer and non-finite max_tokens with 400', () => {
+  const ok = anthropicToOpenai(fullAnthropicBody({ max_tokens: 2048 }), { model: 'm', haikuModel: 'm' });
+  assert.equal(ok.max_tokens, 2048);
+
+  const invalid = [0, -5, 1.5, NaN, Infinity, null, 'bad', Number.MAX_SAFE_INTEGER + 1];
+  for (const max_tokens of invalid) {
+    assert.throws(
+      () => anthropicToOpenai(fullAnthropicBody({ max_tokens }), { model: 'm', haikuModel: 'm' }),
+      (err) => err.statusCode === 400 && /max_tokens must be a positive finite integer/.test(err.message),
+      `max_tokens=${JSON.stringify(max_tokens)} should be rejected`,
+    );
+  }
+});
+
 test('openaiToAnthropic: content + tool_calls with usage and stop_reason mapping', () => {
   const resp = {
     id: 'chatcmpl-9',
@@ -768,6 +782,34 @@ test('count_tokens rejects malformed JSON and structurally invalid bodies with 4
   const empty = await request(proxy.port, { path: '/v1/messages/count_tokens', body: { messages: [] } });
   assert.equal(empty.status, 200);
   assert.equal(empty.json().input_tokens, 1);
+});
+
+test('messages: invalid max_tokens is rejected with 400 before any upstream call', async (t) => {
+  let fetchCalls = 0;
+  const proxy = await startProxy({
+    baseUrl: 'http://127.0.0.1:1',
+    token: 'tok',
+    model: 'm',
+    haikuModel: 'm',
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      throw new Error('upstream must not be called');
+    },
+  });
+  t.after(() => proxy.close());
+
+  const invalid = [0, -5, 1.5, NaN, Infinity, null, 'bad', Number.MAX_SAFE_INTEGER + 1];
+  for (const max_tokens of invalid) {
+    const reply = await request(proxy.port, { body: fullAnthropicBody({ max_tokens }) });
+    assert.equal(reply.status, 400, `max_tokens=${JSON.stringify(max_tokens)}`);
+    assert.equal(reply.json().error.type, 'invalid_request_error');
+    assert.match(reply.json().error.message, /max_tokens/);
+  }
+  assert.equal(fetchCalls, 0);
+
+  const valid = await request(proxy.port, { body: fullAnthropicBody({ max_tokens: 2048 }) });
+  // Validation passed; the unreachable stub can only fail with a transport error, not a 400.
+  assert.notEqual(valid.status, 400);
 });
 
 // ---------------------------------------------------------------------------
