@@ -594,7 +594,7 @@ async function doList(flags) {
   const isFav = (m) => favSet.has(servedModelId(m.provider, m.modelId).toLowerCase());
   const listed = (flags.favorites ? sync.models.filter(isFav) : [...sync.models]).sort((a, b) => Number(isFav(b)) - Number(isFav(a)));
   lines.push('', `Models (${listed.length} ${flags.favorites ? 'favorite' : 'chat-capable'} across providers):`);
-  for (const m of listed.slice(0, 40)) lines.push(`  ${servedModelId(m.provider, m.modelId)}${m.name && m.name !== m.modelId ? ` — ${m.name}` : ''}${m.free ? ' [free]' : ''}${isFav(m) ? ' [favorite]' : ''}`);
+  for (const m of listed.slice(0, 40)) lines.push(`  ${servedModelId(m.provider, m.modelId)}${m.name && m.name !== m.modelId ? ` — ${m.name}` : ''}${isFav(m) ? ' [favorite]' : ''}`);
   if (listed.length > 40) lines.push(`  … and ${listed.length - 40} more`);
 
   process.stdout.write(`${lines.join('\n')}\n`);
