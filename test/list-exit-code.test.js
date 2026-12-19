@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import http from 'node:http';
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,9 +27,6 @@ test('--list exits non-zero when no default model can be resolved', async () => 
     await mkdir(binDir, { recursive: true });
     await mkdir(cfgDir, { recursive: true });
     await mkdir(dataDir, { recursive: true });
-    const fakeOpencode = join(binDir, 'opencode');
-    await writeFile(fakeOpencode, '#!/bin/sh\nexit 0\n', 'utf8');
-    await chmod(fakeOpencode, 0o755);
     await writeFile(
       join(cfgDir, 'opencode.json'),
       JSON.stringify({
@@ -45,18 +42,21 @@ test('--list exits non-zero when no default model can be resolved', async () => 
     );
     await writeFile(
       join(dataDir, 'auth.json'),
-      JSON.stringify({ empty: { type: 'api', key: 'sk-test-empty' } }),
+      JSON.stringify({ empty: { type: 'api', key: 'test-key-empty' } }),
       'utf8',
     );
 
     await assert.rejects(
       () =>
         execFileAsync(process.execPath, [CLI, '--list'], {
+          cwd: home,
           env: {
-            PATH: `${binDir}:${process.env.PATH || ''}`,
+            PATH: binDir,
             HOME: home,
+            USERPROFILE: home,
             XDG_CONFIG_HOME: join(home, '.config'),
             XDG_DATA_HOME: join(home, '.local', 'share'),
+            XDG_CACHE_HOME: join(home, '.cache'),
             OPENBRIDGE_OFFLINE: '1',
             OPENBRIDGE_LIVE_CATALOG: '0',
           },
@@ -69,7 +69,7 @@ test('--list exits non-zero when no default model can be resolved', async () => 
       },
     );
   } finally {
-    server.close();
+    await new Promise((resolve) => server.close(resolve));
     await rm(home, { recursive: true, force: true });
   }
 });
