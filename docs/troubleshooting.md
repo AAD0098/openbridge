@@ -139,6 +139,11 @@ node --version
 Node 18 is end-of-life and is not supported. Upgrade with your package manager,
 `nvm`, `fnm`, or the installer from [nodejs.org](https://nodejs.org).
 
+Reading OpenCode's `opencode.db` SQLite credential store offline requires
+`node:sqlite` (**Node.js 22.5+**). On Node 20–22.4, OpenBridge still works with
+the live OpenCode service, `auth.json`, or provider environment variables, and
+`openbridge doctor` warns if `opencode.db` cannot be read offline.
+
 ## Windows: PowerShell, shims, and DEP0190
 
 - Use PowerShell 7 or Windows PowerShell 5.1; both work.

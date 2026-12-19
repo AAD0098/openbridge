@@ -44,7 +44,7 @@ behind. It reads the setup you already have.
 
 ## Quick start
 
-Requires **Node.js 20+**, an OpenCode CLI that is signed in, and the Claude Code CLI.
+Requires **Node.js 20+** (22.5+ recommended for offline `opencode.db` SQLite credential discovery), an OpenCode CLI that is signed in, and the Claude Code CLI.
 
 ```bash
 # 1. one-time: connect at least one provider
@@ -107,7 +107,7 @@ Windows. To also clear saved per-session model history, delete
 
 | Requirement | Check | Install |
 | --- | --- | --- |
-| Node.js 20+ | `node --version` | [nodejs.org](https://nodejs.org) or `winget install OpenJS.NodeJS` |
+| Node.js 20+ (22.5+ for offline `opencode.db`) | `node --version` | [nodejs.org](https://nodejs.org) or `winget install OpenJS.NodeJS` |
 | OpenCode CLI, signed in | `opencode --version` | `npm i -g opencode-ai`, then `opencode auth login` |
 | Claude Code CLI | `claude --version` | `npm i -g @anthropic-ai/claude-code` |
 
