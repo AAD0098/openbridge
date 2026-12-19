@@ -588,8 +588,12 @@ test('modelFamily / estimateTokens / parseSseEvents', () => {
   const basic = estimateTokens({ messages: [{ role: 'user', content: 'hello' }] });
   assert.ok(estimateTokens({ messages: [{ role: 'user', content: 'hello' }], tools: [{ name: 'lookup', input_schema: { properties: { query: { type: 'string' } } } }] }) > basic);
   assert.ok(estimateTokens({ messages: [{ role: 'assistant', content: [{ type: 'thinking', thinking: 'reasoning text' }] }] }) > basic);
+  assert.ok(estimateTokens({ messages: [{ role: 'assistant', content: [{ type: 'redacted_thinking', data: 'opaque reasoning payload' }] }] }) > basic);
+  assert.ok(estimateTokens({ messages: [], tool_choice: { type: 'tool', name: 'lookup' } }) > 1);
   assert.ok(estimateTokens({ system: [{ type: 'text', text: 'system instructions' }], messages: [] }) > 1);
   assert.ok(estimateTokens({ messages: [{ role: 'user', content: [{ type: 'tool_result', content: [{ type: 'text', text: 'nested result words' }] }] }] }) > basic);
+  assert.ok(estimateTokens({ messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aGVsbG8=' } }] }] }) > basic);
+  assert.ok(estimateTokens({ messages: [{ role: 'user', content: [{ type: 'tool_result', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aGVsbG8=' } }] }] }] }) > basic);
 
   const events = parseSseEvents('event: message_start\ndata: {"type":"message_start"}\n\ndata: {"a":1}\n\n: comment\n\n');
   assert.equal(events.length, 2);
@@ -739,11 +743,23 @@ test('integration: count_tokens answers locally, upstream errors and outages map
   assert.equal(dead.json().error.type, 'api_error');
 });
 
-test('count_tokens rejects malformed JSON with 400', async (t) => {
+test('count_tokens rejects malformed JSON and structurally invalid bodies with 400', async (t) => {
   const proxy = await startProxy({ baseUrl: 'http://127.0.0.1:1', token: 'tok', model: 'm', haikuModel: 'm' });
   t.after(() => proxy.close());
-  const res = await request(proxy.port, { path: '/v1/messages/count_tokens', body: '{' });
-  assert.equal(res.status, 400);
+  const check400 = async (body) => {
+    const res = await request(proxy.port, { path: '/v1/messages/count_tokens', body });
+    assert.equal(res.status, 400, `expected 400 for ${JSON.stringify(body)}`);
+    assert.equal(res.json().error.type, 'invalid_request_error');
+  };
+  await check400('{');
+  await check400('');
+  await check400([]);
+  await check400({ messages: 'not-an-array' });
+  await check400({ messages: [], tools: 'not-an-array' });
+  await check400({ messages: [], system: 42 });
+  const empty = await request(proxy.port, { path: '/v1/messages/count_tokens', body: { messages: [] } });
+  assert.equal(empty.status, 200);
+  assert.equal(empty.json().input_tokens, 1);
 });
 
 // ---------------------------------------------------------------------------
