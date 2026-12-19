@@ -260,6 +260,23 @@ They are removed on normal exit and signal shutdown; a startup sweep removes
 stale launch-settings files/directories older than 24 hours left by crashes
 while preserving fresh ones and `state.json`.
 
+Process-tree cleanup is shared by `opencode serve` and `opencode models`:
+
+- **POSIX (Linux/macOS):** children are spawned in their own process group
+  (`detached: true`). Cleanup sends `SIGTERM` to the whole group
+  (`process.kill(-pid, 'SIGTERM')`) and escalates to `SIGKILL` after a 1.5s
+  grace period if the child has not exited; exit/close events cancel the
+  escalation timer. If the child was not a group leader, it falls back to
+  `child.kill()`.
+- **Windows:** cleanup runs `taskkill /pid <pid> /T /F` so `.cmd`/`.bat` shims
+  and their real child processes are terminated together. If `taskkill` cannot
+  be spawned, errors, or exits non-zero, cleanup falls back to `child.kill`.
+- **Pending `opencode serve` startup:** `closeServe` aborts the startup
+  `AbortController`, kills the spawning child, awaits pending startup for up to
+  500ms, and closes any server that resolves late instead of caching it.
+  Startup timeout/abort paths remove data and abort listeners and clear timers;
+  `server.close()` and `proxy.close()` are safe to call more than once.
+
 ## Testing
 
 `test/proxy.test.js` is a dependency-free `node:test` suite covering:

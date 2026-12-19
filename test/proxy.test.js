@@ -26,6 +26,7 @@ import {
   installationGuide,
   isChatModel,
   isFreeOpencodeModel,
+  killProcessTree,
   listConnectedProviders,
   mergeDiscoveryAuth,
   modelIdsFromCache,
@@ -6891,5 +6892,72 @@ test('favorites: state preservation, dedupe/cap, /v1/models, auto-selection, and
   assert.ok((await run('favorites', 'remove', 'beta/beta-model')).status === 0 && (await run('favorites', 'remove', 'beta/beta-model')).status === 1);
   assert.ok(/Pinned claude-code\/beta\/beta-model/.test((await run('pin', 'beta/beta-model')).stdout));
   assert.ok((await run('unpin', 'beta/beta-model')).status === 0);
+});
+
+test('killProcessTree & lifecycle: POSIX/Windows tree kill, closeServe abort, and models timeout', async (t) => {
+  const posixSignals = [];
+  const posixChild = Object.assign(new EventEmitter(), { pid: 4242, exitCode: null, signalCode: null, kill: (s) => posixSignals.push(['child', s]) });
+  killProcessTree(posixChild, 'linux', { graceMs: 25, killImpl: (pid, s) => posixSignals.push([pid, s]) });
+  assert.deepEqual(posixSignals, [[-4242, 'SIGTERM']]);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.deepEqual(posixSignals, [[-4242, 'SIGTERM'], [-4242, 'SIGKILL']]);
+
+  const cleanSignals = [];
+  const cleanChild = Object.assign(new EventEmitter(), { pid: 4343, exitCode: null, signalCode: null, kill: (s) => cleanSignals.push(['child', s]) });
+  killProcessTree(cleanChild, 'linux', { graceMs: 30, killImpl: (pid, s) => cleanSignals.push([pid, s]) });
+  cleanChild.emit('exit', 0, 'SIGTERM');
+  await new Promise((r) => setTimeout(r, 60));
+  assert.deepEqual(cleanSignals, [[-4343, 'SIGTERM']]);
+
+  const winCalls = [], winFallback = [], killer = new EventEmitter();
+  const winChild = Object.assign(new EventEmitter(), { pid: 5151, exitCode: null, signalCode: null, kill: (s) => winFallback.push(s) });
+  killProcessTree(winChild, 'win32', { spawnImpl: (f, a) => { winCalls.push([f, a]); return killer; } });
+  assert.deepEqual(winCalls, [['taskkill', ['/pid', '5151', '/T', '/F']]]);
+  killer.emit('exit', 1);
+  assert.deepEqual(winFallback, ['SIGKILL']);
+
+  let receivedSignal = null, fakeChildKilled = false;
+  const fakeChild = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), pid: 88888, exitCode: null, signalCode: null, kill: () => { fakeChildKilled = true; } });
+  const proxy = await startProxy({
+    providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'oc_sk_x', compat: 'openai' }]]),
+    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+    models: [{ id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true }],
+    freeLaneBases: ['https://inference.test/v1'],
+    gatewayRetryDelayMs: 0,
+    startOpencodeServerImpl: ({ signal }) => {
+      receivedSignal = signal;
+      return startOpencodeServer({ binary: 'opencode', platform: 'linux', timeoutMs: 10000, signal, spawnImpl: () => fakeChild });
+    },
+    fetchImpl: serveFacadeFetch(),
+  });
+  const reqPromise = request(proxy.port, { body: { model: 'claude-code/opencode/iceman-free', stream: false, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] } });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(receivedSignal && !receivedSignal.aborted);
+  await proxy.close();
+  await proxy.close(); // idempotent close
+  assert.equal(receivedSignal.aborted, true);
+  assert.equal(fakeChildKilled, true);
+  await reqPromise.catch(() => {});
+
+  const dir = await mkdtemp(join(tmpdir(), 'openbridge-models-tree-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const pidFile = join(dir, 'grandchild.pid');
+  const sleeper = join(dir, 'sleep.cjs');
+  await writeFile(sleeper, `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => {}, 30000);`);
+  const shim = join(dir, process.platform === 'win32' ? 'opencode.cmd' : 'opencode');
+  await writeFile(shim, process.platform === 'win32' ? `@echo off\r\n"${process.execPath}" "${sleeper}"\r\n` : `#!/bin/sh\n"${process.execPath}" "${sleeper}"\n`);
+  if (process.platform !== 'win32') await chmod(shim, 0o755);
+
+  const res = await runOpencodeModels({ binary: shim, timeoutMs: 400 });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /timed out/);
+  const pid = Number(await readFile(pidFile, 'utf8'));
+  let alive = true;
+  for (let i = 0; i < 40 && alive; i++) {
+    try { process.kill(pid, 0); } catch { alive = false; break; }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  if (alive) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+  assert.equal(alive, false, `grandchild process ${pid} should be killed on timeout`);
 });
 
