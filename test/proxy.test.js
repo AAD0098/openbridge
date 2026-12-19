@@ -7400,7 +7400,7 @@ test('invalid OpenCode JSONC files remain visible to discovery, doctor, list, an
     '  "model": "opencode/test-model",',
     '  "provider": {},',
     '}',
-  ].join('\\n'));
+  ].join('\n'));
   await writeFile(invalidGlobal, '{ "model": }');
   await writeFile(invalidProject, '{ "provider": [ }');
 
