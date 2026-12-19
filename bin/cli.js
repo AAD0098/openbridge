@@ -532,16 +532,28 @@ async function doList(flags) {
   });
   if (flags._returnCatalog) return { connected, sync };
   const routableIds = connected.filter((p) => p.routable).map((p) => p.id);
-  const envModel = (process.env.OPENBRIDGE_MODEL || '').trim() || null;
-  const envHaiku = (process.env.OPENBRIDGE_HAIKU_MODEL || '').trim() || null;
-  const initial = selectInitialModel({
-    models: sync.models,
-    config: install.discovery.config,
-    providerIds: routableIds,
-    modelOverride: flags.model || envModel,
-    preview: true,
-  });
-
+    // Resolve routes through the same helper launch uses so the preview can't drift.
+  // (Launch also considers a resumed session's pinned model; --list has no resume.)
+  const hasExplicitOverride = Boolean(flags.model || (process.env.OPENBRIDGE_MODEL || '').trim());
+  const persistedModel = hasExplicitOverride
+    ? null
+    : readClaudeUserModel({ env: process.env }) || readRememberedModel({ env: process.env })?.lastModel || null;
+  let routes;
+  try {
+    routes = resolveLaunchModels({
+      flags, models: sync.models, config: install.discovery.config, providerIds: routableIds,
+      persistedModel,
+    });
+  } catch (err) {
+    if (err instanceof OpenBridgeError && err.hint) {
+      process.stderr.write(`openbridge: ${err.message}\n\n${err.hint}\n`);
+    } else {
+      process.stderr.write(`openbridge: ${err.message}\n`);
+    }
+    process.exitCode = 1;
+    return;
+  }
+  const { initial, small } = routes;
   const lines = [];
   lines.push('OpenCode installation:');
   lines.push(`  binary: ${install.binary || '(not on PATH)'}`);
@@ -577,14 +589,7 @@ async function doList(flags) {
   if (addedBySyncCount > 0) sourceNotes.push(`${addedBySyncCount} added from provider cache`);
   lines.push(`Model source: ${modelSource}` + (sourceNotes.length ? `, ${sourceNotes.join(', ')}` : ''));
   if (initial) {
-    const small = selectSmallModel({
-      models: sync.models,
-      config: install.discovery.config,
-      providerIds: routableIds,
-      modelOverride: flags.haikuModel || envHaiku,
-      preview: true,
-      fallback: { provider: initial.provider, modelId: initial.modelId },
-    });
+    
     lines.push(`Default route: ${servedModelId(initial.provider, initial.modelId)} (${initial.source})`);
     lines.push(`Haiku/background route: ${servedModelId(small.provider || initial.provider, small.modelId)}`);
   } else {

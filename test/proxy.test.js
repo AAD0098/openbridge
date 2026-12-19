@@ -1319,7 +1319,24 @@ test('cli: explicit launch overrides must resolve before locating Claude, includ
       assert.doesNotMatch(result.stderr, /Locating Claude|unexpected error/);
     });
   }
-  const listed = await run(['--list'], { OPENBRIDGE_MODEL: 'typo', OPENBRIDGE_HAIKU_MODEL: 'typo' });
+    // --list must reject unresolved overrides exactly like launch does (#60).
+  for (const [args, overrides, label] of [
+    [['--list', '--model', 'bridge/typo'], {}, '--model'],
+    [['--list', '--haiku-model=typo'], {}, '--haiku-model'],
+    [['--list'], { OPENBRIDGE_MODEL: 'typo' }, 'OPENBRIDGE_MODEL'],
+    [['--list'], { OPENBRIDGE_HAIKU_MODEL: 'typo' }, 'OPENBRIDGE_HAIKU_MODEL'],
+  ]) {
+    await t.test(`${args.join(' ')} ${label}`, async () => {
+      const result = await run(args, overrides);
+      assert.equal(result.status, 1, result.stderr);
+      assert.equal(result.stdout, '');
+      assert.ok(result.stderr.includes(label), result.stderr);
+      assert.match(result.stderr, /bridge\/big-pickle/);
+      assert.match(result.stderr, /openbridge --list/);
+    });
+  }
+  // Without bad overrides, --list still works and shows the configured default.
+  const listed = await run(['--list']);
   assert.equal(listed.status, 0, listed.stderr);
   assert.match(listed.stdout, /Default route: claude-code\/bridge\/big-pickle/);
 });
@@ -3074,7 +3091,7 @@ test('cli: --provider scopes --list and rejects unavailable providers before cat
     child.once('close', (status) => resolve({ status, stdout, stderr }));
   });
 
-  const scoped = await run('--provider', 'alpha', '--list', '--verbose', '--haiku-model', 'beta/beta-model');
+const scoped = await run('--provider', 'alpha', '--list', '--verbose');
   assert.equal(scoped.status, 0, scoped.stderr);
   assert.match(scoped.stdout, /Providers \(1 connected\)/);
   assert.match(scoped.stdout, /Model source: opencode models \(1 id\)/);
@@ -3082,6 +3099,13 @@ test('cli: --provider scopes --list and rejects unavailable providers before cat
   assert.match(scoped.stdout, /Haiku\/background route: claude-code\/alpha\/alpha-model/);
   assert.doesNotMatch(scoped.stdout, /beta|not routable here/);
   assert.deepEqual(requests.splice(0), ['/alpha/v1/models']);
+    // An out-of-scope explicit override is rejected like launch does, not silently replaced.
+  const outOfScope = await run('--provider', 'alpha', '--list', '--haiku-model', 'beta/beta-model');
+  assert.equal(outOfScope.status, 1, outOfScope.stdout);
+  assert.equal(outOfScope.stdout, '');
+  assert.match(outOfScope.stderr, /Cannot resolve --haiku-model flag/);
+  assert.doesNotMatch(outOfScope.stderr, /beta\/beta-model\b.*available/i);
+  requests.splice(0);
 
   const unscoped = await run('--list');
   assert.equal(unscoped.status, 0, unscoped.stderr);
@@ -7438,5 +7462,100 @@ test('opencode.db diagnostics: surfaces ERR_UNKNOWN_BUILTIN_MODULE, parse failur
     assert.equal(merged.auth.opencode.access, 'live-service-token-999');
   }
 });
+test('cli: --list default and Haiku routes match launch resolution (aliases, saved default, favorites, bad overrides)', async (t) => {
+  const srv = await startServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ data: [{ id: `${req.url.split('/')[1]}-model` }] }));
+  });
+  t.after(() => srv.close());
+  const providerIds = ['alpha', 'beta'];
+  const provider = Object.fromEntries(providerIds.map((id) => [id, {
+    options: { baseURL: `http://127.0.0.1:${portOf(srv)}/${id}/v1`, apiKey: 'k' },
+  }]));
+  const models = providerIds.map((id) => ({ id: `${id}/${id}-model`, provider: id, modelId: `${id}-model` }));
 
+  // Temp HOME with a fake `opencode` on PATH, same approach as the favorites test.
+  const setup = async (extraConfig) => {
+    const config = { provider, ...extraConfig };
+    const home = await makeHome(t, { config });
+    await mkdir(join(home, 'bin'));
+    await writeFile(join(home, 'fake.cjs'), `if (process.argv[2] === 'models') console.log('alpha/alpha-model\\nbeta/beta-model'); else if (process.argv[2] === '--version') console.log('2.5.1');`);
+    const shim = join(home, 'bin', process.platform === 'win32' ? 'opencode.cmd' : 'opencode');
+    await writeFile(shim, process.platform === 'win32'
+      ? `@echo off\r\n"${process.execPath}" "${join(home, 'fake.cjs')}" %*\r\n`
+      : `#!/bin/sh\nexec "${process.execPath}" "${join(home, 'fake.cjs')}" "$@"\n`);
+    if (process.platform !== 'win32') await chmod(shim, 0o755);
+    const env = {
+      ...process.env, PATH: join(home, 'bin'), HOME: home, USERPROFILE: home,
+      APPDATA: join(home, 'appdata'), LOCALAPPDATA: join(home, 'local'),
+      XDG_DATA_HOME: join(home, '.local', 'share'), XDG_CONFIG_HOME: join(home, '.config'),
+      XDG_CACHE_HOME: join(home, '.cache'),
+    };
+    const run = (args, extraEnv = {}) => new Promise((res, rej) => {
+      const c = spawn(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), ...args], {
+        cwd: home, env: { ...env, ...extraEnv }, timeout: 12000,
+      });
+      let stdout = '';
+      let stderr = '';
+      c.stdout.on('data', (d) => (stdout += d));
+      c.stderr.on('data', (d) => (stderr += d));
+      c.once('error', rej);
+      c.once('close', (status) => res({ status, stdout, stderr }));
+    });
+    return { config, env, run };
+  };
+
+  const served = (r) => `claude-code/${r.provider}/${r.modelId}`;
+  // Runs `openbridge --list <args>` and launch's resolver on the same inputs; they must agree.
+  const expectSame = async (ctx, args, { persistedModel = null, env = {} } = {}) => {
+    const out = await ctx.run(['--list', ...args], env);
+    assert.equal(out.status, 0, out.stderr);
+    const launch = resolveLaunchModels({
+      flags: parseCli([...args, 'claude']).flags,
+      models, config: ctx.config, providerIds, persistedModel,
+      env: { XDG_CACHE_HOME: ctx.env.XDG_CACHE_HOME, ...env },
+    });
+    assert.equal(out.stdout.match(/^Default route: (\S+)/m)?.[1], served(launch.initial));
+    assert.equal(out.stdout.match(/^Haiku\/background route: (\S+)/m)?.[1], served(launch.small));
+    return launch;
+  };
+
+  // 1. aliases (from opencode.json "aliases")
+  const withAlias = await setup({ model: 'alpha/alpha-model', aliases: { fast: 'beta/beta-model' } });
+  const aliased = await expectSame(withAlias, ['--model', 'fast']);
+  assert.equal(served(aliased.initial), 'claude-code/beta/beta-model');
+  const aliasedHaiku = await expectSame(withAlias, ['--haiku-model', 'fast']);
+  assert.equal(served(aliasedHaiku.initial), 'claude-code/alpha/alpha-model');
+  assert.equal(served(aliasedHaiku.small), 'claude-code/beta/beta-model');
+
+  // 2. saved default model, and an explicit --model still beats it
+  const saved = await setup({ model: 'alpha/alpha-model' });
+  assert.ok(rememberModelSelection({
+    provider: 'beta', modelId: 'beta-model', env: { XDG_CACHE_HOME: saved.env.XDG_CACHE_HOME },
+  }));
+  const remembered = await expectSame(saved, [], { persistedModel: 'beta/beta-model' });
+  assert.equal(served(remembered.initial), 'claude-code/beta/beta-model');
+  const explicit = await expectSame(saved, ['--model', 'alpha/alpha-model'], { persistedModel: 'beta/beta-model' });
+  assert.equal(served(explicit.initial), 'claude-code/alpha/alpha-model');
+
+  // 3. favorites are opt-in via OPENBRIDGE_PREFER_FAVORITES=1 (config has no "model" here)
+  const fav = await setup({});
+  const baseline = await expectSame(fav, []);
+  assert.ok(addFavorite({ provider: 'beta', modelId: 'beta-model', env: { XDG_CACHE_HOME: fav.env.XDG_CACHE_HOME } }));
+  const optedOut = await expectSame(fav, []);
+  assert.equal(served(optedOut.initial), served(baseline.initial));
+  const optedIn = await expectSame(fav, [], { env: { OPENBRIDGE_PREFER_FAVORITES: '1' } });
+  assert.equal(served(optedIn.initial), 'claude-code/beta/beta-model');
+  assert.notEqual(served(optedIn.initial), served(baseline.initial));
+
+  // 4. an unresolved explicit override fails the same way in --list and in launch
+  const bad = await withAlias.run(['--list', '--model', 'nope']);
+  assert.equal(bad.status, 1, bad.stdout);
+  assert.match(bad.stderr, /Cannot resolve --model/);
+  assert.throws(() => resolveLaunchModels({
+    flags: parseCli(['--model', 'nope', 'claude']).flags,
+    models, config: withAlias.config, providerIds,
+    env: { XDG_CACHE_HOME: withAlias.env.XDG_CACHE_HOME },
+  }), /Cannot resolve --model/);
+});
 
