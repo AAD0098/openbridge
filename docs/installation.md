@@ -17,10 +17,11 @@ upgrade it, and remove it cleanly. All of them need the same prerequisites:
 
 ## Method 1 — `npx` via GitHub (no installation)
 
-OpenBridge is distributed via GitHub only — it is **not** published to the
-npm registry, so `npx openbridge` / `npm install -g openbridge` (bare name)
-fail with an E404. Always use the `github:` spec. Run the latest GitHub
-version directly, without installing anything:
+OpenBridge is currently distributed via GitHub only — releases are **not**
+published to the npm registry unless `NPM_TOKEN` is configured in the release
+workflow, so `npx openbridge` / `npm install -g openbridge` (bare name) fail
+with an E404. Always use the `github:` spec. Run the latest GitHub version
+directly, without installing anything:
 
 ```bash
 npx github:d-kavinraja/openbridge claude

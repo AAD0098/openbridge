@@ -67,9 +67,9 @@ scripts/            asset generation (not shipped in the tarball)
 ```
 
 Only `bin/`, `src/`, `README.md`, and `LICENSE` ship in the tarball attached
-to GitHub Releases — the package is not published to the npm registry.
-Anything under `assets/`, `docs/`, `scripts/`, `test/`, or `website/` stays
-in the repo.
+to GitHub Releases. By default it is not published to the npm registry (the
+release workflow only publishes when `NPM_TOKEN` is configured). Anything under
+`assets/`, `docs/`, `scripts/`, `test/`, or `website/` stays in the repo.
 
 ## Coding style
 
@@ -168,9 +168,17 @@ Maintainers only:
    `package.json`.
 2. Run `npm run prepublishOnly`.
 3. Tag and push: `git tag v0.x.y && git push origin v0.x.y`.
-4. The release workflow tests, publishes with provenance, and creates the GitHub
-   release. `NPM_TOKEN` must be configured as a repository secret.
+4. The release workflow runs syntax checks and tests, verifies the tag matches
+   `package.json`, packs the tarball, and creates the GitHub Release first.
+   Publishing to npmjs.com with provenance runs afterwards only if `NPM_TOKEN`
+   is configured (otherwise the workflow warns and skips it); GitHub Packages
+   publish runs only for scoped package names. Because the GitHub Release is
+   created before the registry publish steps, a failed `npm publish` leaves the
+   GitHub Release in place until the workflow is re-run or the release is
+   adjusted manually.
 5. Pages deploys automatically from `website/` on `main`.
+
+Workflow action SHA pinning is tracked separately in issue #31.
 
 ## Security
 

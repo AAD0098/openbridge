@@ -18,6 +18,7 @@ jobs:
       HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
 
     steps:
+      # Action SHA pinning is tracked in #31.
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -66,6 +67,10 @@ jobs:
           echo "::warning::NPM_TOKEN secret is not configured — the GitHub Release (with tarball) was created, but the npmjs.com publish was skipped."
           echo "Add an npm automation token as the NPM_TOKEN repository secret, then re-run this workflow to publish to npm."
 
+      # The GitHub Release above is created first so the tarball is always
+      # attached even without registry credentials. If NPM_TOKEN is set and
+      # publish fails, that release stays in place until this job is re-run
+      # or the release is adjusted manually.
       - name: Publish to npmjs.com with provenance
         if: ${{ env.HAS_NPM_TOKEN == 'true' }}
         env:

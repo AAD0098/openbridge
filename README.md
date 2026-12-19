@@ -54,9 +54,10 @@ opencode auth login
 npx github:d-kavinraja/openbridge claude
 ```
 
-OpenBridge is distributed via GitHub only — it is not published to the npm
-registry, so always use the `github:` spec above instead of a bare
-`openbridge` package name.
+OpenBridge is currently distributed via GitHub only — releases are not
+published to the npm registry unless an `NPM_TOKEN` repository secret is
+configured for the release workflow, so always use the `github:` spec above
+instead of a bare `openbridge` package name.
 
 Then type `/model` inside Claude Code to switch providers mid-conversation.
 
@@ -438,7 +439,9 @@ website/            GitHub Pages site
 ```
 
 Only `bin/`, `src/`, `README.md` and `LICENSE` ship in the tarball attached
-to GitHub Releases — the package is not published to the npm registry. See
+to GitHub Releases. The release workflow creates the GitHub Release first and
+only publishes to npmjs.com when `NPM_TOKEN` is configured (currently skipped);
+GitHub Packages stays skipped for the unscoped `openbridge` name. See
 [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
 
 ## Contributors
