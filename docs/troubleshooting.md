@@ -233,12 +233,26 @@ not reachable from other machines. If Claude Code cannot reach it:
   proxy. Add `NO_PROXY=127.0.0.1,localhost` if needed.
 - Re-run with `--verbose` to see the bound address and routing decisions.
 
+## Run diagnostics with `openbridge doctor`
+
+Use `openbridge doctor` for a non-launching check of Node.js, OpenCode, Claude
+CLI, connected providers/credentials, state/cache health, and local proxy bind
+ability. Add `--json` for scripts or `--probe` to optionally test provider
+catalogs. Secrets and environment values are redacted; failures (not warnings)
+exit non-zero.
+
+```bash
+openbridge doctor
+openbridge doctor --json
+```
+
 ## Collecting a useful bug report
 
 Please include:
 
 ```bash
 openbridge --version
+openbridge doctor --json
 node --version
 opencode --version
 claude --version

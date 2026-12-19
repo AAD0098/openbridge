@@ -143,6 +143,9 @@ Pick a starting model or provider:
 openbridge -m opencode/big-pickle claude        # explicit model
 openbridge --provider nvidia claude             # start on another connected provider
 openbridge --provider openrouter --list         # inspect that provider's models
+openbridge doctor                               # diagnose prerequisites without launching Claude
+openbridge doctor --json                        # machine-readable diagnostics
+openbridge doctor --probe                       # optional provider catalog probe
 ```
 
 Put model overrides before `claude`. OpenBridge checks the primary and Haiku
@@ -275,6 +278,15 @@ Claude Code.
 | `--verbose` | Log routing and translation to stderr (never stdout) |
 | `-h, --help` | Help |
 | `-v, --version` | Version |
+
+### Diagnostics
+
+`openbridge doctor [--json] [--probe]` runs without launching Claude Code or
+mutating the repository. It checks Node.js, OpenBridge, the OpenCode binary and
+config, Claude CLI, connected credentials/providers, state/cache health, and
+local loopback bindability. Credentials and environment values are redacted in
+both text and JSON output. Exit status is non-zero only when a `FAIL` check is
+reported; warnings still exit zero.
 
 ## How it works
 

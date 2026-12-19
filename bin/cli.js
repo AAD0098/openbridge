@@ -7,7 +7,10 @@
 // argument after `claude` is forwarded to the claude binary untouched (so
 // claude's own -p/--print flag never collides with openbridge's).
 
-import { realpathSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { homedir as osHomedir } from 'node:os';
+import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // Windows prints DEP0190 when a child is spawned with args + shell:true. We never
@@ -28,7 +31,9 @@ import {
   modelFamily,
   noProvidersGuide,
   normalizeServedModel,
+  openbridgeStatePath,
   readFavorites,
+  readJsoncFile,
   readRememberedModel,
   readSessionModel,
   readStats,
@@ -104,6 +109,7 @@ ALIASES
   claude, --claude, claude-code   Launch Claude Code; arguments after it are forwarded
   favorites <add|remove|list>     Manage favorite/pinned models (also pin/unpin)
   stats [--json] [--reset] [--since <window>]  Show or reset local usage/latency/failover stats
+  doctor [--json] [--probe]       Diagnose Node, OpenCode, Claude, credentials, state, and proxy
   help                            Same as --help
   version                         Same as --version
 
@@ -150,6 +156,7 @@ export function parseCli(argv) {
   const claudeArgs = [];
   let favoritesArgs = [];
   let statsArgs = [];
+  let doctorArgs = [];
   let command = null;
 
   const needValue = (name) => {
@@ -174,6 +181,7 @@ export function parseCli(argv) {
     }
     if (a === 'favorites') { command = 'favorites'; favoritesArgs = argv.slice(i + 1); break; }
     if (a === 'stats') { command = 'stats'; statsArgs = argv.slice(i + 1); break; }
+    if (a === 'doctor') { command = 'doctor'; doctorArgs = argv.slice(i + 1); break; }
     if (a === 'pin' || a === 'unpin') {
       command = 'favorites';
       favoritesArgs = [a === 'pin' ? 'add' : 'remove', ...argv.slice(i + 1)];
@@ -217,7 +225,7 @@ export function parseCli(argv) {
     unknownCmd.usageError = true;
     throw unknownCmd;
   }
-  return { flags, command, claudeArgs, favoritesArgs, statsArgs };
+  return { flags, command, claudeArgs, favoritesArgs, statsArgs, doctorArgs };
 }
 
 /**
@@ -343,6 +351,127 @@ function doStats(args = []) {
   process.exitCode = 0;
 }
 
+const DOCTOR_ENV_KEYS = [
+  'CLAUDE_PATH', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN',
+  'OPENBRIDGE_MODEL', 'OPENBRIDGE_HAIKU_MODEL', 'OPENBRIDGE_UPSTREAM_URL', 'OPENCODE_GO_BASE_URL',
+  'OPENBRIDGE_ZEN_API_KEY', 'OPENCODE_ZEN_API_KEY', 'OPENCODE_AUTH_JSON', 'OPENCODE_AUTH_CONTENT', 'OPENCODE_MODELS_PATH',
+];
+
+function redactEnvValue(name, value) {
+  if (/KEY|TOKEN|SECRET|PASSWORD|AUTH_CONTENT/i.test(name)) return '[redacted]';
+  try {
+    const u = new URL(value);
+    if (u.username || u.password) { u.username = '***'; u.password = '***'; }
+    for (const key of [...u.searchParams.keys()]) u.searchParams.set(key, '***');
+    return u.toString();
+  } catch { /* not a URL */ }
+  return value;
+}
+
+function checkLocalBind() {
+  return new Promise((resolve) => {
+    const srv = createServer();
+    srv.once('error', (err) => resolve({ ok: false, error: err.message }));
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = addr && typeof addr === 'object' ? addr.port : null;
+      srv.close(() => resolve({ ok: true, port }));
+    });
+  });
+}
+
+export async function runDoctor({ env = process.env, probe = false } = {}) {
+  const checks = [];
+  const homedir = env.HOME || env.USERPROFILE || osHomedir();
+  const add = (id, name, status, detail, hint) => checks.push({ id, name, status, detail, ...(hint ? { hint } : {}) });
+  const nodeMajor = Number.parseInt(process.versions.node.split('.')[0], 10);
+  add('node', 'Node.js', nodeMajor >= 20 ? 'PASS' : 'FAIL', `${process.version} (${process.platform}/${process.arch})`, nodeMajor >= 20 ? null : `Upgrade Node.js to >=20.0.0 (current: ${process.version}).`);
+  add('openbridge', 'OpenBridge', 'PASS', `v${VERSION} (${dirname(dirname(fileURLToPath(import.meta.url)))})`);
+
+  const install = detectInstallation({ homedir, env });
+  const ocVer = install.binary ? detectOpencodeCliVersion({ binary: install.binary, env }) : null;
+  const urlOverrides = ['OPENCODE_GO_BASE_URL', 'OPENBRIDGE_UPSTREAM_URL'].filter((k) => env[k]?.trim());
+  const ocNote = urlOverrides.length ? `; overrides: ${urlOverrides.join(', ')}` : '';
+  if (!install.installed) add('opencode', 'OpenCode', 'FAIL', install.dirsFound ? 'not installed (stale/empty config dirs found)' : 'not found', 'Install OpenCode (https://opencode.ai/docs) and run `opencode auth login`.');
+  else if (!install.binary) add('opencode', 'OpenCode', 'WARN', `config found without binary on PATH${ocNote}`, 'Install `opencode` on PATH so serve-backed providers work.');
+  else add('opencode', 'OpenCode', 'PASS', `${install.binary}${ocVer ? ` (${ocVer})` : ''}${ocNote}`);
+
+  const claudeExec = findClaudeExecutable({ env });
+  const claudeVer = claudeExec ? detectClaudeVersion({ execPath: claudeExec, env }) : null;
+  const redactedEnv = Object.fromEntries(DOCTOR_ENV_KEYS.filter((k) => env[k] && String(env[k]).trim()).map((k) => [k, redactEnvValue(k, String(env[k]).trim())]));
+  const envNote = Object.keys(redactedEnv).length ? `; env: ${Object.keys(redactedEnv).join(', ')}` : '';
+  if (claudeExec) add('claude', 'Claude CLI', 'PASS', `${claudeExec}${claudeVer ? ` (${claudeVer})` : ''}${envNote}`);
+  else add('claude', 'Claude CLI', 'FAIL', `not found${envNote}`, 'Install Claude Code (`npm install -g @anthropic-ai/claude-code`) or set CLAUDE_PATH.');
+
+  let authCorrupt = false;
+  if (install.discovery.authPath && existsSync(install.discovery.authPath)) {
+    try { JSON.parse(readFileSync(install.discovery.authPath, 'utf8')); } catch { authCorrupt = true; }
+  }
+  const connected = listConnectedProviders({ discovery: install.discovery, env }).filter((p) => p.connected);
+  const badCreds = connected.filter((p) => !p.viaServe && (!p.token || typeof p.token !== 'string' || !p.token.trim()));
+  const probeSummary = probe && connected.length ? (await syncAllCatalogs({ providers: connected, discovery: install.discovery, timeoutMs: 2000 })).summary : null;
+  const probeFails = probeSummary ? probeSummary.filter((s) => !s.ok) : [];
+  if (authCorrupt || !connected.length) {
+    add('providers', 'Providers & credentials', 'FAIL', authCorrupt ? `corrupt auth.json at ${install.discovery.authPath}` : '0 connected providers', authCorrupt ? `Fix invalid JSON in ${install.discovery.authPath}.` : 'Run `opencode auth login` or export OPENBRIDGE_ZEN_API_KEY.');
+  } else if (badCreds.length || connected.every((p) => !p.routable) || probeFails.length) {
+    const why = badCreds.length ? `invalid credentials (${badCreds.map((p) => p.id).join(', ')})` : probeFails.length ? `probe failed for ${probeFails.map((s) => s.provider).join(', ')}` : 'no routable providers';
+    add('providers', 'Providers & credentials', 'WARN', `${connected.length} connected (${connected.map((p) => p.id).join(', ')}); ${why}`, probeFails.length ? 'Check network access or credentials for failing providers.' : 'Verify provider credentials in auth.json or env.');
+  } else {
+    add('providers', 'Providers & credentials', 'PASS', `${connected.length} connected (${connected.map((p) => p.id).join(', ')})${probeSummary ? `; probed ${probeSummary.map((s) => `${s.provider}:${s.count}`).join(', ')}` : ''}`);
+  }
+
+  const stateFile = openbridgeStatePath({ homedir, env }), stateDir = dirname(stateFile), lockFile = `${stateFile}.lock`;
+  const stateExists = existsSync(stateFile);
+  let stateCorrupt = false;
+  if (stateExists) {
+    try { const p = JSON.parse(readFileSync(stateFile, 'utf8')); if (!p || typeof p !== 'object' || Array.isArray(p)) stateCorrupt = true; } catch { stateCorrupt = true; }
+  }
+  let staleLock = false;
+  if (existsSync(lockFile)) { try { staleLock = Date.now() - statSync(lockFile).mtimeMs > 60000; } catch { staleLock = true; } }
+  let writable = true, probeDir = stateDir;
+  while (!existsSync(probeDir) && dirname(probeDir) !== probeDir) probeDir = dirname(probeDir);
+  try { accessSync(probeDir, fsConstants.W_OK); } catch { writable = false; }
+  if (stateCorrupt || !writable) add('state', 'State & cache', 'FAIL', `${stateFile} (${stateCorrupt ? 'corrupt JSON' : 'not writable'})`, stateCorrupt ? `Repair or remove corrupt state file: ${stateFile}` : `Make ${stateDir} writable.`);
+  else if (staleLock) add('state', 'State & cache', 'WARN', `${stateFile} (stale lock present)`, `Remove stale lock file: ${lockFile}`);
+  else add('state', 'State & cache', 'PASS', `${stateFile} (${stateExists ? 'valid JSON' : 'missing; dir ready'}, writable)`);
+
+  const bind = await checkLocalBind();
+  const badConfigs = (install.discovery.configPaths || []).filter((p) => readJsoncFile(p) === null);
+  const badUrls = urlOverrides.filter((k) => { try { const u = new URL(env[k]); return u.protocol !== 'http:' && u.protocol !== 'https:'; } catch { return true; } });
+  if (!bind.ok || badConfigs.length || badUrls.length) {
+    const issues = [...(!bind.ok ? [`127.0.0.1 bind failed (${bind.error})`] : []), ...badConfigs.map((p) => `invalid JSONC: ${p}`), ...badUrls.map((k) => `invalid URL: ${k}`)];
+    add('proxy', 'Local proxy & config', 'FAIL', issues.join('; '), 'Ensure 127.0.0.1 TCP bind is allowed and config/URL overrides are valid.');
+  } else {
+    add('proxy', 'Local proxy & config', 'PASS', `127.0.0.1 bind ok (ephemeral port ${bind.port}), config ok`);
+  }
+
+  return { ok: !checks.some((c) => c.status === 'FAIL'), version: VERSION, platform: process.platform, arch: process.arch, checks, env: redactedEnv, nextSteps: checks.filter((c) => c.hint).map((c) => c.hint) };
+}
+
+async function doDoctor(args = []) {
+  let json = false, probe = false;
+  for (const a of args) {
+    if (a === '--json') json = true;
+    else if (a === '--probe') probe = true;
+    else if (a === '--help' || a === '-h') { process.stdout.write('Usage: openbridge doctor [--json] [--probe]\n'); process.exitCode = 0; return; }
+    else throw Object.assign(new Error(`Unknown doctor flag: ${a}`), { usageError: true });
+  }
+  const report = await runDoctor({ env: process.env, probe });
+  if (json) {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  } else {
+    const lines = [`openbridge doctor (v${report.version})`, ''];
+    for (const c of report.checks) {
+      lines.push(`[${c.status}] ${c.name}: ${c.detail}`);
+      if (c.hint) lines.push(`       hint: ${c.hint}`);
+    }
+    if (Object.keys(report.env).length) lines.push('', 'Environment (redacted):', ...Object.entries(report.env).map(([k, v]) => `  ${k}=${v}`));
+    if (report.nextSteps.length) lines.push('', 'Next steps:', ...report.nextSteps.map((s) => `  - ${s}`));
+    process.stdout.write(`${lines.join('\n')}\n`);
+  }
+  process.exitCode = report.ok ? 0 : 1;
+}
+
 async function doList(flags) {
   const install = detectInstallation({ env: process.env });
   if (!install.installed) {
@@ -454,7 +583,7 @@ async function doList(flags) {
 }
 
 async function main() {
-  const { flags, command, claudeArgs, favoritesArgs, statsArgs } = parseCli(process.argv.slice(2));
+  const { flags, command, claudeArgs, favoritesArgs, statsArgs, doctorArgs } = parseCli(process.argv.slice(2));
 
   if (flags.version) {
     process.stdout.write(`openbridge ${VERSION}\n`);
@@ -468,6 +597,7 @@ async function main() {
   }
   if (command === 'favorites') { await doFavorites(favoritesArgs, flags); return; }
   if (command === 'stats') { doStats(statsArgs); return; }
+  if (command === 'doctor') { await doDoctor(doctorArgs); return; }
   if (flags.list) {
     await doList(flags);
     return;
