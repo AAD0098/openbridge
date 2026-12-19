@@ -1920,6 +1920,12 @@ async function handleRequest(req, res, opts, log) {
       if (body.system !== undefined && typeof body.system !== 'string' && !Array.isArray(body.system)) {
         throw Object.assign(new Error('Request body system must be a string or array'), { statusCode: 400 });
       }
+      try {
+        validateInlineImages(body, opts);
+      } catch (err) {
+        sendAnthropicError(res, err.statusCode || 400, 'invalid_request_error', err.message);
+        return;
+      }
       const est = estimateTokens(body);
       res.writeHead(200, JSON_HDR);
       res.end(JSON.stringify({ input_tokens: est }));

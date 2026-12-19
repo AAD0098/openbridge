@@ -188,3 +188,43 @@ test('OPENBRIDGE_MAX_BODY_BYTES configures the limit', async (t) => {
   jsonError(res);
   assert.equal(upstream.calls, 0);
 });
+
+test('count_tokens applies inline image guardrails too', async (t) => {
+  const { proxy, upstream } = await startTestProxy(t, { maxImageBytes: 64, maxImagesPerRequest: 2 });
+  const oversized = Buffer.alloc(256).toString('base64');
+  const valid = Buffer.alloc(16).toString('base64');
+
+  const big = await request(proxy.port, {
+    path: '/v1/messages/count_tokens',
+    body: messageBody({
+      messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: oversized } }] }],
+    }),
+  });
+  assert.equal(big.status, 413);
+  assert.match(jsonError(big).message, /image exceeds/);
+
+  const svg = await request(proxy.port, {
+    path: '/v1/messages/count_tokens',
+    body: messageBody({
+      messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/svg+xml', data: valid } }] }],
+    }),
+  });
+  assert.equal(svg.status, 400);
+  assert.match(jsonError(svg).message, /unsupported image media_type/);
+
+  const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: valid } };
+  const tooMany = await request(proxy.port, {
+    path: '/v1/messages/count_tokens',
+    body: messageBody({ messages: [{ role: 'user', content: [image, image, image] }] }),
+  });
+  assert.equal(tooMany.status, 400);
+  assert.match(jsonError(tooMany).message, /too many images/);
+
+  const accepted = await request(proxy.port, {
+    path: '/v1/messages/count_tokens',
+    body: messageBody({ messages: [{ role: 'user', content: [image] }] }),
+  });
+  assert.equal(accepted.status, 200);
+  assert.ok(accepted.json().input_tokens > 0);
+  assert.equal(upstream.calls, 0);
+});
