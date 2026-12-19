@@ -702,6 +702,23 @@ export function estimateTokens(body) {
   };
   const sys = systemToText(body?.system);
   if (sys) tokens += Math.ceil(sys.length / 4) + 4;
+  if (Array.isArray(body?.system)) {
+    for (const block of body.system) {
+      if (block && typeof block === 'object' && block.type !== 'text' && typeof block.text !== 'string') count(safeStringify(block));
+      else if (typeof block === 'string') count(block);
+    }
+  }
+  const countNested = (value) => {
+    if (typeof value === 'string') count(value);
+    else if (Array.isArray(value)) for (const item of value) countNested(item);
+    else if (value && typeof value === 'object') {
+      if (value.type === 'image') tokens += 1000;
+      else if (typeof value.text === 'string') count(value.text);
+      else count(safeStringify(value));
+    }
+  };
+  for (const tool of body?.tools || []) count(safeStringify(tool));
+  if (body?.tool_choice) count(safeStringify(body.tool_choice));
   for (const msg of body?.messages || []) {
     tokens += 4;
     if (typeof msg.content === 'string') {
@@ -713,12 +730,14 @@ export function estimateTokens(body) {
       if (!b || typeof b !== 'object') continue;
       if (b.type === 'text') count(b.text);
       else if (b.type === 'image') tokens += 1000; // rough vision overhead
+      else if (b.type === 'thinking' || b.type === 'redacted_thinking') count(b.thinking || b.data);
       else if (b.type === 'tool_result') {
-        if (typeof b.content === 'string') count(b.content);
-        else if (Array.isArray(b.content)) for (const p of b.content) count(p?.text);
+        countNested(b.content);
       } else if (b.type === 'tool_use') {
         count(b.name);
         count(safeStringify(b.input));
+      } else {
+        count(safeStringify(b));
       }
     }
   }
@@ -1606,7 +1625,17 @@ async function handleRequest(req, res, opts, log) {
   if (req.method === 'POST' && url.pathname === '/v1/messages/count_tokens') {
     try {
       const raw = await readBody(req);
-      const est = estimateTokens(safeParseJson(raw) || {});
+      const body = safeParseJson(raw);
+      if (!body || typeof body !== 'object' || Array.isArray(body) || !Array.isArray(body.messages)) {
+        throw Object.assign(new Error('Request body must be valid JSON with a messages array'), { statusCode: 400 });
+      }
+      if (body.tools !== undefined && !Array.isArray(body.tools)) {
+        throw Object.assign(new Error('Request body tools must be an array'), { statusCode: 400 });
+      }
+      if (body.system !== undefined && typeof body.system !== 'string' && !Array.isArray(body.system)) {
+        throw Object.assign(new Error('Request body system must be a string or array'), { statusCode: 400 });
+      }
+      const est = estimateTokens(body);
       res.writeHead(200, JSON_HDR);
       res.end(JSON.stringify({ input_tokens: est }));
     } catch (err) {
