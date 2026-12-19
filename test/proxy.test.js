@@ -8101,6 +8101,9 @@ test('stats: parseSinceWindow rejects invalid calendar dates and oversized windo
   }
   assert.throws(() => parseSinceWindow('999999999999999999999d', now), (err) => err.usageError === true && err.name !== 'RangeError');
   assert.equal(parseSinceWindow('2026-12-18', now), '2026-12-18');
+  assert.equal(parseSinceWindow('24h', now), '2026-12-17');
+  assert.equal(parseSinceWindow('7d', now), '2026-12-11');
+  assert.equal(parseSinceWindow('2w', now), '2026-12-04');
   assert.equal(parseSinceWindow('all', now), null);
 });
 
@@ -8110,11 +8113,16 @@ test('stats CLI: invalid --since exits cleanly without a RangeError stack', asyn
   const env = { ...process.env, XDG_CACHE_HOME: cacheHome };
   const runCli = (...args) => new Promise((res, rej) => { const c = spawn(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), ...args], { env, timeout: 12000 }); let stdout = '', stderr = ''; c.stdout.on('data', (d) => (stdout += d)); c.stderr.on('data', (d) => (stderr += d)); c.once('error', rej); c.once('close', (status) => res({ status, stdout, stderr })); });
   for (const since of ['2026-02-30', '999999999999999999999d']) {
-    const r = await runCli('stats', '--since', since);
-    assert.equal(r.status, 1);
-    assert.ok(/Invalid --since/.test(r.stderr));
-    assert.ok(!/RangeError|Invalid time value/.test(r.stderr));
+    for (const args of [['--since', since], [`--since=${since}`]]) {
+      const r = await runCli('stats', ...args);
+      assert.equal(r.status, 1);
+      assert.ok(/Invalid --since/.test(r.stderr));
+      assert.ok(!/RangeError|Invalid time value/.test(r.stderr));
+    }
   }
+  const valid = await runCli('stats', '--json', '--since=24h');
+  assert.equal(valid.status, 0);
+  assert.doesNotThrow(() => JSON.parse(valid.stdout));
 });
 
 test('killProcessTree & lifecycle: POSIX/Windows tree kill, closeServe abort, and models timeout', async (t) => {
