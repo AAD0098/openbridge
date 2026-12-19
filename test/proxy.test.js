@@ -7408,16 +7408,22 @@ test('opencode.db diagnostics: surfaces ERR_UNKNOWN_BUILTIN_MODULE, parse failur
   assert.equal(overlay.authSources.opencode, 'service');
   assert.equal(listConnectedProviders({ discovery: overlay, env: {} }).find((p) => p.id === 'opencode')?.token, 'live-service-token-999');
 
-  const corrupt = findOpenCode({ homedir: root, env, platform: 'linux' });
+  let sqliteMod = null;
+  try { sqliteMod = createRequire(import.meta.url)('node:sqlite'); } catch {}
+  if (!sqliteMod?.DatabaseSync) {
+    assert.equal(findOpenCode({ homedir: root, env, platform: 'linux' }).dbAuthStatus, 'sqlite-unavailable');
+  }
+  const failingSqlite = () => ({ DatabaseSync: class { constructor() { throw new Error('file is not a database'); } } });
+  const parseLoader = sqliteMod?.DatabaseSync ? {} : { loadSqlite: failingSqlite };
+
+  const corrupt = findOpenCode({ homedir: root, env, platform: 'linux', ...parseLoader });
   assert.equal(corrupt.dbAuthStatus, 'parse-error');
   assert.ok(corrupt.dbAuthError);
   assert.match(noProvidersGuide(corrupt), /failed to parse opencode\.db/);
-  const docCorrupt = await runDoctor({ env });
+  const docCorrupt = await runDoctor({ env, ...parseLoader });
   assert.equal(docCorrupt.checks.find((c) => c.id === 'providers').status, 'FAIL');
   assert.match(docCorrupt.checks.find((c) => c.id === 'providers').detail, /failed to parse opencode\.db/);
 
-  let sqliteMod = null;
-  try { sqliteMod = createRequire(import.meta.url)('node:sqlite'); } catch {}
   if (sqliteMod?.DatabaseSync) {
     await rm(dbPath, { force: true });
     const db = new sqliteMod.DatabaseSync(dbPath);
