@@ -1601,7 +1601,7 @@ function normalizeServiceCatalog({ modelsJson, providersJson, credentialsJson })
       headers: safeHeaderMap(provider.headers, raw.headers),
       type: type || 'chat',
       status: status || 'active',
-      free: pid === 'opencode' ? isFreeOpencodeModel(modelId) : false,
+      free: pid === 'opencode' ? isFreeOpencodeModel(modelId, raw) : false,
       tools: raw.capabilities && raw.capabilities.tools === false ? false : true,
       context: raw.limit?.context ?? raw.limit_context ?? raw.context_window ?? raw.context ?? null,
       variants: raw.variants && typeof raw.variants === 'object' ? raw.variants : null,
@@ -2601,6 +2601,20 @@ function toFinitePriceNumber(value) {
  * and parseable. When `known` is true, `free` is the authoritative answer and
  * name-based heuristics must not override it.
  */
+function pricingObjectInfo(pricing) {
+  if (!pricing || typeof pricing !== 'object' || Array.isArray(pricing)) {
+    return { known: false, free: false };
+  }
+  const input = toFinitePriceNumber(
+    pricing.input ?? pricing.prompt ?? pricing.input_price ?? pricing.text?.input?.price
+  );
+  const output = toFinitePriceNumber(
+    pricing.output ?? pricing.completion ?? pricing.output_price ?? pricing.text?.output?.price
+  );
+  if (input === null && output === null) return { known: false, free: false };
+  return { known: true, free: input === 0 && output === 0 };
+}
+
 export function normalizeFreePricing(meta = {}) {
   if (!meta || typeof meta !== 'object') return { known: false, free: false };
 
@@ -2611,19 +2625,15 @@ export function normalizeFreePricing(meta = {}) {
   }
 
   const pricing = meta.pricing ?? meta.cost;
-  if (!pricing || typeof pricing !== 'object' || Array.isArray(pricing)) {
-    return { known: false, free: false };
+  if (Array.isArray(pricing)) {
+    // The OpenCode service exposes cost as an array of variant pricing records
+    // (e.g. [{ input: 0, output: 0, cache: ... }]). All parseable entries must
+    // be zero for the model to be free.
+    const parsed = pricing.map(pricingObjectInfo).filter((entry) => entry.known);
+    if (!parsed.length) return { known: false, free: false };
+    return { known: true, free: parsed.every((entry) => entry.free) };
   }
-
-  const input = toFinitePriceNumber(
-    pricing.input ?? pricing.prompt ?? pricing.input_price ?? pricing.text?.input?.price
-  );
-  const output = toFinitePriceNumber(
-    pricing.output ?? pricing.completion ?? pricing.output_price ?? pricing.text?.output?.price
-  );
-
-  if (input === null && output === null) return { known: false, free: false };
-  return { known: true, free: input === 0 && output === 0 };
+  return pricingObjectInfo(pricing);
 }
 
 /**
@@ -2640,6 +2650,9 @@ export function isFreeOpencodeModel(modelId, meta = {}) {
 
   const pricing = normalizeFreePricing(meta);
   if (pricing.known) return pricing.free;
+  // An explicit non-free flag from a normalized catalog is authoritative when
+  // no pricing metadata is available (so a paid `*-free` id is not misrouted).
+  if (meta && meta.free === false) return false;
 
   if (!id) return false;
   // Documented fallback: some catalogs expose free-tier models only by name

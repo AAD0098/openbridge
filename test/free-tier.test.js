@@ -1,12 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import {
+  fetchOpencodeServiceCatalog,
   fetchZenModels,
   isFreeOpencodeModel,
   listConnectedProviders,
   modelIdsFromCache,
   normalizeFreePricing,
+  resetOpencodeCaches,
 } from '../src/opencode.js';
 import { routeIsFreeOpencode, startProxy } from '../src/proxy.js';
 
@@ -42,6 +47,21 @@ test('normalizeFreePricing parses flat/nested pricing and string/number zeroes c
       meta: { name: 'No pricing here' },
       expected: { known: false, free: false },
     },
+    {
+      name: 'live service cost array numeric zero',
+      meta: { cost: [{ input: 0, output: 0, cache: { read: 0, write: 0 } }] },
+      expected: { known: true, free: true },
+    },
+    {
+      name: 'live service cost array string zero',
+      meta: { cost: [{ input: '0', output: '0' }] },
+      expected: { known: true, free: true },
+    },
+    {
+      name: 'live service cost array with paid variant',
+      meta: { cost: [{ input: 0, output: 0 }, { input: 1, output: 2 }] },
+      expected: { known: true, free: false },
+    },
   ];
 
   for (const c of cases) {
@@ -50,6 +70,7 @@ test('normalizeFreePricing parses flat/nested pricing and string/number zeroes c
 
   // Pricing metadata is authoritative: a "-free" name must not override paid pricing.
   assert.equal(isFreeOpencodeModel('sneaky-free', { pricing: { input: 1, output: 2 } }), false);
+  assert.equal(isFreeOpencodeModel('sneaky-free', { free: false }), false);
   assert.equal(isFreeOpencodeModel('big-pickle', { pricing: { input: '3', output: '15' } }), false);
   // Name fallback remains only when pricing metadata is absent.
   assert.equal(isFreeOpencodeModel('big-pickle', {}), true);
@@ -193,4 +214,94 @@ test('listConnectedProviders populates freeModels from normalized live catalog m
   assert.equal(opencode.freeModels instanceof Set, true);
   assert.equal(opencode.freeModels.has('catalog-only-free'), true);
   assert.equal(opencode.freeModels.has('paid-model'), false);
+});
+
+test('live service /api/model cost array drives free classification and freeModels', async (t) => {
+  resetOpencodeCaches();
+  t.after(() => resetOpencodeCaches());
+  const home = await mkdtemp(join(tmpdir(), 'ob-free-live-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  await mkdir(join(home, '.local', 'state', 'opencode'), { recursive: true });
+  await writeFile(
+    join(home, '.local', 'state', 'opencode', 'service.json'),
+    JSON.stringify({ url: 'http://service.test', password: 'pw' }),
+  );
+  const json = (payload) =>
+    new Response(JSON.stringify(payload), { status: 200, headers: { 'content-type': 'application/json' } });
+  const fetchImpl = async (url) => {
+    const pathname = new URL(url).pathname;
+    if (pathname === '/api/info') return json({ version: '2.6.4' });
+    if (pathname === '/api/provider') {
+      return json({
+        data: [
+          {
+            id: 'opencode',
+            integrationID: 'opencode',
+            name: 'OpenCode',
+            package: '@opencode/ai/providers/openai-compatible',
+          },
+        ],
+      });
+    }
+    if (pathname === '/api/credential') {
+      return json({ data: [{ integrationID: 'opencode', active: true, value: { type: 'api', key: 'test-key' } }] });
+    }
+    if (pathname === '/api/model') {
+      return json({
+        data: [
+          {
+            id: 'nonstandard-zero',
+            modelID: 'nonstandard-zero',
+            providerID: 'opencode',
+            type: 'chat',
+            package: '@opencode/ai/providers/openai-compatible',
+            name: 'Zero Cost Custom',
+            enabled: true,
+            status: 'active',
+            cost: [{ input: 0, output: 0, cache: { read: 0, write: 0 } }],
+          },
+          {
+            id: 'sneaky-free',
+            modelID: 'sneaky-free',
+            providerID: 'opencode',
+            type: 'chat',
+            package: '@opencode/ai/providers/openai-compatible',
+            name: 'Sneaky Paid',
+            enabled: true,
+            status: 'active',
+            cost: [{ input: 1, output: 2 }],
+          },
+        ],
+      });
+    }
+    return new Response('not found', { status: 404 });
+  };
+  const catalog = await fetchOpencodeServiceCatalog({
+    homedir: home,
+    env: {},
+    platform: 'linux',
+    fetchImpl,
+    allowSpawn: false,
+    forceRefresh: true,
+  });
+  assert.equal(catalog.ok, true, JSON.stringify(catalog));
+  const models = new Map(catalog.models.map((m) => [m.modelId, m]));
+  assert.equal(models.get('nonstandard-zero').free, true);
+  assert.equal(models.get('sneaky-free').free, false, 'paid pricing overrides -free name');
+
+  const providers = listConnectedProviders({
+    discovery: {
+      auth: { opencode: { type: 'api', key: 'test-key' } },
+      authSources: { opencode: 'test-key' },
+      modelsCache: {},
+      liveCatalog: catalog,
+    },
+    env: {},
+  });
+  const opencode = providers.find((p) => p.id === 'opencode');
+  assert.ok(opencode);
+  assert.equal(opencode.freeModels.has('nonstandard-zero'), true);
+  assert.equal(opencode.freeModels.has('sneaky-free'), false);
+  assert.equal(routeIsFreeOpencode('opencode', 'nonstandard-zero', opencode), true);
+  assert.equal(routeIsFreeOpencode('opencode', 'sneaky-free', opencode), false);
 });
