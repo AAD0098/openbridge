@@ -11,6 +11,7 @@ import http from 'node:http';
 import { access, chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -7378,6 +7379,58 @@ test('doctor: healthy JSON/text output, secret redaction, --probe, and failure/w
   const warnReport = await runDoctor({ env: baseEnv });
   assert.equal(warnReport.ok, true);
   assert.equal(warnReport.checks.find((c) => c.id === 'state').status, 'WARN');
+});
+
+test('opencode.db diagnostics: surfaces ERR_UNKNOWN_BUILTIN_MODULE, parse failures, and live service overlay', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'ob-sqlite-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataDir = join(root, '.local', 'share', 'opencode');
+  await mkdir(dataDir, { recursive: true });
+  const dbPath = join(dataDir, 'opencode.db');
+  await writeFile(dbPath, 'not a sqlite database');
+  const env = { HOME: root, USERPROFILE: root, XDG_CONFIG_HOME: join(root, '.config'), XDG_DATA_HOME: join(root, '.local', 'share'), XDG_CACHE_HOME: join(root, '.cache'), APPDATA: join(root, 'AppData'), LOCALAPPDATA: join(root, 'LocalAppData'), PATH: '' };
+
+  const missingSqlite = () => { throw Object.assign(new Error('No such built-in module: node:sqlite'), { code: 'ERR_UNKNOWN_BUILTIN_MODULE' }); };
+  const unavail = findOpenCode({ homedir: root, env, platform: 'linux', loadSqlite: missingSqlite });
+  assert.equal(unavail.found, true);
+  assert.equal(unavail.dbPath, dbPath);
+  assert.equal(unavail.dbAuthStatus, 'sqlite-unavailable');
+  assert.deepEqual(unavail.auth, {});
+  assert.match(noProvidersGuide(unavail), /node:sqlite/);
+  assert.match(noProvidersGuide(unavail), /22\.5/);
+
+  const docUnavail = await runDoctor({ env, loadSqlite: missingSqlite });
+  assert.equal(docUnavail.checks.find((c) => c.id === 'node').status, 'WARN');
+  assert.match(docUnavail.checks.find((c) => c.id === 'node').detail, /node:sqlite unavailable/);
+  assert.match(docUnavail.checks.find((c) => c.id === 'providers').detail, /requires node:sqlite/);
+
+  const overlay = mergeDiscoveryAuth(unavail, { opencode: { type: 'oauth', access: 'live-service-token-999' } }, 'service');
+  assert.equal(overlay.authSources.opencode, 'service');
+  assert.equal(listConnectedProviders({ discovery: overlay, env: {} }).find((p) => p.id === 'opencode')?.token, 'live-service-token-999');
+
+  const corrupt = findOpenCode({ homedir: root, env, platform: 'linux' });
+  assert.equal(corrupt.dbAuthStatus, 'parse-error');
+  assert.ok(corrupt.dbAuthError);
+  assert.match(noProvidersGuide(corrupt), /failed to parse opencode\.db/);
+  const docCorrupt = await runDoctor({ env });
+  assert.equal(docCorrupt.checks.find((c) => c.id === 'providers').status, 'FAIL');
+  assert.match(docCorrupt.checks.find((c) => c.id === 'providers').detail, /failed to parse opencode\.db/);
+
+  let sqliteMod = null;
+  try { sqliteMod = createRequire(import.meta.url)('node:sqlite'); } catch {}
+  if (sqliteMod?.DatabaseSync) {
+    await rm(dbPath, { force: true });
+    const db = new sqliteMod.DatabaseSync(dbPath);
+    db.exec('CREATE TABLE credential (integration_id TEXT, value TEXT, active INTEGER, time_updated INTEGER)');
+    db.prepare('INSERT INTO credential VALUES (?, ?, 1, 100)').run('opencode', JSON.stringify({ type: 'api', key: 'db-secret-token-1234' }));
+    db.close();
+    const fromDb = findOpenCode({ homedir: root, env, platform: 'linux' });
+    assert.equal(fromDb.dbAuthStatus, 'ok');
+    assert.equal(fromDb.authSources.opencode, 'db');
+    const merged = mergeDiscoveryAuth(fromDb, { opencode: { type: 'oauth', access: 'live-service-token-999' } }, 'service');
+    assert.equal(merged.authSources.opencode, 'service');
+    assert.equal(merged.auth.opencode.access, 'live-service-token-999');
+  }
 });
 
 

@@ -3,7 +3,7 @@
 Three ways to run OpenBridge, plus how to check which version you have,
 upgrade it, and remove it cleanly. All of them need the same prerequisites:
 
-- **Node.js 20 or newer** (`node --version`)
+- **Node.js 20 or newer** (`node --version`) — Node.js 22.5+ is required for offline `opencode.db` SQLite credential discovery (Node 20 uses `auth.json`, env vars, or the live OpenCode service)
 - **OpenCode CLI, signed in** (`opencode auth login` — at least one provider)
 - **Claude Code CLI** (`claude --version`)
 
