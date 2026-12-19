@@ -5,7 +5,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import { access, chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
@@ -18,6 +18,7 @@ import {
   anthropicPromptText,
   applyConfigFilters,
   candidateDirs,
+  CURATED_ZEN_FREE_MODELS,
   detectInstallation,
   detectOpencodeCliVersion,
   extractZenToken,
@@ -30,6 +31,7 @@ import {
   listConnectedProviders,
   mergeDiscoveryAuth,
   modelIdsFromCache,
+  modelsFromProviderConfig,
   modelProtocolFromPackage,
   noProvidersGuide,
   parseOpencodeModelsOutput,
@@ -129,7 +131,7 @@ import {
   supportsAnsi,
   visibleWidth,
 } from '../src/ui.js';
-import { handleEntrypointError, parseCli } from '../bin/cli.js';
+import { handleEntrypointError, parseCli, resolveLaunchModels } from '../bin/cli.js';
 
 const PROJECT_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -1264,6 +1266,130 @@ test('cli: --version, --help, unknown flag, and no-command behaviors', () => {
   assert.equal(none.stdout, '', 'no-command usage must not pollute stdout');
   assert.match(none.stderr, /openbridge claude/);
   assert.match(none.stderr, /USAGE/);
+});
+
+test('cli: explicit launch overrides must resolve before locating Claude, including on resume', async (t) => {
+  const home = await makeHome(t);
+  const env = {
+    HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, PATH: home,
+    OPENBRIDGE_LIVE_CATALOG: '0', XDG_CACHE_HOME: join(home, '.cache'),
+  };
+  const proxy = await startProxy({
+    providers: { opencode: providerConnection({ pid: 'opencode', env }) },
+    defaultRoute: { provider: 'opencode', modelId: CURATED_ZEN_FREE_MODELS[0] },
+    stateEnv: env,
+  });
+  t.after(() => proxy.close());
+  const local = buildClaudeEnv({ port: proxy.port, env });
+  const config = {
+    provider: { bridge: {
+      options: { baseURL: `${local.ANTHROPIC_BASE_URL}/v1`, apiKey: local.ANTHROPIC_AUTH_TOKEN },
+      models: Object.fromEntries(CURATED_ZEN_FREE_MODELS.map((id) => [id, {}])),
+    } },
+    model: 'bridge/big-pickle',
+  };
+  await writeFile(join(home, 'opencode.json'), JSON.stringify(config));
+  const sessionId = 'explicit-launch';
+  rememberSessionModel({ sessionId, provider: 'bridge', modelId: 'beam-free', env });
+  const run = (args, overrides = {}) => new Promise((resolve, reject) => {
+    execFile(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), ...args], {
+      cwd: home, env: { ...env, ...overrides }, timeout: 12000,
+    }, (err, stdout, stderr) => {
+      if (err && !Number.isInteger(err.code)) return reject(err);
+      resolve({ status: err?.code || 0, stdout, stderr });
+    });
+  });
+  const resume = ['claude', '--resume', sessionId];
+  for (const [args, overrides, label] of [
+    [['--model', 'brdge/big-pickle', 'claude'], {}, '--model'],
+    [['-m', 'bridge/typo', ...resume], {}, '--model'],
+    [['--haiku-model=typo', 'claude'], {}, '--haiku-model'],
+    [resume, { OPENBRIDGE_MODEL: 'typo' }, 'OPENBRIDGE_MODEL'],
+    [resume, { OPENBRIDGE_HAIKU_MODEL: 'typo' }, 'OPENBRIDGE_HAIKU_MODEL'],
+  ]) {
+    await t.test(args.join(' ') + ' ' + label, async () => {
+      const result = await run(args, overrides);
+      assert.equal(result.status, 1, result.stderr);
+      assert.ok(result.stderr.includes(label), result.stderr);
+      assert.match(result.stderr, /bridge\/big-pickle/);
+      assert.match(result.stderr, /openbridge --list/);
+      assert.match(result.stderr, /opencode auth login/);
+      assert.doesNotMatch(result.stderr, /Locating Claude|unexpected error/);
+    });
+  }
+  const listed = await run(['--list'], { OPENBRIDGE_MODEL: 'typo', OPENBRIDGE_HAIKU_MODEL: 'typo' });
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.match(listed.stdout, /Default route: claude-code\/bridge\/big-pickle/);
+});
+
+test('cli: explicit launch rejects unavailable models before considering saved or automatic defaults', () => {
+  const config = { provider: { bridge: { models: { 'beam-free': {} } } } };
+  const models = modelsFromProviderConfig(config, 'bridge');
+  const persistedModel = 'bridge/beam-free';
+  const fallback = selectInitialModel({ models, persistedModel });
+  assert.equal(fallback.source, 'saved /model selection');
+  assert.throws(() => selectInitialModel({ models, persistedModel, modelOverride: 'typo' }), /--model/);
+  assert.throws(() => selectSmallModel({ modelOverride: 'typo', fallback }), /--haiku-model/);
+});
+
+test('cli: explicit launch resolves aliases and locks only the requested primary route', async (t) => {
+  const home = await makeHome(t);
+  const catalog = Object.fromEntries(CURATED_ZEN_FREE_MODELS.map((id) => [id, {}]));
+  const config = {
+    provider: { opencode: { models: catalog }, bridge: { models: catalog } },
+    model: 'opencode/big-pickle', small_model: 'opencode/beam-free',
+    aliases: { fast: 'bridge/beam-free', 'opencode/fast': 'bridge/beam-free' },
+  };
+  const providerIds = Object.keys(config.provider);
+  const models = providerIds.flatMap((id) => modelsFromProviderConfig(config, id));
+  const launch = (args, env = {}, selection = { models, config }) => resolveLaunchModels({
+    flags: parseCli([...args, 'claude', '--resume']).flags, ...selection, providerIds,
+    env: { XDG_CACHE_HOME: home, ...env },
+  });
+  const defaults = launch([]);
+  assert.equal(defaults.lockModel, false);
+  assert.equal(defaults.initial.source, 'opencode.json "model"');
+  assert.equal(defaults.small.modelId, 'beam-free');
+
+  const selected = launch(['--model=fast', '--haiku-model', 'opencode/big-pickle'], {
+    OPENBRIDGE_MODEL: 'typo', OPENBRIDGE_HAIKU_MODEL: 'typo',
+  });
+  assert.equal(selected.lockModel, true);
+  assert.equal(selected.initial.provider, 'bridge');
+  assert.equal(selected.initial.modelId, 'beam-free');
+  assert.equal(selected.small.provider, 'opencode');
+  assert.equal(selected.small.modelId, 'big-pickle');
+
+  const alias = launch(['-m', 'opencode/fast', '--haiku-model', 'big-pickle']);
+  assert.equal(alias.lockModel, true);
+  assert.equal(alias.initial.provider, 'bridge');
+  assert.equal(alias.initial.modelId, 'beam-free');
+  assert.equal(alias.small.provider, 'bridge');
+  assert.equal(launch(['-m', 'opencode/big-pickle', '--haiku-model', 'beam-free']).small.provider, 'opencode');
+  const background = launch(['--provider', 'opencode'], { OPENBRIDGE_HAIKU_MODEL: 'fast' });
+  assert.equal(background.lockModel, false);
+  assert.equal(background.small.explicit, true);
+  assert.equal(background.small.provider, 'bridge');
+  const primary = launch([], { OPENBRIDGE_MODEL: ' claude-code/bridge/beam-free ' });
+  assert.equal(primary.lockModel, true);
+  assert.equal(primary.initial.source, 'OPENBRIDGE_MODEL env');
+  assert.equal(primary.initial.modelId, 'beam-free');
+  assert.equal(launch(['-p', 'bridge', '-m', 'opencode/fast']).initial.provider, 'bridge');
+  const aliases = { OPENBRIDGE_ALIASES: 'bridge/fast=opencode/beam-free,quick=opencode/beam-free' };
+  const limited = { models: models.filter((m) => m.modelId === (m.provider === 'opencode' ? 'beam-free' : 'big-pickle')) };
+  for (const name of ['bridge/fast', 'BRIDGE/FAST']) {
+    const args = ['-m', name, '--haiku-model', 'big-pickle'];
+    assert.throws(() => launch(args, aliases, limited), /Cannot resolve --haiku-model/);
+    assert.throws(() => launch(['-p', 'bridge', ...args], aliases), /Cannot resolve --model/);
+    const { initial, small } = launch(args, aliases);
+    assert.deepEqual([initial.provider, small.provider], ['opencode', 'opencode']);
+  }
+  assert.equal(launch(['-m', 'QUICK', '--haiku-model', 'big-pickle'], aliases).small.provider, 'bridge');
+  assert.throws(() => launch(['--provider', 'opencode', '-m', 'opencode/fast']), /Cannot resolve --model/);
+  assert.throws(() => launch(['-m', 'disconnected/beam-free']), /Cannot resolve --model/);
+  const forwarded = parseCli(['claude', '--model', 'sonnet']);
+  assert.equal(forwarded.flags.model, null);
+  assert.deepEqual(forwarded.claudeArgs, ['--model', 'sonnet']);
 });
 
 test('cli: top-level error handler cleans up the active preflight UI', () => {

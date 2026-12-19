@@ -2290,16 +2290,29 @@ function stripModelIdPrefix(ref) {
   return value;
 }
 
-/**
- * Pick the session's initial route, in OpenCode's own order of precedence:
- *   1. an explicit --model / -m value
- *   2. opencode.json[c] "model" (project overrides global)
- *   3. the first model of the highest-ranked active provider
- * A candidate only wins if it is routable and present in the synced catalog.
- */
-export function selectInitialModel({ models = [], config = {}, providerIds = null, modelOverride = null, persistedModel = null, preferFavorites = false, favorites = null } = {}) {
+function expandAlias(ref, aliases) {
+  const name = String(ref).trim();
+  const entries = aliases || {};
+  const key = Object.hasOwn(entries, name) ? name : name.toLowerCase();
+  if (!Object.hasOwn(entries, key)) return { key: name, target: name };
+  const { provider, modelId } = entries[key];
+  return { key, target: `${provider}/${modelId}` };
+}
+
+function modelSelectionHint(models, providerIds) {
+  const providers = models.length ? [...new Set(models.map((m) => m.provider))] : [...(providerIds || [])];
+  const examples = models.slice(0, 5).map((m) => `${m.provider}/${m.modelId || m.id}`);
+  return [
+    `Available providers: ${providers.join(', ') || '(none)'}. Models: ${examples.join(', ') || '(none)'}.`,
+    'Check the spelling and --provider with `openbridge --list` or connect the provider with `opencode auth login`.',
+  ].join('\n');
+}
+
+export function selectInitialModel({
+  models = [], config = {}, providerIds = null, modelOverride = null, persistedModel = null,
+  preferFavorites = false, favorites = null, aliases = null, overrideSource = '--model flag', preview = false,
+} = {}) {
   const list = (models || []).filter((m) => m && m.tools !== false);
-  if (!list.length) return null;
   const routable = providerIds ? new Set(providerIds) : null;
   const routableOf = (pid) => !routable || routable.has(pid);
   const idOf = (m) => m.modelId || m.id;
@@ -2328,9 +2341,17 @@ export function selectInitialModel({ models = [], config = {}, providerIds = nul
     return { provider: owners[0], modelId, source };
   };
 
-  // 1. explicit flag
-  const explicit = resolve(modelOverride, '--model flag');
-  if (explicit) return explicit;
+  if (modelOverride) {
+    const { key, target } = expandAlias(modelOverride, aliases);
+    const explicit = resolve(target, overrideSource);
+    if (explicit) return { ...explicit, explicit: true, matchedRef: key };
+    if (!preview) {
+      throw new OpenBridgeError(`Cannot resolve ${overrideSource} ${JSON.stringify(modelOverride)}.`, {
+        code: 'MODEL_NOT_AVAILABLE', hint: modelSelectionHint(list, providerIds),
+      });
+    }
+  }
+  if (!list.length) return null;
 
   // 2. the user's last /model pick (openbridge's own state file)
   const remembered = resolve(persistedModel, 'saved /model selection');
@@ -2363,7 +2384,17 @@ export function selectInitialModel({ models = [], config = {}, providerIds = nul
   return { provider: pid, modelId: idOf(best), source: `first model from ${pid}` };
 }
 
-export function selectSmallModel({ models = [], config = {}, providerIds = null, fallback = null, aliases = null } = {}) {
+export function selectSmallModel({
+  models = [], config = {}, providerIds = null, fallback = null, aliases = null,
+  modelOverride = null, overrideSource = '--haiku-model flag', allProviderIds = null, preview = false,
+} = {}) {
+  if (modelOverride) {
+    const qualified = splitModelRef(expandAlias(modelOverride, aliases).target, allProviderIds);
+    const picked = selectInitialModel({
+      models, providerIds: qualified ? allProviderIds : providerIds, modelOverride, overrideSource, aliases, preview,
+    });
+    if (picked?.explicit) return picked;
+  }
   const bg = aliases?.background || aliases?.haiku;
   if (bg?.provider && bg?.modelId) return { provider: bg.provider, modelId: bg.modelId, source: 'aliases' };
   const ref = (typeof bg === 'string' && bg) || [config?.background_model, config?.backgroundModel, config?.small_model, config?.smallModel].find((v) => typeof v === 'string');
@@ -2400,7 +2431,9 @@ export function resolveModelAliases({ aliases = null, config = {}, env = process
       const f = p ? chat.find((m) => m.provider === p && ((m.modelId || m.id) === id || (m.modelId || m.id) === `${p}/${id}`)) : chat.filter((m) => (m.modelId || m.id) === id).sort((a, b) => providerRank(a.provider) - providerRank(b.provider))[0];
       if (f) hit = { provider: f.provider, modelId: f.modelId || f.id };
     } else if (!hit) hit = splitModelRef(ref, routable);
-    if (!hit) throw new OpenBridgeError(`Alias "${key}" target "${ref}" not found in connected catalog.`, { code: 'INVALID_ALIAS_TARGET', hint: 'Run `openbridge --list` to see connected models.' });
+    if (!hit) throw new OpenBridgeError(`Alias "${key}" target "${ref}" not found in connected catalog.`, {
+      code: 'INVALID_ALIAS_TARGET', hint: modelSelectionHint(chat || [], providerIds),
+    });
     resolved[key] = { provider: hit.provider, modelId: hit.modelId };
   }
   return resolved;

@@ -235,15 +235,25 @@ async function opencodeModelList(install, log = () => {}, { refresh = false } = 
   return res;
 }
 
-function resolveHaikuRoute({ models, config, providerIds, allProviderIds, haikuOverride, fallback, aliases = null }) {
-  if (haikuOverride) {
-    const aliasHit = aliases && (aliases[haikuOverride] || aliases[haikuOverride.toLowerCase()]);
-    if (aliasHit) return { provider: aliasHit.provider, modelId: aliasHit.modelId };
-    const scope = allProviderIds && splitModelRef(haikuOverride, new Set(allProviderIds)) ? allProviderIds : providerIds;
-    const picked = selectInitialModel({ models, config: {}, providerIds: scope, modelOverride: haikuOverride });
-    if (picked) return { provider: picked.provider, modelId: picked.modelId };
-  }
-  return selectSmallModel({ models, config, providerIds, fallback, aliases }) || fallback;
+export function resolveLaunchModels({ flags, models, config, providerIds, env = process.env }) {
+  const modelOverride = flags.model || env.OPENBRIDGE_MODEL?.trim();
+  const haikuOverride = flags.haikuModel || env.OPENBRIDGE_HAIKU_MODEL?.trim();
+  const aliases = resolveModelAliases({ config, env, models, providerIds });
+  const scope = flags.provider ? providerIds.filter((id) => id === flags.provider) : providerIds;
+  const initial = selectInitialModel({
+    models, config, providerIds: scope, aliases, modelOverride,
+    overrideSource: flags.model ? '--model flag' : 'OPENBRIDGE_MODEL env',
+    preferFavorites: env.OPENBRIDGE_PREFER_FAVORITES === '1',
+    favorites: readFavorites({ env }),
+  });
+  const small = selectSmallModel({
+    models, config, aliases, allProviderIds: providerIds,
+    providerIds: splitModelRef(initial?.matchedRef, providerIds) ? [initial.provider] : scope,
+    modelOverride: haikuOverride,
+    overrideSource: flags.haikuModel ? '--haiku-model flag' : 'OPENBRIDGE_HAIKU_MODEL env',
+    fallback: initial && { provider: initial.provider, modelId: initial.modelId },
+  });
+  return { initial, small, aliases, lockModel: initial?.explicit === true };
 }
 
 const createVerboseLog = (verbose) => (m) => {
@@ -378,6 +388,7 @@ async function doList(flags) {
     config: install.discovery.config,
     providerIds: routableIds,
     modelOverride: flags.model || envModel,
+    preview: true,
   });
 
   const lines = [];
@@ -412,12 +423,12 @@ async function doList(flags) {
   if (addedBySyncCount > 0) sourceNotes.push(`${addedBySyncCount} added from provider cache`);
   lines.push(`Model source: ${modelSource}` + (sourceNotes.length ? `, ${sourceNotes.join(', ')}` : ''));
   if (initial) {
-    const small = resolveHaikuRoute({
+    const small = selectSmallModel({
       models: sync.models,
       config: install.discovery.config,
       providerIds: routableIds,
-      allProviderIds: routableIds,
-      haikuOverride: flags.haikuModel || envHaiku,
+      modelOverride: flags.haikuModel || envHaiku,
+      preview: true,
       fallback: { provider: initial.provider, modelId: initial.modelId },
     });
     lines.push(`Default route: ${servedModelId(initial.provider, initial.modelId)} (${initial.source})`);
@@ -595,17 +606,7 @@ async function main() {
   const freeCount = sync.models.filter((m) => m.free).length;
 
   // ---- Resolve the initial default route (flags / config) ----------------
-  const rawModelOverride = flags.model || (process.env.OPENBRIDGE_MODEL || '').trim() || null;
-  const rawHaikuOverride = flags.haikuModel || (process.env.OPENBRIDGE_HAIKU_MODEL || '').trim() || null;
-  let modelFlag = rawModelOverride;
-  let providerFlag = flags.provider;
-  if (modelFlag) {
-    const ref = splitModelRef(modelFlag, new Set(connected.map((p) => p.id)));
-    if (ref) {
-      if (!providerFlag) providerFlag = ref.provider;
-      modelFlag = ref.modelId;
-    }
-  }
+  const providerFlag = flags.provider;
   const resumeMode = hasResumeFlag(claudeArgs);
   const resumeSessionId = extractResumeSessionId(claudeArgs);
   const restoredSession = resumeSessionId
@@ -613,23 +614,15 @@ async function main() {
     : null;
   const stepDefault = ui.beginStep('Resolving default model');
   const routableIds = connected.filter((p) => p.routable).map((p) => p.id);
-  let resolvedAliases = {};
+  let routes;
   let upstream;
   try {
-    resolvedAliases = resolveModelAliases({ config: install.discovery.config, env: process.env, models: sync.models, providerIds: routableIds });
-    const aliasOverride = rawModelOverride && (resolvedAliases[rawModelOverride] || resolvedAliases[rawModelOverride.toLowerCase()]);
-    const initial = selectInitialModel({ models: sync.models, config: install.discovery.config, providerIds: providerFlag ? [providerFlag] : routableIds, modelOverride: aliasOverride ? `${aliasOverride.provider}/${aliasOverride.modelId}` : rawModelOverride, preferFavorites: process.env.OPENBRIDGE_PREFER_FAVORITES === '1', favorites: readFavorites({ env: process.env }) });
+    routes = resolveLaunchModels({
+      flags, models: sync.models, config: install.discovery.config, providerIds: routableIds,
+    });
+    const { initial, small } = routes;
     if (initial) {
       const entry = connected.find((p) => p.id === initial.provider) || {};
-      const small = resolveHaikuRoute({
-        models: sync.models,
-        config: install.discovery.config,
-        providerIds: providerFlag ? [providerFlag] : routableIds,
-        allProviderIds: routableIds,
-        haikuOverride: rawHaikuOverride,
-        fallback: { provider: initial.provider, modelId: initial.modelId },
-        aliases: resolvedAliases,
-      });
       upstream = {
         kind: entry.source === 'opencode.json' ? 'custom' : 'provider',
         providerId: initial.provider,
@@ -659,8 +652,6 @@ async function main() {
       // fall back to the resolver so the user gets an actionable error.
       upstream = await resolveUpstream({
         discovery: install.discovery,
-        modelOverride: modelFlag,
-        haikuOverride: flags.haikuModel,
         providerOverride: providerFlag,
         env: process.env,
         log,
@@ -733,7 +724,7 @@ async function main() {
     catalogModels = upstream.models.map((m) => ({ ...m, provider: upstream.providerId, modelId: m.id, id: `${upstream.providerId}/${m.id}` }));
   }
 
-  const explicitModel = Boolean(flags.model);
+  const explicitModel = routes.lockModel;
   const haikuProvider = upstream.haikuProvider || upstream.providerId;
   const stepProxy = ui.beginStep('Starting translation proxy');
   try {
@@ -745,7 +736,7 @@ async function main() {
       defaultRoute: { provider: upstream.providerId, modelId: upstream.model },
       haikuRoute: { provider: haikuProvider, modelId: upstream.haikuModel },
       models: catalogModels,
-      aliases: resolvedAliases,
+      aliases: routes.aliases,
       logger: log,
       warn,
       resumeSessionId: resumeSessionId || null,
@@ -877,7 +868,7 @@ async function main() {
     token: 'openbridge-local',
     lockModel: explicitModel,
     model: sessionModel,
-    haikuModel: hasRestoredRoute ? restoredSession.model : servedHaiku,
+    haikuModel: hasRestoredRoute && !routes.small?.explicit ? restoredSession.model : servedHaiku,
     interactive,
   });
 

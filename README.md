@@ -145,6 +145,10 @@ openbridge --provider nvidia claude             # start on another connected pro
 openbridge --provider openrouter --list         # inspect that provider's models
 ```
 
+Put model overrides before `claude`. OpenBridge checks the primary and Haiku
+models against the connected catalog, including on resume. If a selection
+fails, run `openbridge --list` and check the [model override guide](docs/troubleshooting.md#cannot-resolve-a-model-override).
+
 ### Switching models
 
 Inside a running session, type `/model`. OpenBridge serves the whole
@@ -164,7 +168,7 @@ mid-conversation without restarting.
 
 ### Per-session model memory
 
-- A **fresh** session always starts on the configured default (`opencode.json[c]`
+- Without a model override, a **fresh** session starts on the configured default (`opencode.json[c]`
   `"model"`, otherwise the best model of the highest-priority connected
   provider). Earlier picks never change that default.
 - Your `/model` choice is saved per Claude Code session in
