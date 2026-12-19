@@ -7440,11 +7440,11 @@ test('invalid OpenCode JSONC files remain visible to discovery, doctor, list, an
   const report = JSON.parse(doctor.stdout);
   const proxyCheck = report.checks.find((check) => check.id === 'proxy');
   assert.equal(proxyCheck.status, 'FAIL');
-  assert.match(proxyCheck.detail, new RegExp(`invalid JSONC: ${invalidGlobal.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')}`));
+  assert.ok(proxyCheck.detail.includes(`invalid JSONC: ${invalidGlobal}`));
 
   const list = runCli('--list');
-  assert.match(list.stderr, new RegExp(`invalid JSONC: ${invalidGlobal.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')}`));
+  assert.ok(list.stderr.includes(`invalid JSONC: ${invalidGlobal}`));
 
   const launch = runCli('claude');
-  assert.match(launch.stderr, new RegExp(`invalid JSONC: ${invalidGlobal.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')}`));
+  assert.ok(launch.stderr.includes(`invalid JSONC: ${invalidGlobal}`));
 });
