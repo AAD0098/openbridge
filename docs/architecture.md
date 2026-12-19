@@ -247,8 +247,12 @@ and retry guidance without suggesting Go unless the workspace is entitled.
 
 ## TTY and output discipline
 
-- The animated preflight runs only when stderr is a real TTY, `NO_COLOR` is
-  unset, and OpenBridge is not in `claude -p` print mode.
+- Banner animation follows its actual target stream (stdout normally, stderr
+  in print mode) and falls back to a plain frame when that stream is not a TTY.
+  Interactive preflight steps/summary require both stdout and stderr to support
+  ANSI, so a piped stdout or piped stderr never receives escape sequences.
+- OpenBridge is not in `claude -p` print mode; `NO_COLOR`/`OPENBRIDGE_NO_UI=1`
+  disable all ANSI output.
 - Once the interactive TUI owns the terminal, the proxy is put in quiet mode so
   no background log line can corrupt the screen.
 - `--verbose` writes routing and translation logs to stderr, never stdout.

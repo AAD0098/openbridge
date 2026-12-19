@@ -117,13 +117,17 @@ test('wide summary box keeps the classic 68-column footprint', () => {
   }
 });
 
-test('mixed TTY streams: preflight interactivity follows the banner target stream', async () => {
+test('mixed TTY streams: interactive preflight requires both streams; banner follows its target', async () => {
+  // Both TTYs: normal interactive preflight.
+  const bothTty = preflightTarget({ stdout: makeStream({ columns: 100 }), stderr: makeStream({ columns: 100 }), env: ttyEnv });
+  assert.equal(bothTty.interactive, true, 'two TTY streams enable interactive preflight');
+
   // TTY stderr + piped stdout: the banner goes to stdout and must stay plain.
   const ttyErr = makeStream({ columns: 100 });
   const pipedOut = makeStream({ isTTY: false });
   const target = preflightTarget({ stdout: pipedOut, stderr: ttyErr, env: ttyEnv });
   assert.equal(target.bannerStream, pipedOut);
-  assert.equal(target.interactive, false, 'piped stdout never animates even with a TTY stderr');
+  assert.equal(target.interactive, false, 'piped stdout disables interactive preflight even with a TTY stderr');
   assert.equal(supportsAnsi(pipedOut, ttyEnv), false);
   assert.equal(supportsAnsi(ttyErr, ttyEnv), true);
 
@@ -140,12 +144,13 @@ test('mixed TTY streams: preflight interactivity follows the banner target strea
   assert.ok(!pipedBanner.includes('\x1b[?25l') && !pipedBanner.includes('\x1b[?25h'), 'no cursor animation on a pipe');
   assert.ok(pipedBanner.includes('Zero-Config Gateway for Claude Code'), 'plain settled banner is printed');
 
-  // Vice versa: TTY stdout + piped stderr animates on stdout only.
+  // Vice versa: TTY stdout + piped stderr keeps the banner animated on stdout
+  // but disables interactive preflight so piped stderr stays plain/clean.
   const ttyOut = makeStream({ columns: 100 });
   const pipedErr = makeStream({ isTTY: false });
   const reverse = preflightTarget({ stdout: ttyOut, stderr: pipedErr, env: ttyEnv });
   assert.equal(reverse.bannerStream, ttyOut);
-  assert.equal(reverse.interactive, true, 'TTY stdout drives interactivity');
+  assert.equal(reverse.interactive, false, 'piped stderr disables interactive preflight even with TTY stdout');
   const animated = createPreflight({
     enabled: reverse.interactive,
     stream: pipedErr,
@@ -158,6 +163,13 @@ test('mixed TTY streams: preflight interactivity follows the banner target strea
   const ttyBanner = ttyOut.chunks.join('');
   assert.ok(ttyBanner.includes('\x1b[?25l') && ttyBanner.includes('\x1b[?25h'), 'TTY stdout animates and restores the cursor');
   assert.equal(pipedErr.chunks.join(''), '', 'piped stderr receives no banner bytes');
+
+  animated.beginStep('Checking').succeed('ok');
+  animated.summary(summaryFixture());
+  const pipedErrOut = pipedErr.chunks.join('');
+  assert.ok(pipedErrOut.length > 0, 'plain preflight logs still go to stderr');
+  assert.ok(!pipedErrOut.includes('\x1b['), 'piped stderr receives no ANSI even with a TTY stdout');
+  assert.ok(pipedErrOut.includes('[openbridge]'), 'piped stderr uses plain [openbridge] lines');
 
   // Print mode: banner moves to stderr and never animates, even on TTYs.
   const printOut = makeStream();

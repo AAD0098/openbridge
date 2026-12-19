@@ -304,14 +304,17 @@ async function hydrateDiscoveryWithLiveCatalog(install, { env = process.env, ref
 }
 
 /**
- * Choose where the preflight banner writes and whether it may animate.
- * Interactivity follows the stream the banner actually targets: with stdout
- * piped (JSON consumers) the banner must stay plain even when stderr is a TTY,
- * and print mode never animates because stdout belongs to claude's output.
+ * Choose where the preflight banner writes and whether the interactive
+ * preflight UI may animate. The banner follows its actual target stream
+ * (stdout normally, stderr in print mode), while steps/summary write to
+ * stderr. Require BOTH streams to support ANSI for interactive UI so a piped
+ * stdout or piped stderr never receives escape sequences; banner rendering
+ * still independently falls back to a plain frame on a non-TTY target.
  */
 export function preflightTarget({ printMode = false, stdout = process.stdout, stderr = process.stderr, env = process.env } = {}) {
   const bannerStream = printMode ? stderr : stdout;
-  return { bannerStream, interactive: !printMode && supportsAnsi(bannerStream, env) };
+  const interactive = !printMode && supportsAnsi(stdout, env) && supportsAnsi(stderr, env);
+  return { bannerStream, interactive };
 }
 
 /** Short, human-readable live-catalog status appended to doctor provider details. */
