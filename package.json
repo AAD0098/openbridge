@@ -23,7 +23,7 @@
     "test": "node --test",
     "start": "node bin/cli.js claude",
     "list": "node bin/cli.js --list",
-    "lint:syntax": "node --check bin/cli.js && node --check src/opencode.js && node --check src/proxy.js && node --check src/runner.js && node --check src/spawn.js && node --check src/ui.js && node --check src/version.js",
+    "lint:syntax": "node scripts/lint-syntax.mjs",
     "pack:check": "npm pack --dry-run",
     "prepublishOnly": "npm run lint:syntax && npm test"
   },
