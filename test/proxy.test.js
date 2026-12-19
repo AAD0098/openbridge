@@ -39,6 +39,7 @@ import {
   noProvidersGuide,
   parseOpencodeModelsOutput,
   parseServeToolCalls,
+  parseSinceWindow,
   readFavorites,
   readJsoncFile,
   readOpenbridgeState,
@@ -8091,6 +8092,29 @@ test('stats: aggregation, bucket pruning, concurrent writes, proxy flush, and CL
   const parsed = JSON.parse((await runCli('stats', '--json')).stdout);
   assert.ok(parsed.failover.attempts === 1 && parsed.failover.authFailures === 2 && parsed.tokens.input === 612 && /goodp\/m-good/.test((await runCli('stats')).stdout));
   assert.ok((await runCli('stats', '--reset')).status === 0 && JSON.parse((await runCli('stats', '--json')).stdout).totals.requests === 0 && JSON.parse(await readFile(join(cacheHome, 'openbridge', 'state.json'), 'utf8')).customKey === 'keep-me');
+});
+
+test('stats: parseSinceWindow rejects invalid calendar dates and oversized windows', () => {
+  const now = Date.UTC(2026, 11, 18, 12, 0, 0);
+  for (const bad of ['2026-02-30', '2026-13-01', '2026-02-31', '2026-02-29']) {
+    assert.throws(() => parseSinceWindow(bad, now), (err) => err.usageError === true && /Invalid --since date/.test(err.message));
+  }
+  assert.throws(() => parseSinceWindow('999999999999999999999d', now), (err) => err.usageError === true && err.name !== 'RangeError');
+  assert.equal(parseSinceWindow('2026-12-18', now), '2026-12-18');
+  assert.equal(parseSinceWindow('all', now), null);
+});
+
+test('stats CLI: invalid --since exits cleanly without a RangeError stack', async (t) => {
+  const cacheHome = await mkdtemp(join(tmpdir(), 'ob-stats-since-'));
+  t.after(() => rm(cacheHome, { recursive: true, force: true }));
+  const env = { ...process.env, XDG_CACHE_HOME: cacheHome };
+  const runCli = (...args) => new Promise((res, rej) => { const c = spawn(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), ...args], { env, timeout: 12000 }); let stdout = '', stderr = ''; c.stdout.on('data', (d) => (stdout += d)); c.stderr.on('data', (d) => (stderr += d)); c.once('error', rej); c.once('close', (status) => res({ status, stdout, stderr })); });
+  for (const since of ['2026-02-30', '999999999999999999999d']) {
+    const r = await runCli('stats', '--since', since);
+    assert.equal(r.status, 1);
+    assert.ok(/Invalid --since/.test(r.stderr));
+    assert.ok(!/RangeError|Invalid time value/.test(r.stderr));
+  }
 });
 
 test('killProcessTree & lifecycle: POSIX/Windows tree kill, closeServe abort, and models timeout', async (t) => {

@@ -4446,10 +4446,25 @@ export const resetStats = (opts = {}) => updateOpenbridgeState(() => ({ stats: {
 
 export function parseSinceWindow(since, now = Date.now()) {
   if (!since || since === 'all') return null;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(since)) return since;
+  const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(since);
+  if (dateMatch) {
+    const year = Number(dateMatch[1]), month = Number(dateMatch[2]) - 1, day = Number(dateMatch[3]);
+    const date = new Date(Date.UTC(year, month, day));
+    const valid = !Number.isNaN(date.getTime())
+      && date.getUTCFullYear() === year && date.getUTCMonth() === month && date.getUTCDate() === day;
+    if (!valid) {
+      throw Object.assign(new Error(`Invalid --since date "${since}" (expected a real YYYY-MM-DD date)`), { usageError: true });
+    }
+    return since;
+  }
   const m = String(since).trim().match(/^(\d+)([hdw])$/i);
   if (!m) throw Object.assign(new Error(`Invalid --since window "${since}" (expected e.g. 24h, 7d, 2w, YYYY-MM-DD, or all)`), { usageError: true });
-  return new Date(now - Number(m[1]) * { h: 3600e3, d: 86400e3, w: 7 * 86400e3 }[m[2].toLowerCase()]).toISOString().slice(0, 10);
+  const spanMs = Number(m[1]) * { h: 3600e3, d: 86400e3, w: 7 * 86400e3 }[m[2].toLowerCase()];
+  const cutoff = new Date(now - spanMs);
+  if (Number.isNaN(cutoff.getTime())) {
+    throw Object.assign(new Error(`Invalid --since window "${since}" (window is too large)`), { usageError: true });
+  }
+  return cutoff.toISOString().slice(0, 10);
 }
 
 export function readStats({ since = null, now = Date.now(), ...opts } = {}) {
