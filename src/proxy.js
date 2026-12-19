@@ -2190,11 +2190,16 @@ function isCredentialRejected(status) {
   return status === 401 || status === 403;
 }
 
-function routeIsFreeOpencode(providerId, modelId, provider) {
+export function routeIsFreeOpencode(providerId, modelId, provider) {
   const providerIsOpencode = providerId === 'opencode' || provider?.integrationID === 'opencode' || /^console-/.test(providerId || '');
   if (!providerIsOpencode) return false;
   const listedFree = provider?.freeModels && typeof provider.freeModels.has === 'function' && provider.freeModels.has(modelId);
-  return isFreeOpencodeModel(modelId, { free: Boolean(listedFree) });
+  if (listedFree) return true;
+  // Use full model metadata when available so pricing metadata stays authoritative.
+  const meta = modelMetaFor(provider, modelId);
+  if (meta && typeof meta === 'object') return isFreeOpencodeModel(modelId, meta);
+  // No catalog metadata: fall back to shared detector (name heuristic only when no pricing).
+  return isFreeOpencodeModel(modelId);
 }
 
 function modelMetaFor(provider, modelId) {
@@ -3326,12 +3331,32 @@ export function startProxy(opts) {
   // Provider registry: either an explicit Map/array of provider connections or
   // the legacy single-upstream opts (baseUrl/token/model).
   const providers = new Map();
+  let catalogModels = Array.isArray(opts?.models) ? opts.models : [];
   if (opts?.providers) {
     const entries = typeof opts.providers.entries === 'function' && !Array.isArray(opts.providers)
       ? [...opts.providers.entries()]
       : (Array.isArray(opts.providers) ? opts.providers : Object.entries(opts.providers));
     for (const [id, cfg] of entries) {
       if (!id || !cfg) continue;
+      const freeModels = cfg.freeModels instanceof Set ? new Set(cfg.freeModels) : new Set();
+      // Populate from the synced catalog (single source of truth for free flags).
+      for (const m of catalogModels) {
+        if (!m || m.provider !== id || m.free !== true) continue;
+        const modelId = m.modelId || (typeof m.id === 'string' ? m.id.split('/').slice(1).join('/') : null) || m.id;
+        if (modelId) freeModels.add(modelId);
+      }
+      // Also honor already-normalized live/model metadata when present.
+      const liveModels = Array.isArray(cfg.liveModels) ? cfg.liveModels : [];
+      for (const m of liveModels) {
+        const modelId = m?.modelId || m?.id;
+        if (modelId && m?.free === true) freeModels.add(modelId);
+      }
+      const modelMeta = cfg.modelMeta && typeof cfg.modelMeta === 'object' ? cfg.modelMeta : null;
+      if (modelMeta) {
+        for (const [modelId, meta] of Object.entries(modelMeta)) {
+          if (meta?.free === true && modelId) freeModels.add(modelId);
+        }
+      }
       providers.set(id, {
         baseUrl: String(cfg.baseUrl || '').replace(/\/+$/, ''),
         token: cfg.token || '',
@@ -3345,15 +3370,21 @@ export function startProxy(opts) {
         protocol: cfg.protocol || null,
         package: cfg.package || null,
         headers: cfg.headers && typeof cfg.headers === 'object' ? cfg.headers : {},
-        liveModels: Array.isArray(cfg.liveModels) ? cfg.liveModels : undefined,
-        modelMeta: cfg.modelMeta && typeof cfg.modelMeta === 'object' ? cfg.modelMeta : null,
-        freeModels: cfg.freeModels instanceof Set ? cfg.freeModels : undefined,
+        liveModels,
+        modelMeta,
+        freeModels: freeModels.size ? freeModels : undefined,
       });
     }
   }
   // Backward compatible single-provider mode (and the last-resort fallback).
   const legacyId = 'default';
   if (!providers.size && baseUrl && token) {
+    const freeModels = new Set();
+    for (const m of catalogModels) {
+      if (!m || m.free !== true) continue;
+      const modelId = m.modelId || (typeof m.id === 'string' ? m.id.split('/').slice(1).join('/') : null) || m.id;
+      if (modelId) freeModels.add(modelId);
+    }
     providers.set(legacyId, {
       baseUrl: String(baseUrl).replace(/\/+$/, ''),
       token,
@@ -3361,6 +3392,7 @@ export function startProxy(opts) {
       compat: allowNativeAnthropic ? 'anthropic' : 'openai',
       nativeAnthropic: allowNativeAnthropic,
       label: providerLabel,
+      freeModels: freeModels.size ? freeModels : undefined,
     });
   }
 
@@ -3405,7 +3437,6 @@ export function startProxy(opts) {
 
   // Legacy single-provider callers pass bare model ids; tag them with the
   // synthesized provider so discovery ids and routing agree.
-  let catalogModels = opts?.models;
   if (!opts?.providers && !opts?.defaultRoute && Array.isArray(catalogModels)) {
     catalogModels = catalogModels.map((m) => ({
       ...m,
@@ -3617,6 +3648,7 @@ export function startProxy(opts) {
       resolve({
         server,
         port,
+        providers,
         /**
          * Silence proxy-owned stderr output. bin/cli.js calls setQuiet(true)
          * once an interactive claude TUI owns the terminal.

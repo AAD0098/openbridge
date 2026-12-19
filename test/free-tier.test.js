@@ -1,0 +1,196 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  fetchZenModels,
+  isFreeOpencodeModel,
+  listConnectedProviders,
+  modelIdsFromCache,
+  normalizeFreePricing,
+} from '../src/opencode.js';
+import { routeIsFreeOpencode, startProxy } from '../src/proxy.js';
+
+test('normalizeFreePricing parses flat/nested pricing and string/number zeroes consistently', () => {
+  const cases = [
+    {
+      name: 'nested numeric zero pricing',
+      meta: { cost: { text: { input: { price: 0 }, output: { price: 0 } } } },
+      expected: { known: true, free: true },
+    },
+    {
+      name: 'flat prompt/completion string zero pricing',
+      meta: { pricing: { prompt: '0', completion: '0' } },
+      expected: { known: true, free: true },
+    },
+    {
+      name: 'flat numeric input/output string zero pricing',
+      meta: { pricing: { input: '0', output: '0' } },
+      expected: { known: true, free: true },
+    },
+    {
+      name: 'nested paid pricing',
+      meta: { cost: { text: { input: { price: 0 }, output: { price: 0.02 } } } },
+      expected: { known: true, free: false },
+    },
+    {
+      name: 'flat paid prompt/completion pricing',
+      meta: { pricing: { prompt: '0', completion: '5' } },
+      expected: { known: true, free: false },
+    },
+    {
+      name: 'missing pricing metadata',
+      meta: { name: 'No pricing here' },
+      expected: { known: false, free: false },
+    },
+  ];
+
+  for (const c of cases) {
+    assert.deepEqual(normalizeFreePricing(c.meta), c.expected, c.name);
+  }
+
+  // Pricing metadata is authoritative: a "-free" name must not override paid pricing.
+  assert.equal(isFreeOpencodeModel('sneaky-free', { pricing: { input: 1, output: 2 } }), false);
+  assert.equal(isFreeOpencodeModel('big-pickle', { pricing: { input: '3', output: '15' } }), false);
+  // Name fallback remains only when pricing metadata is absent.
+  assert.equal(isFreeOpencodeModel('big-pickle', {}), true);
+  assert.equal(isFreeOpencodeModel('some-model-free', {}), true);
+});
+
+test('cache and live catalog parsers classify the same pricing shapes consistently', async () => {
+  const models = [
+    {
+      id: 'nested-free',
+      name: 'Nested Free',
+      cost: { text: { input: { price: 0 }, output: { price: 0 } } },
+    },
+    {
+      id: 'flat-prompt-free',
+      name: 'Flat Prompt Free',
+      pricing: { prompt: '0', completion: '0' },
+    },
+    {
+      id: 'flat-string-free',
+      name: 'Flat String Free',
+      pricing: { input: '0', output: '0' },
+    },
+    {
+      id: 'nested-paid',
+      name: 'Nested Paid',
+      cost: { text: { input: { price: 0 }, output: { price: 0.02 } } },
+    },
+    {
+      id: 'flat-paid',
+      name: 'Flat Paid',
+      pricing: { prompt: '0', completion: '5' },
+    },
+  ];
+
+  const cache = {
+    opencode: {
+      models: Object.fromEntries(models.map((m) => [m.id, { ...m }])),
+    },
+  };
+  const cached = modelIdsFromCache(cache, { provider: 'opencode' });
+  const cachedById = new Map(cached.map((m) => [m.id, m]));
+
+  const live = await fetchZenModels({
+    baseUrl: 'https://example.test/v1',
+    token: 'test-token',
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ data: models.map((m) => ({ ...m })) }),
+    }),
+  });
+  assert.equal(live.ok, true);
+  const liveById = new Map(live.models.map((m) => [m.id, m]));
+
+  for (const m of models) {
+    assert.equal(cachedById.has(m.id), true, `cache missing ${m.id}`);
+    assert.equal(liveById.has(m.id), true, `live missing ${m.id}`);
+    assert.equal(
+      cachedById.get(m.id).free,
+      liveById.get(m.id).free,
+      `cache/live free mismatch for ${m.id}`,
+    );
+  }
+
+  assert.equal(cachedById.get('nested-free').free, true);
+  assert.equal(cachedById.get('flat-prompt-free').free, true);
+  assert.equal(cachedById.get('flat-string-free').free, true);
+  assert.equal(cachedById.get('nested-paid').free, false);
+  assert.equal(cachedById.get('flat-paid').free, false);
+});
+
+test('startProxy populates provider.freeModels from the synced catalog (no name heuristic required)', async (t) => {
+  const proxy = await startProxy({
+    providers: new Map([
+      ['opencode', {
+        baseUrl: 'https://opencode.ai/zen/v1',
+        token: 'test-token',
+        authScheme: 'bearer',
+        compat: 'openai',
+        integrationID: 'opencode',
+        label: 'OpenCode Zen',
+      }],
+    ]),
+    defaultRoute: { provider: 'opencode', modelId: 'catalog-free-model' },
+    models: [
+      { id: 'opencode/catalog-free-model', provider: 'opencode', modelId: 'catalog-free-model', name: 'Catalog Free', free: true },
+      { id: 'opencode/paid-model', provider: 'opencode', modelId: 'paid-model', name: 'Paid', free: false },
+    ],
+  });
+  t.after(() => proxy.close());
+
+  const opencode = proxy.providers.get('opencode');
+  assert.ok(opencode, 'opencode provider exists in proxy registry');
+  assert.equal(opencode.freeModels instanceof Set, true);
+  assert.equal(opencode.freeModels.has('catalog-free-model'), true);
+  assert.equal(opencode.freeModels.has('paid-model'), false);
+});
+
+test('routeIsFreeOpencode uses catalog freeModels for nonstandard IDs and rejects paid models', () => {
+  const provider = {
+    id: 'opencode',
+    integrationID: 'opencode',
+    freeModels: new Set(['catalog-only-free']),
+    modelMeta: {
+      'catalog-only-free': { modelId: 'catalog-only-free', free: true },
+      'paid-model': { modelId: 'paid-model', free: false, pricing: { input: '1', output: '2' } },
+    },
+  };
+
+  assert.equal(routeIsFreeOpencode('opencode', 'catalog-only-free', provider), true);
+  assert.equal(routeIsFreeOpencode('opencode', 'paid-model', provider), false);
+  // A non-opencode provider is never routed through the OpenCode free lane.
+  assert.equal(routeIsFreeOpencode('other', 'catalog-only-free', { ...provider, integrationID: 'other' }), false);
+});
+
+test('listConnectedProviders populates freeModels from normalized live catalog models', () => {
+  const discovery = {
+    auth: { opencode: { type: 'api', key: 'test-key' } },
+    authSources: { opencode: 'auth.json' },
+    modelsCache: {},
+    liveCatalog: {
+      providers: [{ id: 'opencode' }],
+      providerById: {
+        opencode: {
+          id: 'opencode',
+          integrationID: 'opencode',
+          baseUrl: 'https://opencode.ai/zen/v1',
+          models: [
+            { modelId: 'catalog-only-free', name: 'Catalog Free', free: true },
+            { modelId: 'paid-model', name: 'Paid', free: false, pricing: { input: '1', output: '2' } },
+          ],
+        },
+      },
+    },
+  };
+
+  const providers = listConnectedProviders({ discovery, env: {} });
+  const opencode = providers.find((p) => p.id === 'opencode');
+  assert.ok(opencode);
+  assert.equal(opencode.freeModels instanceof Set, true);
+  assert.equal(opencode.freeModels.has('catalog-only-free'), true);
+  assert.equal(opencode.freeModels.has('paid-model'), false);
+});
