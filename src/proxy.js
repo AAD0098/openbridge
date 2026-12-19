@@ -2996,6 +2996,7 @@ export function startProxy(opts) {
     server: null,
     serverGeneration: 0,
     starting: null,
+    startingController: null,
     startingGeneration: 0,
     generation: 0,
     closed: false,
@@ -3021,7 +3022,9 @@ export function startProxy(opts) {
     // a concurrent request may already be starting its replacement, and that
     // startup must not be clobbered (nor invalidated) by this one.
     if (serveState.starting && serveState.startingGeneration <= cachedGeneration) {
+      try { serveState.startingController?.abort(); } catch { /* best effort */ }
       serveState.starting = null;
+      serveState.startingController = null;
       serveState.startingGeneration = 0;
     }
     closeServerQuietly(cached);
@@ -3035,12 +3038,15 @@ export function startProxy(opts) {
     if (serveState.server && serveState.server.exited) {
       serveState.server = null;
       serveState.starting = null;
+      serveState.startingController = null;
       serveState.startingGeneration = 0;
     }
     if (!serveState.starting) {
       const generation = ++serveState.generation;
+      const controller = new AbortController();
       serveState.startingGeneration = generation;
-      serveState.starting = startServerImpl({ binary: opts?.opencodeBinary, log })
+      serveState.startingController = controller;
+      serveState.starting = startServerImpl({ binary: opts?.opencodeBinary, signal: controller.signal, log })
         .then((server) => {
           // `proxy.close()` (or a newer invalidation) landed while the child was
           // starting: never cache or leak it, close it immediately.
@@ -3051,12 +3057,14 @@ export function startProxy(opts) {
           serveState.server = server;
           serveState.serverGeneration = generation;
           serveState.starting = null;
+          serveState.startingController = null;
           if (server && typeof server.onExit === 'function') {
             server.onExit(() => {
               if (serveState.server === server) {
                 serveState.server = null;
                 serveState.serverGeneration = 0;
                 serveState.starting = null;
+                serveState.startingController = null;
                 serveState.startingGeneration = 0;
               }
             });
@@ -3066,6 +3074,7 @@ export function startProxy(opts) {
         .catch((err) => {
           if (serveState.startingGeneration === generation) {
             serveState.starting = null;
+            serveState.startingController = null;
             serveState.startingGeneration = 0;
           }
           throw err;
@@ -3073,15 +3082,32 @@ export function startProxy(opts) {
     }
     return serveState.starting;
   });
-  const closeServe = () => {
+  const closeServe = async (waitMs = 500) => {
     serveState.closed = true;
     serveState.generation += 1;
     const server = serveState.server;
+    const pending = serveState.starting;
+    const controller = serveState.startingController;
     serveState.server = null;
-    // Keep a reference to the in-flight startup: its `.then` closes the child.
+    serveState.serverGeneration = 0;
     serveState.starting = null;
+    serveState.startingController = null;
     serveState.startingGeneration = 0;
     closeServerQuietly(server);
+    if (controller) {
+      try { controller.abort(); } catch { /* best effort */ }
+    }
+    if (pending) {
+      let timer;
+      await Promise.race([
+        pending.then((late) => closeServerQuietly(late), () => {}),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, waitMs);
+          if (typeof timer.unref === 'function') timer.unref();
+        }),
+      ]);
+      clearTimeout(timer);
+    }
   };
 
   const statsEnabled = opts?.recordStats !== false && (!process.env.NODE_TEST_CONTEXT || Boolean(opts?.stateEnv) || opts?.recordStats === true);
@@ -3142,6 +3168,7 @@ export function startProxy(opts) {
     sockets.add(s);
     s.on('close', () => sockets.delete(s));
   });
+  let closePromise = null;
 
   return new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -3158,9 +3185,14 @@ export function startProxy(opts) {
           quietState.on = Boolean(flag);
         },
         close: async () => {
-          await flushStats();
-          closeServe();
-          await shutdown(server, sockets);
+          if (!closePromise) {
+            closePromise = (async () => {
+              await flushStats();
+              await closeServe();
+              await shutdown(server, sockets);
+            })();
+          }
+          return closePromise;
         },
       });
     });
