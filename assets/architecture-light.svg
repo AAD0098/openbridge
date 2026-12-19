@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" width="1200" height="620" role="img" aria-labelledby="obTitle obDesc" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif">
   <title id="obTitle">OpenBridge architecture</title>
-  <desc id="obDesc">Claude Code CLI sends Anthropic /v1/messages to the local OpenBridge gateway on 127.0.0.1, which translates, routes and streams to OpenCode auth, connected providers and the keyless free lane.</desc>
+  <desc id="obDesc">Claude Code CLI sends /v1/messages to OpenBridge on 127.0.0.1. OpenBridge uses the OpenCode catalog to route requests to connected providers. All OpenCode-managed models, including free models, run through the local opencode serve session API.</desc>
 
   <defs>
     <marker id="arrowBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
@@ -124,9 +124,9 @@
     <text x="912" y="273" fill="#57606A" font-size="10">custom OpenAI-compatible endpoints</text>
 
     <rect x="898" y="294" width="238" height="66" rx="9" fill="#FFFBEB" stroke="#F59E0B" stroke-opacity="0.5"/>
-    <text x="912" y="315" fill="#B45309" font-size="11.5" font-weight="700">OpenCode Free Lane</text>
-    <text x="912" y="334" fill="#7A5C2E" font-size="10">keyless public lane, then local</text>
-    <text x="912" y="349" fill="#7A5C2E" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">opencode serve fallback</text>
+    <text x="912" y="315" fill="#B45309" font-size="11.5" font-weight="700">OpenCode-managed models</text>
+    <text x="912" y="334" fill="#7A5C2E" font-size="10">Free models, Console and Go</text>
+    <text x="912" y="349" fill="#7A5C2E" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">local opencode serve only</text>
 
     <text x="898" y="382" fill="#6E7781" font-size="10.5">Provider /models only enriches names</text>
   </g>

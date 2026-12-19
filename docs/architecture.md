@@ -325,10 +325,12 @@ calls are stubbed.
 
 ## Extending
 
-- **New provider:** add its id and env-var names to `PROVIDER_DIRECTORY` in
-  `src/opencode.js`, and its priority (if it should be a default candidate) to
-  `PROVIDER_PRIORITY`. Discovery already reads `auth.json`, so most providers
-  need no proxy changes.
+- **New built-in provider:** add an entry keyed by provider ID with `baseUrl`
+  and `compat` in `PROVIDER_DIRECTORY` in `src/opencode.js`. For environment
+  credentials, `envKeyNamesFor` checks names from the model cache's `env`
+  list first, then a name derived from the provider ID (e.g. `my-provider`
+  becomes `MY_PROVIDER_API_KEY`). Add the ID to `PROVIDER_PRIORITY` if it
+  should be preferred during default route selection.
 - **New wire format:** add a translator in `src/proxy.js` and select it in the
   request/response path; keep the Anthropic surface stable.
 - **New UI:** keep the `src/ui.js` degradation contract (TTY, `NO_COLOR`,
