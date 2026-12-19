@@ -2599,20 +2599,35 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
       answer = await attemptServe();
     }
     if (signal?.aborted) return { ok: false, downstreamAborted: true };
+    const visibleText = stripThinkTags(answer && answer.text ? answer.text : '');
+    const toolCalls = Array.isArray(answer?.toolCalls) ? answer.toolCalls : [];
+    const message = { role: 'assistant', content: visibleText };
+    if (toolCalls.length) {
+      message.content = visibleText || null;
+      message.tool_calls = toolCalls.map((call, index) => ({
+        id: call?.id || `call_${index}`,
+        type: 'function',
+        function: {
+          name: call?.name || 'unknown_tool',
+          arguments: safeStringify(call?.input ?? {}),
+        },
+      }));
+    }
     const synth = {
       id: `chatcmpl-serve-${Date.now()}`,
       model: route.modelId,
       choices: [
         {
           index: 0,
-          message: { role: 'assistant', content: stripThinkTags(answer && answer.text ? answer.text : '') },
-          finish_reason: 'stop',
+          message,
+          finish_reason: toolCalls.length ? 'tool_calls' : 'stop',
         },
       ],
       usage: {},
     };
     let sseMeta = null;
-    const actualModel = servedModelId(route.provider, route.modelId);
+    const answerModelId = typeof answer?.modelId === 'string' && answer.modelId.trim() ? answer.modelId.trim() : '';
+    const actualModel = servedModelId(route.provider, answerModelId || route.modelId);
     if (wantsStream) {
       res.writeHead(200, SSE_HDR);
       sseMeta = bridgeNonStreamIntoSse(synth, actualModel, writeEvent, body);
@@ -2658,13 +2673,26 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
         serveFailed: true,
       };
     }
+    const rawStatus = Number(err && err.errorStatus);
+    const errorStatus = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : null;
+    const authFailure = errorStatus === 401 || errorStatus === 403;
+    const modelMissing =
+      errorStatus === 404 ||
+      /model[_\s-]?not[_\s-]?found|unknown model|does not exist/i.test(
+        `${(err && err.errorType) || ''} ${(err && err.message) || ''}`,
+      );
+    const status = authFailure ? errorStatus : modelMissing ? errorStatus || 404 : 502;
+    const type = authFailure ? 'authentication_error' : modelMissing ? 'not_found_error' : 'api_error';
+    const detail = err && err.message ? err.message : 'unknown error';
+    const typeDetail =
+      err && err.errorType && !detail.includes(err.errorType) ? ` (${err.errorType})` : '';
     return {
       ok: false,
-      status: 502,
-      type: 'api_error',
-      message: `OpenBridge: local opencode serve failed (${err && err.message ? err.message : 'unknown error'}). ${hint}`,
+      status,
+      type,
+      message: `OpenBridge: local opencode serve failed (${detail}${typeDetail}). ${hint}`,
       headers,
-      authFailure: false,
+      authFailure,
       serveFailed: true,
     };
   }
@@ -2721,14 +2749,27 @@ async function recoverTruncatedBuffered({ res, body, route, opts, log, requested
         signal,
       });
       if (signal?.aborted) return { ok: false, downstreamAborted: true };
+      const visibleText = stripThinkTags(answer.text || '');
+      const toolCalls = Array.isArray(answer?.toolCalls) ? answer.toolCalls : [];
+      const message = { role: 'assistant', content: visibleText };
+      if (toolCalls.length) {
+        message.content = visibleText || null;
+        message.tool_calls = toolCalls.map((call, index) => ({
+          id: call?.id || `call_${index}`,
+          type: 'function',
+          function: { name: call?.name || 'unknown_tool', arguments: safeStringify(call?.input ?? {}) },
+        }));
+      }
       const synth = {
         id: `chatcmpl-serve-${Date.now()}`,
         model: route.modelId,
-        choices: [{ index: 0, message: { role: 'assistant', content: stripThinkTags(answer.text) }, finish_reason: 'stop' }],
+        choices: [{ index: 0, message, finish_reason: toolCalls.length ? 'tool_calls' : 'stop' }],
         usage: {},
       };
+      const answerModelId = typeof answer?.modelId === 'string' && answer.modelId.trim() ? answer.modelId.trim() : '';
+      const actualModel = servedModelId(route.provider, answerModelId || route.modelId);
       res.writeHead(200, SSE_HDR);
-      bridgeNonStreamIntoSse(synth, requestedModel, writeEvent, body);
+      bridgeNonStreamIntoSse(synth, actualModel, writeEvent, body);
       if (typeof writeEvent.drain === 'function') await writeEvent.drain();
       await endResponse(res);
       return { ok: true };
@@ -2769,7 +2810,9 @@ async function recoverTruncatedStream({ res, body, route, opts, log, writeEvent,
       });
       if (signal?.aborted) return { ok: false, downstreamAborted: true };
       const text = stripThinkTags(answer.text || '');
-      const index = typeof nextIndex === 'number' ? nextIndex : 1;
+      const toolCalls = Array.isArray(answer?.toolCalls) ? answer.toolCalls : [];
+      let index = typeof nextIndex === 'number' ? nextIndex : 1;
+      let outputChars = text.length;
       if (text) {
         writeEvent('content_block_start', { type: 'content_block_start', index, content_block: { type: 'text', text: '' } });
         writeEvent('content_block_delta', {
@@ -2778,11 +2821,33 @@ async function recoverTruncatedStream({ res, body, route, opts, log, writeEvent,
           delta: { type: 'text_delta', text: `\n\n${text}` },
         });
         writeEvent('content_block_stop', { type: 'content_block_stop', index });
+        index += 1;
+      }
+      for (const call of toolCalls) {
+        const inputJson = safeStringify(call?.input ?? {});
+        outputChars += inputJson.length;
+        writeEvent('content_block_start', {
+          type: 'content_block_start',
+          index,
+          content_block: {
+            type: 'tool_use',
+            id: call?.id || `toolu_${randomUUID().replace(/-/g, '').slice(0, 24)}`,
+            name: call?.name || 'unknown_tool',
+            input: {},
+          },
+        });
+        writeEvent('content_block_delta', {
+          type: 'content_block_delta',
+          index,
+          delta: { type: 'input_json_delta', partial_json: inputJson },
+        });
+        writeEvent('content_block_stop', { type: 'content_block_stop', index });
+        index += 1;
       }
       writeEvent('message_delta', {
         type: 'message_delta',
-        delta: { stop_reason: 'end_turn', stop_sequence: null },
-        usage: { ...usage, output_tokens: usage.output_tokens + Math.ceil(text.length / 4) },
+        delta: { stop_reason: toolCalls.length ? 'tool_use' : 'end_turn', stop_sequence: null },
+        usage: { ...usage, output_tokens: usage.output_tokens + Math.ceil(outputChars / 4) },
       });
       writeEvent('message_stop', { type: 'message_stop' });
       if (typeof writeEvent.drain === 'function') await writeEvent.drain();

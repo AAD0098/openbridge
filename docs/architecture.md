@@ -90,10 +90,15 @@ request to an OpenAI-compatible chat-completions request:
   `claude-code/<provider>/<model-id>`. `nvidia/nemotron-…` collapses the doubled
   provider segment in the served id; routing still forwards the exact raw
   upstream id.
-- **Tools.** Anthropic tool definitions become OpenAI function schemas.
+- **Tools.** Anthropic tool definitions become OpenAI function schemas on the
+  direct lane. The `opencode serve` lane serializes the same tool definitions,
+  the full multi-turn transcript (including prior `tool_use`/`tool_result`
+  blocks), and a bounded system prompt into its prompt, and parses tagged
+  `<openbridge_tool_call>` JSON replies back into Anthropic `tool_use` blocks.
   Streamed tool arguments are buffered and repaired (`repairJson`) before being
-  emitted to Claude Code. OpenCode-managed sessions are plain sessions; a tool
-  permission request is auto-rejected and reported as `SERVE_PERMISSION_REJECTED`.
+  emitted to Claude Code. If a serve-lane model tries to invoke an OpenCode
+  built-in tool instead, the permission request is auto-rejected and reported
+  as `SERVE_PERMISSION_REJECTED`.
 - **Thinking text.** `think` tags in model output are stripped, including when a
   tag is split across stream chunks.
 - **Responses.** Non-streaming upstream responses are converted to Anthropic
@@ -109,7 +114,11 @@ For each request the proxy decides between:
    and keyless live providers) runs through the local OpenCode service session
    API. `serveChat` creates a plain session (`{ title: 'openbridge' }`, no
    deny-all permission rules), pins the model, sends a `msg_`-idempotent
-   prompt, auto-rejects tool permissions, and polls the terminal `idle` state.
+   prompt containing the bounded full conversation history, system instructions
+   and client tool definitions, auto-rejects unexpected OpenCode built-in tool
+   permissions, and polls the terminal `idle` state. The response `model`
+   reports the model actually served by OpenCode, and upstream 401/403/404
+   idle errors propagate so normal auth/model failover can run.
 2. **Provider-native lane** — third-party providers call their own
    OpenAI-compatible (`/chat/completions`) or Anthropic-compatible (`/messages`)
    endpoint with a real user credential. `openai-responses` and
@@ -241,9 +250,12 @@ Two failure modes are handled explicitly:
 `serveChat` polls an `opencode serve` session until the latest assistant message
 is terminal (its `idle` item, or a stable completed legacy message), rejects on
 timeout rather than returning a partial message, and never mistakes a tool-call
-step for a final answer. When a genuine quota refusal is raised, the error
-carries the upstream status and `retryAfterMs` so the proxy can show reset time
-and retry guidance without suggesting Go unless the workspace is entitled.
+step for a final answer. The prompt is built from every conversation turn, with
+older turns dropped first when the `OPENBRIDGE_SERVE_PROMPT_MAX_CHARS` budget is
+exceeded; tool-call tags in the final answer become native `tool_use` blocks.
+When a genuine quota refusal is raised, the error carries the upstream status and
+`retryAfterMs` so the proxy can show reset time and retry guidance without
+suggesting Go unless the workspace is entitled.
 
 ## TTY and output discipline
 
@@ -302,7 +314,7 @@ Process-tree cleanup is shared by `opencode serve` and `opencode models`:
 - model-id serving and normalization
 - routing and provider failover
 - live service catalog sync, credential priority, console/keyless providers and `opencode-go` gating
-- `serveChat` session creation without deny-all permissions, permission auto-reject, quota messaging, and dead-server recovery
+- `serveChat` full-history/tool prompt serialization, tool-call parsing, permission auto-reject, quota messaging, failover status propagation, and dead-server recovery
 - SSE conversion, tool-call repair, think-tag stripping
 - per-session model isolation and resume
 - truncation recovery and timeout rejection
