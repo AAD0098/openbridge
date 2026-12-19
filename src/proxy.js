@@ -434,6 +434,70 @@ function sanitizeSystem(system, targetModel) {
   return system;
 }
 
+// Inline image guardrails: images arrive either as top-level message blocks or
+// nested inside tool_result content. Bound the per-image payload and the total
+// count before a base64 string is embedded into a (larger) data URL.
+const DEFAULT_MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const DEFAULT_MAX_IMAGES_PER_REQUEST = 20;
+const ALLOWED_IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+
+function httpError(statusCode, message) {
+  return Object.assign(new Error(message), { statusCode });
+}
+
+function positiveInt(value) {
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+/** Estimated decoded size of a base64 string, without allocating a buffer. */
+function base64DecodedBytes(data) {
+  if (typeof data !== 'string' || !data) return 0;
+  const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((data.length * 3) / 4) - padding);
+}
+
+/**
+ * Reject inline images that are unsafe to buffer or forward: unknown media
+ * types (400), too many images in one request (400) and oversized base64
+ * payloads (413). URL images are not buffered, but still count toward the cap.
+ */
+function validateInlineImages(body, { maxImageBytes, maxImagesPerRequest } = {}) {
+  const imageLimit = positiveInt(maxImageBytes) ?? DEFAULT_MAX_IMAGE_BYTES;
+  const countLimit = positiveInt(maxImagesPerRequest) ?? DEFAULT_MAX_IMAGES_PER_REQUEST;
+  let count = 0;
+  const checkBlock = (block) => {
+    if (!block || typeof block !== 'object') return;
+    if (block.type === 'image') {
+      count += 1;
+      if (count > countLimit) {
+        throw httpError(400, `OpenBridge: too many images in request (max ${countLimit})`);
+      }
+      const src = block.source;
+      if (!src || typeof src !== 'object' || src.type !== 'base64') return;
+      const media = typeof src.media_type === 'string' ? src.media_type.toLowerCase() : '';
+      if (!ALLOWED_IMAGE_MEDIA_TYPES.has(media)) {
+        throw httpError(
+          400,
+          `OpenBridge: unsupported image media_type "${src.media_type || ''}" (allowed: ${[...ALLOWED_IMAGE_MEDIA_TYPES].join(', ')})`,
+        );
+      }
+      const bytes = base64DecodedBytes(src.data);
+      if (bytes > imageLimit) {
+        throw httpError(413, `OpenBridge: image exceeds the ${imageLimit}-byte limit`);
+      }
+      return;
+    }
+    if (block.type === 'tool_result' && Array.isArray(block.content)) {
+      for (const inner of block.content) checkBlock(inner);
+    }
+  };
+  for (const msg of Array.isArray(body?.messages) ? body.messages : []) {
+    if (!msg || !Array.isArray(msg.content)) continue;
+    for (const block of msg.content) checkBlock(block);
+  }
+}
+
 function imageBlockToOpenai(block) {
   const src = block.source || {};
   if (src.type === 'url' && src.url) return { type: 'image_url', image_url: { url: src.url } };
@@ -601,7 +665,8 @@ function convertMessage(msg, out, { targetModel = '' } = {}) {
  * Translate an Anthropic /v1/messages request body into an OpenAI
  * chat-completions body. `model`/`haikuModel` are the resolved OpenCode ids.
  */
-export function anthropicToOpenai(body, { model, haikuModel } = {}) {
+export function anthropicToOpenai(body, { model, haikuModel, maxImageBytes, maxImagesPerRequest } = {}) {
+  validateInlineImages(body, { maxImageBytes, maxImagesPerRequest });
   // Tier-aware target resolution for direct/legacy callers; the proxy router
   // passes an already-resolved model and haikuModel === model.
   const requested = String(body.model || '').toLowerCase().trim();
@@ -1472,12 +1537,51 @@ const JSON_HDR = { 'content-type': 'application/json' };
 const SSE_HDR = { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' };
 
 function sendAnthropicError(res, status, type, message, extraHeaders = null) {
+  if (res.writableEnded || res.destroyed) return;
   if (res.headersSent) {
     res.end();
     return;
   }
   res.writeHead(status, extraHeaders ? { ...JSON_HDR, ...extraHeaders } : JSON_HDR);
   res.end(JSON.stringify({ type: 'error', error: { type, message } }));
+}
+
+/**
+ * Close the connection only after the error response has been flushed.
+ * Destroying the request socket first makes the client see ECONNRESET instead
+ * of the 413, so the remaining request bytes are drained (discarded, never
+ * buffered) and the socket is half-closed once `res` finishes.
+ */
+function closeSocketAfterResponse(req, res) {
+  const socket = req?.socket;
+  if (!socket || socket.destroyed) return;
+  let closed = false;
+  const close = () => {
+    if (closed || socket.destroyed) return;
+    closed = true;
+    if (!req.complete) {
+      req.on('error', () => {});
+      req.resume();
+    }
+    socket.end();
+    // A peer that keeps streaming forever must not pin the socket open.
+    const timer = setTimeout(() => socket.destroy(), 2000);
+    if (typeof timer.unref === 'function') timer.unref();
+    socket.once('close', () => clearTimeout(timer));
+  };
+  if (res.writableFinished) close();
+  else {
+    res.once('finish', close);
+    res.once('close', close);
+  }
+}
+
+/** Deliver a body-limit 413 exactly once, then close the connection cleanly. */
+function sendBodyLimitError(req, res, err) {
+  if (!res.writableEnded && !res.destroyed) {
+    sendAnthropicError(res, 413, 'invalid_request_error', err.message, { connection: 'close' });
+  }
+  closeSocketAfterResponse(req, res);
 }
 
 const MODELS_LIST_MAX_LIMIT = 1000;
@@ -1633,21 +1737,79 @@ function safeParseJson(text) {
   }
 }
 
-function readBody(req, limit = 256 * 1024 * 1024) {
+// Practical default: Claude Code image/tool payloads fit comfortably, while a
+// runaway request can never buffer the old 256 MB inline.
+const DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024;
+
+/** Resolve body/image limits: explicit opts win over the environment. */
+function resolveBodyLimits(opts = {}) {
+  const env = opts.stateEnv || process.env;
+  return {
+    maxBodyBytes:
+      positiveInt(opts.maxBodyBytes) ??
+      positiveInt(env?.OPENBRIDGE_MAX_BODY_BYTES) ??
+      DEFAULT_MAX_BODY_BYTES,
+    maxImageBytes: positiveInt(opts.maxImageBytes) ?? DEFAULT_MAX_IMAGE_BYTES,
+    maxImagesPerRequest: positiveInt(opts.maxImagesPerRequest) ?? DEFAULT_MAX_IMAGES_PER_REQUEST,
+  };
+}
+
+function declaredContentLength(req) {
+  const raw = req?.headers?.['content-length'];
+  if (raw == null || Array.isArray(raw)) return null;
+  const text = String(raw).trim();
+  if (!/^\d+$/.test(text)) return null;
+  const n = Number(text);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+/**
+ * Buffer a request body up to `limit` bytes.
+ *
+ * A declared Content-Length over the limit is rejected before any body byte is
+ * buffered. Streamed (chunked) bodies stop accumulating at the first chunk that
+ * crosses the limit; the request is paused instead of destroyed so the caller
+ * can still deliver a complete 413 response on the same socket.
+ */
+function readBody(req, limit = DEFAULT_MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
+    const tooLarge = () => httpError(413, `OpenBridge: request body exceeds the ${limit}-byte limit`);
+    const declared = declaredContentLength(req);
+    if (declared !== null && declared > limit) {
+      // Swallow the eventual socket error: the caller closes the connection.
+      req.on('error', () => {});
+      reject(tooLarge());
+      return;
+    }
     const chunks = [];
     let size = 0;
-    req.on('data', (c) => {
-      size += c.length;
+    let settled = false;
+    const onError = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    const onData = (chunk) => {
+      if (settled) return;
+      size += chunk.length;
       if (size > limit) {
-        reject(Object.assign(new Error('request body too large'), { statusCode: 413 }));
-        req.destroy();
+        settled = true;
+        req.removeListener('data', onData);
+        req.removeListener('end', onEnd);
+        req.pause(); // no more accumulation; keep the socket for the 413
+        reject(tooLarge());
         return;
       }
-      chunks.push(c);
-    });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', reject);
+      chunks.push(chunk);
+    };
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    };
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
   });
 }
 
@@ -1747,7 +1909,7 @@ async function handleRequest(req, res, opts, log) {
 
   if (req.method === 'POST' && url.pathname === '/v1/messages/count_tokens') {
     try {
-      const raw = await readBody(req);
+      const raw = await readBody(req, opts.maxBodyBytes);
       const body = safeParseJson(raw);
       if (!body || typeof body !== 'object' || Array.isArray(body) || !Array.isArray(body.messages)) {
         throw Object.assign(new Error('Request body must be valid JSON with a messages array'), { statusCode: 400 });
@@ -1758,11 +1920,18 @@ async function handleRequest(req, res, opts, log) {
       if (body.system !== undefined && typeof body.system !== 'string' && !Array.isArray(body.system)) {
         throw Object.assign(new Error('Request body system must be a string or array'), { statusCode: 400 });
       }
+      try {
+        validateInlineImages(body, opts);
+      } catch (err) {
+        sendAnthropicError(res, err.statusCode || 400, 'invalid_request_error', err.message);
+        return;
+      }
       const est = estimateTokens(body);
       res.writeHead(200, JSON_HDR);
       res.end(JSON.stringify({ input_tokens: est }));
     } catch (err) {
-      sendAnthropicError(res, err.statusCode || 500, 'invalid_request_error', err.message);
+      if (err.statusCode === 413) sendBodyLimitError(req, res, err);
+      else sendAnthropicError(res, err.statusCode || 500, 'invalid_request_error', err.message);
     }
     return;
   }
@@ -2184,7 +2353,12 @@ async function attemptRoute({
     return outcome || { ok: false, status: 502, type: 'api_error', message: 'native passthrough failed' };
   }
 
-  const openaiBody = anthropicToOpenai(body, { model: target, haikuModel: target });
+  const openaiBody = anthropicToOpenai(body, {
+    model: target,
+    haikuModel: target,
+    maxImageBytes: opts.maxImageBytes,
+    maxImagesPerRequest: opts.maxImagesPerRequest,
+  });
   const authScheme = provider.authScheme || 'bearer';
   const upstreamAuthHeaders =
     authScheme === 'x-api-key'
@@ -2828,12 +3002,27 @@ async function handleMessages(req, res, opts, log) {
     warnAuthOnce = () => {},
     invalidProviders = new Set(),
   } = opts;
-  const raw = await readBody(req);
+  let raw;
+  try {
+    raw = await readBody(req, opts.maxBodyBytes);
+  } catch (err) {
+    if (err.statusCode === 413) {
+      sendBodyLimitError(req, res, err);
+      return;
+    }
+    throw err;
+  }
   let body;
   try {
     body = JSON.parse(raw);
   } catch {
     sendAnthropicError(res, 400, 'invalid_request_error', 'OpenBridge: request body is not valid JSON');
+    return;
+  }
+  try {
+    validateInlineImages(body, opts);
+  } catch (err) {
+    sendAnthropicError(res, err.statusCode || 400, 'invalid_request_error', err.message);
     return;
   }
 
@@ -3376,6 +3565,7 @@ export function startProxy(opts) {
   } : null;
 
   const sharedOpts = {
+    ...resolveBodyLimits(opts),
     providers,
     defaultRoute,
     haikuRoute,
