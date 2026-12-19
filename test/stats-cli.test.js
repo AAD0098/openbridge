@@ -4,6 +4,9 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const CLI = fileURLToPath(new URL('../bin/cli.js', import.meta.url));
 
 test('stats --reset sends plain failure to stderr and keeps JSON on stdout', () => {
   const cache = mkdtempSync(join(tmpdir(), 'openbridge-stats-cli-'));
@@ -11,7 +14,8 @@ test('stats --reset sends plain failure to stderr and keeps JSON on stdout', () 
     // A file at the state-directory path makes the reset fail on every platform.
     writeFileSync(join(cache, 'openbridge'), 'blocked');
     const env = { ...process.env, XDG_CACHE_HOME: cache };
-    const run = (...args) => spawnSync(process.execPath, ['bin/cli.js', 'stats', '--reset', ...args], { env, encoding: 'utf8' });
+    const run = (...args) =>
+      spawnSync(process.execPath, [CLI, 'stats', '--reset', ...args], { env, encoding: 'utf8', timeout: 15000 });
 
     const plain = run();
     assert.equal(plain.status, 1);
