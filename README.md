@@ -280,6 +280,11 @@ Claude Code.
 | `-h, --help` | Help |
 | `-v, --version` | Version |
 
+Use `--help` or `-h` with `favorites`, `pin`, `unpin`, `stats`, or `doctor` to
+see usage without running the command. Unknown flags and extra arguments
+still cause an error, even after `--help`. To pass help through to Claude
+Code, use `openbridge claude --help` or `openbridge -- --help`.
+
 ### Diagnostics
 
 `openbridge doctor [--json] [--probe]` runs without launching Claude Code or
@@ -359,6 +364,7 @@ More detail, including the session state machine and truncation recovery:
 | `OPENBRIDGE_OFFLINE=1` | Skip the live OpenCode service catalog without contacting or spawning the local service; doctor reports offline status |
 | `OPENBRIDGE_SYNC_TIMEOUT_MS` | Per-provider `/models` timeout in ms (default 2000) |
 | `OPENBRIDGE_SERVE_PROMPT_MAX_CHARS` | Character budget for the `opencode serve` prompt containing system instructions, tool definitions, and conversation history (default 64000; older turns are dropped first) |
+| `OPENBRIDGE_SERVE_TIMEOUT_MS` | Outer timeout for an `opencode serve` run in ms (default 900000 = 15 minutes; clamped 100–3600000); streaming requests emit SSE keepalives while waiting |
 | `OPENBRIDGE_MAX_BODY_BYTES` | Maximum request body size in bytes (default 33554432 = 32 MB); larger requests get an HTTP 413 |
 | `OPENBRIDGE_TRANSLATION=always-openai` | Force OpenAI translation for Claude-family ids |
 | `OPENCODE_ZEN_API_KEY` / `OPENCODE_API_KEY` | Credential override for the Zen gateway |
@@ -456,6 +462,7 @@ Thanks to everyone who has contributed to **OpenBridge**!
   <a href="https://github.com/ladyvengean" title="ladyvengean (1 contribution)"><img src="assets/contributors/ladyvengean.svg" width="64" height="64" alt="ladyvengean"></a>
   <a href="https://github.com/liluollk" title="liluollk (1 contribution)"><img src="assets/contributors/liluollk.svg" width="64" height="64" alt="liluollk"></a>
   <a href="https://github.com/Phantom6Paradise7" title="Phantom6Paradise7 (1 contribution)"><img src="assets/contributors/Phantom6Paradise7.svg" width="64" height="64" alt="Phantom6Paradise7"></a>
+  <a href="https://github.com/xbsheng" title="xbsheng (1 contribution)"><img src="assets/contributors/xbsheng.svg" width="64" height="64" alt="xbsheng"></a>
   <a href="https://github.com/y-67-l" title="y-67-l (1 contribution)"><img src="assets/contributors/y-67-l.svg" width="64" height="64" alt="y-67-l"></a>
 </p>
 <!-- contributors:end -->
