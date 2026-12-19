@@ -32,6 +32,21 @@ When the local OpenCode service is running, OpenBridge hides providers with no
 enabled models (for example an empty `console-*` server or `opencode-go` when
 the workspace has no OpenCode Go entitlement).
 
+## Invalid `opencode.json` or `opencode.jsonc`
+
+A malformed global or project config is reported instead of being silently
+ignored. Check the file named in the warning, fix its JSON/JSONC syntax, and
+rerun diagnostics:
+
+```bash
+openbridge doctor
+openbridge doctor --json
+openbridge --list
+```
+
+Valid config files continue to load and merge; the invalid file is excluded
+until it can be parsed. JSONC comments and trailing commas are supported.
+
 ## A provider is not connected or is disabled
 
 `openbridge --list --provider <id>` lists only that provider. If the ID is
