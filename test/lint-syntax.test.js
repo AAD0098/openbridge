@@ -30,7 +30,7 @@ test('collectJsFiles covers every JS file on disk under the checked dirs', () =>
 
 test('src/banner.js is included (previously omitted from the lint list)', () => {
   const files = collectJsFiles();
-  assert.ok(files.includes('src/banner.js'));
+  assert.ok(files.includes(join('src', 'banner.js')));
 });
 
 test('every collected file parses with node --check', () => {
