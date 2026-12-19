@@ -1250,6 +1250,12 @@ test('cli: --version, --help, unknown flag, and no-command behaviors', () => {
   assert.match(h.stdout, /claude-code/);
   assert.match(h.stdout, /help\s+Same as --help/);
   assert.match(h.stdout, /version\s+Same as --version/);
+  // Regression for #83: help must not promise the removed [free] display tags, and it
+  // should list the environment switches the CLI and README actually support.
+  assert.doesNotMatch(h.stdout, /\[free\]/);
+  for (const name of ['OPENBRIDGE_MAX_BODY_BYTES', 'OPENBRIDGE_COLOR_DEPTH', 'OPENBRIDGE_OFFLINE']) {
+    assert.match(h.stdout, new RegExp(name), 'help should document ' + name);
+  }
   const helpAlias = run(['help']);
   assert.equal(helpAlias.status, 0);
   assert.match(helpAlias.stdout, /USAGE/);

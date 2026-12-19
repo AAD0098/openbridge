@@ -355,6 +355,7 @@ More detail, including the session state machine and truncation recovery:
 | `OPENBRIDGE_ALIASES` | Custom alias map for this launch: JSON object or comma-separated `name=provider/model` pairs |
 | `OPENBRIDGE_PREFER_FAVORITES=1` | Prefer the first routable favorite when auto-selecting a default model |
 | `OPENBRIDGE_LIVE_CATALOG=0` | Skip the live OpenCode service catalog and use the offline fallback (`opencode models` + provider `/models` + cache) |
+| `OPENBRIDGE_OFFLINE=1` | Skip the live OpenCode service catalog without contacting or spawning the local service; doctor reports offline status |
 | `OPENBRIDGE_SYNC_TIMEOUT_MS` | Per-provider `/models` timeout in ms (default 2000) |
 | `OPENBRIDGE_MAX_BODY_BYTES` | Maximum request body size in bytes (default 33554432 = 32 MB); larger requests get an HTTP 413 |
 | `OPENBRIDGE_TRANSLATION=always-openai` | Force OpenAI translation for Claude-family ids |

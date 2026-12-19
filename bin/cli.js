@@ -97,8 +97,8 @@ FLAGS (must come before the "claude" subcommand)
 Every launch runs a preflight: OpenCode install check, connected-provider
 discovery, then "opencode models" itself — OpenCode's own catalog, run in your
 working directory so it applies your opencode.json[c], auth.json, project .env
-and models.dev state. Provider /models endpoints only enrich names and [free]
-tags; OpenCode decides which models exist. Inside Claude Code /model lists those
+and models.dev state. OpenCode decides which models exist; provider /models endpoints
+only enrich names and context limits. Inside Claude Code /model lists those
 models as claude-code/<provider>/<model-id> and switching mid-session re-routes
 to that provider automatically. Your
 opencode.json "model" (or the best model of your highest-priority connected
@@ -138,6 +138,9 @@ ENVIRONMENT
   OPENBRIDGE_TRANSLATION=always-openai        force OpenAI translation even for Claude ids
   OPENBRIDGE_SYNC_TIMEOUT_MS=2000             per-provider live /models timeout
   OPENBRIDGE_NO_UI=1                          disable the animated preflight UI
+  OPENBRIDGE_COLOR_DEPTH=4|8|24              force ANSI color depth (16/256/truecolor aliases; NO_COLOR wins)
+  OPENBRIDGE_MAX_BODY_BYTES                 max request body in bytes (default 33554432 = 32 MB; larger gets HTTP 413)
+  OPENBRIDGE_OFFLINE=1                        skip live OpenCode service catalog (offline status; no live-service fetch/spawn)
   OPENBRIDGE_LIVE_CATALOG=0                   skip the live OpenCode service catalog (offline fallback)
   OPENBRIDGE_PREFER_FAVORITES=1               prefer favorite models when auto-selecting a default
   OPENBRIDGE_ZEN_API_KEY / OPENCODE_ZEN_API_KEY  Zen credential (else read from OpenCode auth.json)
