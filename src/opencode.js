@@ -3483,6 +3483,20 @@ function serveErrorRetryAfterMs(detail) {
   return delta > 0 ? delta : 0;
 }
 
+export const DEFAULT_SERVE_TIMEOUT_MS = 900000;
+const MIN_SERVE_TIMEOUT_MS = 100;
+const MAX_SERVE_TIMEOUT_MS = 3600000;
+const MAX_CONSECUTIVE_SERVE_POLL_FAILURES = 3;
+
+/** Resolve the outer serve-run timeout from OPENBRIDGE_SERVE_TIMEOUT_MS. */
+export function resolveServeTimeoutMs(env = process.env) {
+  const raw = env && env.OPENBRIDGE_SERVE_TIMEOUT_MS;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return DEFAULT_SERVE_TIMEOUT_MS;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return DEFAULT_SERVE_TIMEOUT_MS;
+  return Math.min(MAX_SERVE_TIMEOUT_MS, Math.max(MIN_SERVE_TIMEOUT_MS, Math.floor(n)));
+}
+
 /**
  * Layer 2: drive the request through the local `opencode serve` session API.
  * Creates a plain temporary session (no deny-all permissions: those cause a
@@ -3499,7 +3513,7 @@ export async function serveChat({
   modelId,
   body,
   fetchImpl = fetch,
-  timeoutMs = 120000,
+  timeoutMs = resolveServeTimeoutMs(),
   pollMs = 750,
   requestTimeoutMs = 15000,
   enqueueTimeoutMs = requestTimeoutMs,
@@ -3721,16 +3735,46 @@ export async function serveChat({
       });
     }
 
-    const deadline = Date.now() + timeoutMs;
+    const pollStartedAt = Date.now();
+    const deadline = pollStartedAt + timeoutMs;
     let lastText = '';
     let stableCompleteKey = null;
+    let consecutivePollFailures = 0;
     while (Date.now() < deadline) {
       checkCancelled();
       await waitPoll(pollMs);
       checkCancelled();
 
       // v2.6.0 supports explicit ordering/limit pagination on /message.
-      const listed = await call('GET', `/api/session/${sessionId}/message?order=asc&limit=100`);
+      let listed;
+      try {
+        listed = await call('GET', `/api/session/${sessionId}/message?order=asc&limit=100`);
+      } catch (err) {
+        if (err && err.code === 'SERVE_CANCELLED') throw err;
+        consecutivePollFailures += 1;
+        log(
+          `[openbridge] opencode serve message poll failed (${consecutivePollFailures}/${MAX_CONSECUTIVE_SERVE_POLL_FAILURES}): ${err.message}`,
+        );
+        if (consecutivePollFailures >= MAX_CONSECUTIVE_SERVE_POLL_FAILURES) throw err;
+        continue;
+      }
+      if (!listed.ok) {
+        consecutivePollFailures += 1;
+        const message = `opencode serve could not list messages (HTTP ${listed.status})`;
+        const pollError = new OpenBridgeError(message, {
+          code: 'SERVE_POLL_FAILED',
+          errorStatus: listed.status,
+          hint: listed.text ? String(listed.text).slice(0, 200) : undefined,
+        });
+        log(
+          `[openbridge] ${message} (${consecutivePollFailures}/${MAX_CONSECUTIVE_SERVE_POLL_FAILURES})`,
+        );
+        if (consecutivePollFailures >= MAX_CONSECUTIVE_SERVE_POLL_FAILURES || [401, 403, 404].includes(listed.status)) {
+          throw pollError;
+        }
+        continue;
+      }
+      consecutivePollFailures = 0;
       const items = Array.isArray(listed.json?.data)
         ? listed.json.data
         : Array.isArray(listed.json)
@@ -3839,6 +3883,8 @@ export async function serveChat({
     }
     throw new OpenBridgeError('opencode serve did not answer before the timeout', {
       code: 'SERVE_TIMEOUT',
+      timeoutMs,
+      elapsedMs: Date.now() - pollStartedAt,
       hint: lastText ? `last partial message: ${lastText.slice(0, 120)}` : undefined,
     });
   } finally {

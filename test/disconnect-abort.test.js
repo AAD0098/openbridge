@@ -196,6 +196,39 @@ test('serve lane: downstream disconnect forwards the signal and skips the serve 
   assert.equal(ensureCalls, 1, 'a client disconnect must not restart the serve bridge');
 });
 
+test('serve lane streaming: client disconnect clears keepalive and aborts the serve call', async (t) => {
+  let captured = null;
+  const started = deferred();
+  const proxy = await startProxy({
+    providers: new Map([
+      ['p1', { baseUrl: 'http://serve.test', token: '', compat: 'openai', integrationID: 'opencode', viaServe: true }],
+    ]),
+    defaultRoute: { provider: 'p1', modelId: 'glm-5.3' },
+    models: [{ id: 'p1/glm-5.3', provider: 'p1', modelId: 'glm-5.3' }],
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
+    serveKeepaliveGraceMs: 5,
+    serveKeepaliveMs: 10,
+    chatImpl: (args) => {
+      captured = args.signal;
+      // Let the keepalive timer start before the client disconnects.
+      setTimeout(() => started.resolve(), 30);
+      return new Promise((resolve, reject) => {
+        args.signal.addEventListener(
+          'abort',
+          () => reject(Object.assign(new Error('serve bridge cancelled'), { code: 'SERVE_CANCELLED' })),
+          { once: true },
+        );
+      });
+    },
+  });
+  t.after(() => proxy.close());
+
+  await disconnectAfter(proxy.port, messageBody('claude-code/p1/glm-5.3', { stream: true }), started.promise);
+  await waitFor(() => captured?.aborted === true, { label: 'streaming serve lane abort' });
+  await delay(50);
+  assert.equal(captured.aborted, true);
+});
+
 test('normal completion never aborts the upstream signal', async (t) => {
   const captured = [];
   const proxy = await startProxy({
