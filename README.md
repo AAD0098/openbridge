@@ -359,6 +359,7 @@ More detail, including the session state machine and truncation recovery:
 | `OPENBRIDGE_OFFLINE=1` | Skip the live OpenCode service catalog without contacting or spawning the local service; doctor reports offline status |
 | `OPENBRIDGE_SYNC_TIMEOUT_MS` | Per-provider `/models` timeout in ms (default 2000) |
 | `OPENBRIDGE_SERVE_PROMPT_MAX_CHARS` | Character budget for the `opencode serve` prompt containing system instructions, tool definitions, and conversation history (default 64000; older turns are dropped first) |
+| `OPENBRIDGE_SERVE_TIMEOUT_MS` | Outer timeout for an `opencode serve` run in ms (default 900000 = 15 minutes; clamped 100–3600000); streaming requests emit SSE keepalives while waiting |
 | `OPENBRIDGE_MAX_BODY_BYTES` | Maximum request body size in bytes (default 33554432 = 32 MB); larger requests get an HTTP 413 |
 | `OPENBRIDGE_TRANSLATION=always-openai` | Force OpenAI translation for Claude-family ids |
 | `OPENCODE_ZEN_API_KEY` / `OPENCODE_API_KEY` | Credential override for the Zen gateway |

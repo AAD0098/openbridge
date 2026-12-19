@@ -725,7 +725,7 @@ export function parseToolArguments(raw) {
 }
 
 /** Translate an OpenAI chat-completion JSON response into an Anthropic message. */
-export function openaiToAnthropic(resp, requestedModel) {
+export function openaiToAnthropic(resp, servedModel) {
   const choice = resp?.choices?.[0] || {};
   const msg = choice.message || {};
   const content = [];
@@ -753,7 +753,7 @@ export function openaiToAnthropic(resp, requestedModel) {
     id: responseId ? (responseId.startsWith('msg_') ? responseId : `msg_${responseId}`) : `msg_${randomUUID()}`,
     type: 'message',
     role: 'assistant',
-    model: requestedModel || resp?.model || 'unknown',
+    model: servedModel || resp?.model || 'unknown',
     content,
     stop_reason: mapFinishReason(choice.finish_reason, (msg.tool_calls || []).length > 0),
     stop_sequence: null,
@@ -973,7 +973,7 @@ export function stripThinkTags(text) {
   return stripper.push(text) + stripper.flush();
 }
 
-export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requestBody } = {}) {
+export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requestBody, defaultModel = 'unknown' } = {}) {
   const stripper = sanitizeThink ? createThinkStripper() : null;
   let started = false;
   let finishReason = null;
@@ -995,7 +995,7 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
         id: msgId,
         type: 'message',
         role: 'assistant',
-        model,
+        model: model || defaultModel || 'unknown',
         content: [],
         stop_reason: null,
         stop_sequence: null,
@@ -1086,7 +1086,7 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
             : '';
       const toolCalls = delta.tool_calls || choice.message?.tool_calls;
       if (content || toolCalls) {
-        ensureStarted(chunk.model || 'unknown');
+        ensureStarted(chunk.model);
         if (content) {
           appendText(stripper ? stripper.push(content) : content);
         }
@@ -1124,7 +1124,7 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
      * appends the recovered answer and finishes, or emits an error.
      */
     finishPartial() {
-      if (!started) ensureStarted('unknown');
+      if (!started) ensureStarted();
       flushCarry();
       const hadToolBlocks = toolBlocks.size > 0;
       flushToolBlocks(false);
@@ -1140,7 +1140,7 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
       flushToolBlocks(true);
 
       if (!started) {
-        ensureStarted('unknown');
+        ensureStarted();
         openText();
       } else if (textBlockIndex < 0 && blockIndex === 0) {
         openText(); // guarantee a non-empty content array
@@ -1160,8 +1160,8 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
 }
 
 /** Consume an OpenAI SSE response body and emit Anthropic SSE events. */
-export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = () => {}, { sanitizeThink = false, requireFinish = false, requestBody, signal = null } = {}) {
-  const sink = createAnthropicSseSink(writeEvent, { sanitizeThink, requestBody });
+export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = () => {}, { sanitizeThink = false, requireFinish = false, requestBody, signal = null, model = 'unknown' } = {}) {
+  const sink = createAnthropicSseSink(writeEvent, { sanitizeThink, requestBody, defaultModel: model });
   const reader = readable.getReader();
   const decoder = new TextDecoder();
   let aborted = false;
@@ -2279,6 +2279,7 @@ async function attemptRoute({
   opts,
   log,
   requestedModel,
+  requestedRoute = null,
   writeEvent,
   isBackground = false,
   sessionId = null,
@@ -2295,6 +2296,11 @@ async function attemptRoute({
     message: 'OpenBridge: client disconnected',
     authFailure: false,
   });
+  const routeServedModel = servedModelId(route.provider, route.modelId);
+  const matchesRequestedRoute =
+    !requestedRoute ||
+    (route.provider === requestedRoute.provider && route.modelId === requestedRoute.modelId);
+  const servingModel = (matchesRequestedRoute && requestedModel) || routeServedModel;
   const protocol = providerProtocolFor(provider, target);
   const usesServe =
     provider.viaServe === true ||
@@ -2311,7 +2317,7 @@ async function attemptRoute({
       provider,
       opts,
       log,
-      requestedModel,
+      requestedModel: servingModel,
       writeEvent,
       isBackground,
       sessionId,
@@ -2442,7 +2448,7 @@ async function attemptRoute({
         res,
         up,
         requestBody: body,
-        requestedModel,
+        requestedModel: servingModel,
         writeEvent,
         log,
         wantsStream: true,
@@ -2460,7 +2466,7 @@ async function attemptRoute({
     if (served && served.truncated) {
       if (downstreamSignal?.aborted) return downstreamAborted();
       if (served.buffered || isBackground) {
-        return await recoverTruncatedBuffered({ res, body, route, opts, log, requestedModel, writeEvent, signal: downstreamSignal });
+        return await recoverTruncatedBuffered({ res, body, route, opts, log, requestedModel: servingModel, writeEvent, signal: downstreamSignal });
       }
       return await recoverTruncatedStream({ res, body, route, opts, log, writeEvent, nextIndex: served.nextIndex, usage: served.usage, signal: downstreamSignal });
     }
@@ -2481,7 +2487,7 @@ async function attemptRoute({
     return { ok: false, status: 502, type: 'api_error', message: 'OpenBridge: upstream returned a non-JSON response' };
   }
   if (beforeResponse) await beforeResponse();
-  const anth = openaiToAnthropic(json, requestedModel);
+  const anth = openaiToAnthropic(json, servingModel);
   res.writeHead(200, JSON_HDR);
   res.end(JSON.stringify(anth));
   return { ok: true, usage: anth.usage, estimatedInput: tokenCount(json.usage?.prompt_tokens) === undefined, estimatedOutput: tokenCount(json.usage?.completion_tokens) === undefined };
@@ -2556,10 +2562,91 @@ function pickFreeOpencodeModel(catalog, providers, fallbackModel = null) {
   return 'big-pickle';
 }
 
+const SERVE_STREAM_KEEPALIVE_MS = 15000;
+const SERVE_STREAM_KEEPALIVE_GRACE_MS = 15000;
+
+function formatServeTimeoutSeconds(timeoutMs, elapsedMs) {
+  const raw = Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? timeoutMs
+    : Number.isFinite(elapsedMs) && elapsedMs > 0
+      ? elapsedMs
+      : null;
+  if (raw === null) return '';
+  const seconds = raw / 1000;
+  return Number.isInteger(seconds) ? String(seconds) : String(Number(seconds.toFixed(2)));
+}
+
+/** Emit SSE comments while a streaming serve request waits for its answer. */
+function createServeSseKeepalive({ res, graceMs, intervalMs, signal }) {
+  let graceTimer = null;
+  let intervalTimer = null;
+  let started = false;
+  let stopped = false;
+  const clearTimers = () => {
+    if (graceTimer) clearTimeout(graceTimer);
+    if (intervalTimer) clearInterval(intervalTimer);
+    graceTimer = null;
+    intervalTimer = null;
+  };
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    clearTimers();
+    try { res.removeListener?.('close', stop); } catch { /* best effort */ }
+    signal?.removeEventListener?.('abort', stop);
+  };
+  const writeComment = () => {
+    if (stopped || res.writableEnded || res.destroyed) {
+      stop();
+      return;
+    }
+    try {
+      res.write(': keepalive\n\n');
+    } catch {
+      stop();
+    }
+  };
+  const begin = () => {
+    graceTimer = null;
+    if (stopped || signal?.aborted || res.writableEnded || res.destroyed) return;
+    if (!res.headersSent) {
+      try {
+        res.writeHead(200, SSE_HDR);
+      } catch {
+        stop();
+        return;
+      }
+    }
+    started = true;
+    writeComment();
+    if (stopped) return;
+    intervalTimer = setInterval(writeComment, intervalMs);
+    if (typeof intervalTimer.unref === 'function') intervalTimer.unref();
+  };
+  if (signal && typeof signal.addEventListener === 'function') {
+    if (signal.aborted) stop();
+    else signal.addEventListener('abort', stop, { once: true });
+  }
+  try { res.once?.('close', stop); } catch { /* best effort */ }
+  if (!stopped) graceTimer = setTimeout(begin, Math.max(0, graceMs));
+  return {
+    get started() {
+      return started;
+    },
+    stop,
+  };
+}
+
 async function handleServeLane({ res, body, route, provider, opts, log, requestedModel, writeEvent, isBackground = false, signal = null }) {
   const chatImpl = typeof opts.chatImpl === 'function' ? opts.chatImpl : serveChat;
   const { fetchImpl } = opts;
   const wantsStream = body.stream === true;
+  const keepaliveMs = Number.isFinite(opts?.serveKeepaliveMs) && opts.serveKeepaliveMs > 0
+    ? opts.serveKeepaliveMs
+    : SERVE_STREAM_KEEPALIVE_MS;
+  const keepaliveGraceMs = Number.isFinite(opts?.serveKeepaliveGraceMs) && opts.serveKeepaliveGraceMs >= 0
+    ? opts.serveKeepaliveGraceMs
+    : SERVE_STREAM_KEEPALIVE_GRACE_MS;
   if (typeof opts.ensureServe !== 'function') {
     return {
       ok: false,
@@ -2572,6 +2659,9 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
       serveFailed: true,
     };
   }
+  const keepalive = wantsStream
+    ? createServeSseKeepalive({ res, graceMs: keepaliveGraceMs, intervalMs: keepaliveMs, signal })
+    : null;
   let server = null;
   const attemptServe = async () => {
     server = await opts.ensureServe();
@@ -2618,9 +2708,11 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
         },
       }));
     }
+    const answerModelId = typeof answer?.modelId === 'string' && answer.modelId.trim() ? answer.modelId.trim() : '';
+    const actualModel = servedModelId(route.provider, answerModelId || route.modelId);
     const synth = {
       id: `chatcmpl-serve-${Date.now()}`,
-      model: route.modelId,
+      model: actualModel,
       choices: [
         {
           index: 0,
@@ -2631,10 +2723,9 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
       usage: {},
     };
     let sseMeta = null;
-    const answerModelId = typeof answer?.modelId === 'string' && answer.modelId.trim() ? answer.modelId.trim() : '';
-    const actualModel = servedModelId(route.provider, answerModelId || route.modelId);
     if (wantsStream) {
-      res.writeHead(200, SSE_HDR);
+      keepalive?.stop();
+      if (!res.headersSent) res.writeHead(200, SSE_HDR);
       sseMeta = bridgeNonStreamIntoSse(synth, actualModel, writeEvent, body);
       if (typeof writeEvent.drain === 'function') await writeEvent.drain();
       await endResponse(res);
@@ -2646,6 +2737,7 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
     }
     return { ok: true, usage: sseMeta?.usage, estimatedInput: true, estimatedOutput: true };
   } catch (err) {
+    keepalive?.stop();
     if (signal?.aborted) return { ok: false, downstreamAborted: true };
     const cause = err && err.cause;
     const causeText = cause ? ` (cause ${[err.causeCode || cause.code, cause.message].filter(Boolean).join(': ')})` : '';
@@ -2657,6 +2749,13 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
       type: err && err.errorType,
       message: err && err.message,
     });
+    const emitCommittedError = async (outcome) => {
+      if (!res.headersSent) return outcome;
+      writeSseError(writeEvent, outcome.message, servedModelId(route.provider, route.modelId));
+      if (typeof writeEvent?.drain === 'function') await writeEvent.drain();
+      await endResponse(res);
+      return { ...outcome, headersSent: true };
+    };
     if (serveQuota) {
       let retryMs = Number.isFinite(err && err.retryAfterMs) ? err.retryAfterMs : null;
       if (retryMs === null && err && err.retryAfter !== undefined) {
@@ -2668,7 +2767,7 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
       const detail = sanitizeQuotaDetail((err && err.hint) || (err && err.message) || '');
       const detailText = detail ? ` ${detail}` : '';
       const scope = routeIsFreeOpencode(route.provider, route.modelId, provider) ? 'OpenCode free tier' : 'OpenCode';
-      return {
+      return await emitCommittedError({
         ok: false,
         status: 429,
         type: 'rate_limit_error',
@@ -2676,7 +2775,20 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
         headers,
         authFailure: false,
         serveFailed: true,
-      };
+      });
+    }
+    if (err && err.code === 'SERVE_TIMEOUT') {
+      const seconds = formatServeTimeoutSeconds(err.timeoutMs, err.elapsedMs);
+      const message = `OpenBridge: OpenCode model run timed out${seconds ? ` after ${seconds}s` : ''}. Run the model inside OpenCode, or pick another connected provider model with /model.`;
+      return await emitCommittedError({
+        ok: false,
+        status: 504,
+        type: 'api_error',
+        message,
+        headers: { 'x-should-retry': 'true' },
+        authFailure: false,
+        serveFailed: true,
+      });
     }
     const rawStatus = Number(err && err.errorStatus);
     const errorStatus = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : null;
@@ -2691,15 +2803,18 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
     const detail = err && err.message ? err.message : 'unknown error';
     const typeDetail =
       err && err.errorType && !detail.includes(err.errorType) ? ` (${err.errorType})` : '';
-    return {
+    const label = isServeDeadError(err) ? 'local opencode serve failed' : 'OpenCode run failed';
+    return await emitCommittedError({
       ok: false,
       status,
       type,
-      message: `OpenBridge: local opencode serve failed (${detail}${typeDetail}). ${hint}`,
+      message: `OpenBridge: ${label} (${detail}${typeDetail}). ${hint}`,
       headers,
       authFailure,
       serveFailed: true,
-    };
+    });
+  } finally {
+    keepalive?.stop();
   }
 }
 
@@ -2714,14 +2829,14 @@ function sseSawTerminal(raw) {
 }
 
 /** A structurally valid Anthropic SSE error document (message_start -> error -> stop). */
-function writeSseError(writeEvent, message) {
+function writeSseError(writeEvent, message, model = 'unknown') {
   writeEvent('message_start', {
     type: 'message_start',
     message: {
       id: `msg_${randomUUID().replace(/-/g, '').slice(0, 24)}`,
       type: 'message',
       role: 'assistant',
-      model: 'unknown',
+      model,
       content: [],
       stop_reason: null,
       stop_sequence: null,
@@ -2765,14 +2880,14 @@ async function recoverTruncatedBuffered({ res, body, route, opts, log, requested
           function: { name: call?.name || 'unknown_tool', arguments: safeStringify(call?.input ?? {}) },
         }));
       }
+      const answerModelId = typeof answer?.modelId === 'string' && answer.modelId.trim() ? answer.modelId.trim() : '';
+      const actualModel = servedModelId(route.provider, answerModelId || route.modelId);
       const synth = {
         id: `chatcmpl-serve-${Date.now()}`,
-        model: route.modelId,
+        model: actualModel,
         choices: [{ index: 0, message, finish_reason: toolCalls.length ? 'tool_calls' : 'stop' }],
         usage: {},
       };
-      const answerModelId = typeof answer?.modelId === 'string' && answer.modelId.trim() ? answer.modelId.trim() : '';
-      const actualModel = servedModelId(route.provider, answerModelId || route.modelId);
       res.writeHead(200, SSE_HDR);
       bridgeNonStreamIntoSse(synth, actualModel, writeEvent, body);
       if (typeof writeEvent.drain === 'function') await writeEvent.drain();
@@ -2926,7 +3041,7 @@ async function writeLaneResponse({ res, up, requestBody, requestedModel, writeEv
     res.writeHead(200, SSE_HDR);
     try {
       if (isSse && up.body) {
-        const bridged = await bridgeOpenaiStreamToAnthropic(up.body, writeEvent, log, { sanitizeThink, requireFinish: true, requestBody, signal });
+        const bridged = await bridgeOpenaiStreamToAnthropic(up.body, writeEvent, log, { sanitizeThink, requireFinish: true, requestBody, signal, model: requestedModel });
         if (bridged.aborted) return { aborted: true, truncated: false };
         if (bridged.complete === false) return { truncated: true, nextIndex: bridged.nextIndex, usage: bridged.usage };
         await drain();
@@ -3283,6 +3398,7 @@ async function handleMessages(req, res, opts, log) {
       opts,
       log,
       requestedModel,
+      requestedRoute: parsedRequested,
       writeEvent,
       isBackground,
       sessionId,
@@ -3300,6 +3416,10 @@ async function handleMessages(req, res, opts, log) {
       // only after the failover route actually served the answer.
       await persistSuccessfulRoute();
       return;
+    }
+    if (res.headersSent) {
+      lastOutcome = outcome || { ok: false, status: 502, type: 'api_error', message: 'OpenBridge: no upstream response' };
+      break;
     }
 
     lastOutcome = outcome || { ok: false, status: 502, type: 'api_error', message: 'OpenBridge: no upstream response' };
@@ -3674,6 +3794,8 @@ export function startProxy(opts) {
     ensureServe,
     invalidateServe: resetServe,
     chatImpl: opts?.chatImpl,
+    serveKeepaliveMs: opts?.serveKeepaliveMs,
+    serveKeepaliveGraceMs: opts?.serveKeepaliveGraceMs,
     gatewayRetryDelayMs: opts?.gatewayRetryDelayMs,
     stateEnv: opts?.stateEnv,
     rememberModel: opts?.rememberModel,

@@ -20,6 +20,7 @@ import {
   applyConfigFilters,
   candidateDirs,
   CURATED_ZEN_FREE_MODELS,
+  DEFAULT_SERVE_TIMEOUT_MS,
   detectInstallation,
   detectOpencodeCliVersion,
   extractZenToken,
@@ -51,6 +52,7 @@ import {
   rememberSessionModelAsync,
   removeFavorite, resetStats,
   resolveModelAliases,
+  resolveServeTimeoutMs,
   providerConnection,
   resolveUpstream,
   resetOpencodeCaches,
@@ -5965,7 +5967,8 @@ test('opencode route never probes any legacy HTTP lane base when serve fails', a
       messages: [{ role: 'user', content: 'hi' }],
     },
   });
-  assert.equal(res.status, 502, res.raw);
+  assert.equal(res.status, 504, res.raw);
+  assert.equal(res.headers['x-should-retry'], 'true');
   assert.equal(httpCalls.length, 0, 'no HTTP lane was probed');
 });
 
@@ -5979,7 +5982,11 @@ test('accurate attribution: a serve timeout is reported on its own terms, never 
     ensureServe: async () => ({ url: 'http://serve.test', password: 'pw', pid: 11, exited: false, close() {} }),
     chatImpl: async () => {
       bridgeCalls += 1;
-      throw new OpenBridgeError('opencode serve did not answer before the timeout', { code: 'SERVE_TIMEOUT' });
+      throw new OpenBridgeError('opencode serve did not answer before the timeout', {
+        code: 'SERVE_TIMEOUT',
+        timeoutMs: 5000,
+        elapsedMs: 5000,
+      });
     },
     fetchImpl: async (url) => {
       httpCalls.push(String(url));
@@ -5995,14 +6002,359 @@ test('accurate attribution: a serve timeout is reported on its own terms, never 
       messages: [{ role: 'user', content: 'hi' }],
     },
   });
-  assert.equal(res.status, 502, res.raw);
+  assert.equal(res.status, 504, res.raw);
   assert.equal(res.json().error.type, 'api_error');
-  assert.match(res.json().error.message, /local opencode serve failed/);
-  assert.match(res.json().error.message, /did not answer before the timeout/);
+  assert.match(res.json().error.message, /OpenCode model run timed out after 5s/);
+  assert.doesNotMatch(res.json().error.message, /local opencode serve failed/);
   assert.equal(res.headers['retry-after'], undefined, 'no quota retry-after on a serve timeout');
-  assert.equal(res.headers['x-should-retry'], 'false', 'no retry storm');
+  assert.equal(res.headers['x-should-retry'], 'true', 'timeout is retryable by the client');
   assert.equal(bridgeCalls, 1, 'SERVE_TIMEOUT does not trigger a respawn');
   assert.equal(httpCalls.length, 0, 'no HTTP lane was attempted');
+});
+
+test('serveChat timeout config: default 15m, env override/clamp, timeout metadata, and cleanup', async () => {
+  assert.equal(DEFAULT_SERVE_TIMEOUT_MS, 900000);
+  assert.equal(resolveServeTimeoutMs({}), 900000);
+  assert.equal(resolveServeTimeoutMs({ OPENBRIDGE_SERVE_TIMEOUT_MS: '2500' }), 2500);
+  assert.equal(resolveServeTimeoutMs({ OPENBRIDGE_SERVE_TIMEOUT_MS: '5' }), 100);
+  assert.equal(resolveServeTimeoutMs({ OPENBRIDGE_SERVE_TIMEOUT_MS: 'not-a-number' }), 900000);
+
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    const method = init.method || 'GET';
+    calls.push(`${method} ${u.pathname}`);
+    if (u.pathname === '/api/session' && method === 'POST') return jsonReply({ data: { id: 'ses_timeout_env' } });
+    if (u.pathname.endsWith('/model') || u.pathname.endsWith('/prompt')) return jsonReply({ data: {} });
+    if (u.pathname.endsWith('/permission') && method === 'GET') return jsonReply({ data: [] });
+    if (u.pathname.endsWith('/message') && method === 'GET') {
+      return jsonReply({ data: [{ type: 'user', time: { created: 1 }, content: [{ type: 'text', text: 'hi' }] }] });
+    }
+    if (method === 'DELETE') return jsonReply({});
+    return new Response('not found', { status: 404 });
+  };
+  const previous = process.env.OPENBRIDGE_SERVE_TIMEOUT_MS;
+  process.env.OPENBRIDGE_SERVE_TIMEOUT_MS = '120';
+  try {
+    const started = Date.now();
+    await assert.rejects(
+      serveChat({
+        server: { url: 'http://serve.test', password: 'pw' },
+        modelId: 'm',
+        body: { messages: [{ role: 'user', content: 'hi' }] },
+        fetchImpl,
+        pollMs: 5,
+      }),
+      (err) => {
+        assert.equal(err.code, 'SERVE_TIMEOUT');
+        assert.equal(err.timeoutMs, 120);
+        assert.ok(Number.isFinite(err.elapsedMs) && err.elapsedMs >= 100, `elapsedMs=${err.elapsedMs}`);
+        return true;
+      },
+    );
+    assert.ok(Date.now() - started < 2000);
+    assert.ok(calls.includes('DELETE /api/session/ses_timeout_env'), 'timeout still cleans up the session');
+  } finally {
+    if (previous === undefined) delete process.env.OPENBRIDGE_SERVE_TIMEOUT_MS;
+    else process.env.OPENBRIDGE_SERVE_TIMEOUT_MS = previous;
+  }
+});
+
+test('serveChat: tolerates transient poll failures and aborts after consecutive poll failures', async () => {
+  let polls = 0;
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    const method = init.method || 'GET';
+    calls.push(`${method} ${u.pathname}`);
+    if (u.pathname === '/api/session' && method === 'POST') return jsonReply({ data: { id: 'ses_poll_retry' } });
+    if (u.pathname.endsWith('/model') || u.pathname.endsWith('/prompt')) return jsonReply({ data: {} });
+    if (u.pathname.endsWith('/permission') && method === 'GET') return jsonReply({ data: [] });
+    if (u.pathname.endsWith('/message') && method === 'GET') {
+      polls += 1;
+      if (polls === 1) throw new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } });
+      return jsonReply({
+        data: [
+          { type: 'idle', outcome: 'succeeded', time: { created: 3 } },
+          { type: 'assistant', time: { created: 2, completed: 3 }, content: [{ type: 'text', text: 'recovered after poll failure' }] },
+        ],
+      });
+    }
+    if (method === 'DELETE') return jsonReply({});
+    return new Response('not found', { status: 404 });
+  };
+  const answer = await serveChat({
+    server: { url: 'http://serve.test', password: 'pw' },
+    modelId: 'm',
+    body: { messages: [{ role: 'user', content: 'hi' }] },
+    fetchImpl,
+    pollMs: 1,
+    timeoutMs: 5000,
+  });
+  assert.equal(answer.text, 'recovered after poll failure');
+  assert.equal(polls, 2, 'one transient poll failure was retried');
+  assert.ok(calls.includes('DELETE /api/session/ses_poll_retry'));
+
+  let failingPolls = 0;
+  const failingCalls = [];
+  const failingFetch = async (url, init = {}) => {
+    const u = new URL(url);
+    const method = init.method || 'GET';
+    failingCalls.push(`${method} ${u.pathname}`);
+    if (u.pathname === '/api/session' && method === 'POST') return jsonReply({ data: { id: 'ses_poll_fail' } });
+    if (u.pathname.endsWith('/model') || u.pathname.endsWith('/prompt')) return jsonReply({ data: {} });
+    if (u.pathname.endsWith('/permission') && method === 'GET') return jsonReply({ data: [] });
+    if (u.pathname.endsWith('/message') && method === 'GET') {
+      failingPolls += 1;
+      throw new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } });
+    }
+    if (method === 'DELETE') return jsonReply({});
+    return new Response('not found', { status: 404 });
+  };
+  await assert.rejects(
+    serveChat({
+      server: { url: 'http://serve.test', password: 'pw' },
+      modelId: 'm',
+      body: { messages: [{ role: 'user', content: 'hi' }] },
+      fetchImpl: failingFetch,
+      pollMs: 1,
+      timeoutMs: 5000,
+    }),
+    (err) => {
+      assert.equal(err.code, 'SERVE_UNREACHABLE');
+      assert.equal(failingPolls, 3, 'stops after 3 consecutive poll failures');
+      return true;
+    },
+  );
+  assert.ok(failingCalls.includes('DELETE /api/session/ses_poll_fail'));
+});
+
+test('serve lane streaming: emits keepalive comments while waiting and completes cleanly', async (t) => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const proxy = await startProxy({
+    providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'test-token', compat: 'openai', integrationID: 'opencode' }]]),
+    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+    models: [{ id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true }],
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
+    chatImpl: async () => {
+      await gate;
+      return { text: 'slow ok', modelId: 'iceman-free' };
+    },
+    serveKeepaliveGraceMs: 5,
+    serveKeepaliveMs: 10,
+  });
+  t.after(() => proxy.close());
+  const pending = request(proxy.port, {
+    body: {
+      model: 'claude-code/opencode/iceman-free',
+      stream: true,
+      max_tokens: 16,
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  });
+  setTimeout(release, 80);
+  const res = await pending;
+  assert.equal(res.status, 200, res.raw);
+  assert.match(res.raw, /: keepalive\n\n/);
+  const events = parseSseEvents(res.raw);
+  assert.equal(events.find((e) => e.event === 'message_start').data.message.model, 'claude-code/opencode/iceman-free');
+  const text = events
+    .filter((e) => e.event === 'content_block_delta' && e.data.delta?.type === 'text_delta')
+    .map((e) => e.data.delta.text)
+    .join('');
+  assert.equal(text, 'slow ok');
+  assert.equal(events.at(-1).event, 'message_stop');
+});
+
+test('serve lane streaming: timeout after keepalive headers emits an SSE error cleanly', async (t) => {
+  const proxy = await startProxy({
+    providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'test-token', compat: 'openai', integrationID: 'opencode' }]]),
+    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+    models: [{ id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true }],
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
+    chatImpl: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      throw new OpenBridgeError('opencode serve did not answer before the timeout', {
+        code: 'SERVE_TIMEOUT',
+        timeoutMs: 500,
+        elapsedMs: 500,
+      });
+    },
+    serveKeepaliveGraceMs: 5,
+    serveKeepaliveMs: 10,
+  });
+  t.after(() => proxy.close());
+  const res = await request(proxy.port, {
+    body: {
+      model: 'claude-code/opencode/iceman-free',
+      stream: true,
+      max_tokens: 16,
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  });
+  assert.equal(res.status, 200, res.raw);
+  assert.match(res.raw, /: keepalive\n\n/);
+  const events = parseSseEvents(res.raw);
+  const errorEvent = events.find((e) => e.event === 'error');
+  assert.ok(errorEvent, 'committed streaming error becomes an SSE error event');
+  assert.match(errorEvent.data.error.message, /OpenCode model run timed out after 0\.5s/);
+  assert.doesNotMatch(errorEvent.data.error.message, /local opencode serve failed/);
+  assert.equal(events.at(-1).event, 'message_stop');
+});
+
+test('serve lane streaming: fast 401 fails over before keepalive headers are committed', async (t) => {
+  let otherHits = 0;
+  const proxy = await startProxy({
+    providers: new Map([
+      ['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'test-token', compat: 'openai', integrationID: 'opencode' }],
+      ['other', { baseUrl: 'https://other.test/v1', token: 'test-token', compat: 'openai' }],
+    ]),
+    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+    haikuRoute: { provider: 'opencode', modelId: 'iceman-free' },
+    models: [
+      { id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true },
+      { id: 'other/m', provider: 'other', modelId: 'm' },
+    ],
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw', pid: 1, exited: false, close() {} }),
+    chatImpl: async () => {
+      throw new OpenBridgeError('opencode serve run failed: upstream rejected', {
+        code: 'SERVE_RUN_FAILED',
+        outcome: 'failed',
+        errorType: 'AuthError',
+        errorStatus: 401,
+      });
+    },
+    fetchImpl: async (url) => {
+      if (new URL(url).host === 'other.test') {
+        otherHits += 1;
+        return jsonReply({
+          id: 'c-fast-failover',
+          model: 'm',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'fast failover' }, finish_reason: 'stop' }],
+          usage: {},
+        });
+      }
+      return new Response('unexpected', { status: 500 });
+    },
+    serveKeepaliveGraceMs: 500,
+    serveKeepaliveMs: 10,
+  });
+  t.after(() => proxy.close());
+  const res = await request(proxy.port, {
+    body: {
+      model: 'claude-code/opencode/iceman-free',
+      stream: true,
+      max_tokens: 16,
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  });
+  assert.equal(res.status, 200, res.raw);
+  assert.doesNotMatch(res.raw, /: keepalive/);
+  assert.equal(otherHits, 1);
+  const events = parseSseEvents(res.raw);
+  assert.equal(events.find((e) => e.event === 'message_start').data.message.model, 'claude-code/other/m');
+  const text = events
+    .filter((e) => e.event === 'content_block_delta' && e.data.delta?.type === 'text_delta')
+    .map((e) => e.data.delta.text)
+    .join('');
+  assert.equal(text, 'fast failover');
+});
+
+test('message.model labels the active serving route across direct JSON, buffered SSE, and live stream failover', async () => {
+  const streamChunk = (delta, finish = null) =>
+    `data: ${JSON.stringify({ id: 'cc', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+  const makeProxy = () =>
+    startProxy({
+      providers: new Map([
+        ['a', { baseUrl: 'https://a.test/v1', token: 'a', compat: 'openai' }],
+        ['b', { baseUrl: 'https://b.test/v1', token: 'b', compat: 'openai' }],
+      ]),
+      defaultRoute: { provider: 'a', modelId: 'model-a' },
+      haikuRoute: { provider: 'a', modelId: 'model-a' },
+      models: [
+        { id: 'a/model-a', provider: 'a', modelId: 'model-a' },
+        { id: 'b/model-b', provider: 'b', modelId: 'model-b' },
+      ],
+      fetchImpl: async (url, init = {}) => {
+        const host = new URL(url).host;
+        const body = init.body ? JSON.parse(init.body) : {};
+        if (host === 'a.test') {
+          return new Response(JSON.stringify({ error: { message: 'invalid api key' } }), {
+            status: 401,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (body.stream && Array.isArray(body.tools) && body.tools.length) {
+          return new Response(
+            streamChunk({ content: 'live-b' }) + streamChunk({}, 'stop') + 'data: [DONE]\n\n',
+            { status: 200, headers: { 'content-type': 'text/event-stream' } },
+          );
+        }
+        return jsonReply({
+          id: 'cc-b',
+          model: 'upstream-b-model',
+          choices: [{ index: 0, message: { role: 'assistant', content: body.stream ? 'buffered-b' : 'json-b' }, finish_reason: 'stop' }],
+          usage: {},
+        });
+      },
+    });
+  const tool = { name: 'Read', description: 'Read', input_schema: { type: 'object', properties: {} } };
+
+  // 1) Direct non-stream JSON failover.
+  let proxy = await makeProxy();
+  try {
+    const res = await request(proxy.port, {
+      body: { model: 'claude-code/a/model-a', stream: false, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+    });
+    assert.equal(res.status, 200, res.raw);
+    assert.equal(res.json().model, 'claude-code/b/model-b');
+    assert.equal(res.json().content[0].text, 'json-b');
+  } finally {
+    await proxy.close();
+  }
+
+  // 2) Buffered SSE (background/alias) failover.
+  proxy = await makeProxy();
+  try {
+    const res = await request(proxy.port, {
+      body: { model: 'claude-haiku-4-5', stream: true, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+    });
+    assert.equal(res.status, 200, res.raw);
+    const events = parseSseEvents(res.raw);
+    assert.equal(events.find((e) => e.event === 'message_start').data.message.model, 'claude-code/b/model-b');
+    const text = events
+      .filter((e) => e.event === 'content_block_delta' && e.data.delta?.type === 'text_delta')
+      .map((e) => e.data.delta.text)
+      .join('');
+    assert.equal(text, 'buffered-b');
+  } finally {
+    await proxy.close();
+  }
+
+  // 3) Live streaming SSE failover with chunks omitting model.
+  proxy = await makeProxy();
+  try {
+    const res = await request(proxy.port, {
+      body: {
+        model: 'claude-code/a/model-a',
+        stream: true,
+        max_tokens: 16,
+        tools: [tool],
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+    });
+    assert.equal(res.status, 200, res.raw);
+    const events = parseSseEvents(res.raw);
+    assert.equal(events.find((e) => e.event === 'message_start').data.message.model, 'claude-code/b/model-b');
+    const text = events
+      .filter((e) => e.event === 'content_block_delta' && e.data.delta?.type === 'text_delta')
+      .map((e) => e.data.delta.text)
+      .join('');
+    assert.equal(text, 'live-b');
+  } finally {
+    await proxy.close();
+  }
 });
 
 test('accurate attribution: a quota idle.error propagates its own status, message and retry-after', async (t) => {
@@ -6933,7 +7285,11 @@ test('accurate attribution: serveRan failure has no lane suffix/stale retry-afte
     gatewayRetryDelayMs: 0,
     ensureServe: async () => ({ url: 'http://serve.test', password: 'pw', pid: 77, exited: false, close() {} }),
     chatImpl: async () => {
-      throw new OpenBridgeError('opencode serve did not answer before the timeout', { code: 'SERVE_TIMEOUT' });
+      throw new OpenBridgeError('opencode serve did not answer before the timeout', {
+        code: 'SERVE_TIMEOUT',
+        timeoutMs: 5000,
+        elapsedMs: 5000,
+      });
     },
     fetchImpl,
   });
@@ -6946,13 +7302,13 @@ test('accurate attribution: serveRan failure has no lane suffix/stale retry-afte
       messages: [{ role: 'user', content: 'hi' }],
     },
   });
-  assert.equal(res.status, 502, res.raw);
+  assert.equal(res.status, 504, res.raw);
   assert.equal(res.json().error.type, 'api_error');
-  assert.match(res.json().error.message, /local opencode serve failed/);
-  assert.match(res.json().error.message, /did not answer before the timeout/);
+  assert.match(res.json().error.message, /OpenCode model run timed out after 5s/);
+  assert.doesNotMatch(res.json().error.message, /local opencode serve failed/);
   assert.ok(!res.json().error.message.includes('free lane also failed'), 'no bogus lane suffix when serve ran');
   assert.equal(res.headers['retry-after'], undefined, 'no stale lane retry-after on a serve failure');
-  assert.equal(res.headers['x-should-retry'], 'false');
+  assert.equal(res.headers['x-should-retry'], 'true');
   assert.ok(!hits.some((hit) => hit.startsWith('other.test')), 'lane 403 must not trigger auth failover when serve ran');
 });
 

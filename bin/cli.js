@@ -137,6 +137,7 @@ ENVIRONMENT
   OPENBRIDGE_UPSTREAM_URL                     override the upstream base URL
   OPENBRIDGE_TRANSLATION=always-openai        force OpenAI translation even for Claude ids
   OPENBRIDGE_SYNC_TIMEOUT_MS=2000             per-provider live /models timeout
+  OPENBRIDGE_SERVE_TIMEOUT_MS=900000          outer timeout for an opencode serve run (default 15 minutes)
   OPENBRIDGE_NO_UI=1                          disable the animated preflight UI
   OPENBRIDGE_COLOR_DEPTH=4|8|24              force ANSI color depth (16/256/truecolor aliases; NO_COLOR wins)
   OPENBRIDGE_MAX_BODY_BYTES                 max request body in bytes (default 33554432 = 32 MB; larger gets HTTP 413)
