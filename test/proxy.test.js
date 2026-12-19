@@ -3585,6 +3585,21 @@ test('/v1/models ordering + dedup, and the initial --model handed to claude', ()
   assert.equal(buildClaudeEnv({ env: {}, port: 1, model: 'm' }).NODE_NO_WARNINGS, undefined);
 });
 
+test('buildClaudeEnv: clears inherited Claude context env when context window is unknown', () => {
+  const inherited = { CLAUDE_CODE_MAX_CONTEXT_TOKENS: '200000', CLAUDE_CODE_DISABLE_1M_CONTEXT: '1' };
+  for (const contextTokens of [null, 0, 'abc', undefined]) {
+    const e = buildClaudeEnv({ env: { ...inherited }, port: 1, model: 'm', contextTokens });
+    assert.equal(e.CLAUDE_CODE_MAX_CONTEXT_TOKENS, undefined);
+    assert.equal(e.CLAUDE_CODE_DISABLE_1M_CONTEXT, undefined);
+  }
+  const positive = buildClaudeEnv({ env: { ...inherited }, port: 1, model: 'm', contextTokens: 16384 });
+  assert.equal(positive.CLAUDE_CODE_MAX_CONTEXT_TOKENS, '16384');
+  assert.equal(positive.CLAUDE_CODE_DISABLE_1M_CONTEXT, '1');
+  const big = buildClaudeEnv({ env: { ...inherited }, port: 1, model: 'm', contextTokens: 1_000_000 });
+  assert.equal(big.CLAUDE_CODE_MAX_CONTEXT_TOKENS, '1000000');
+  assert.equal(big.CLAUDE_CODE_DISABLE_1M_CONTEXT, undefined);
+});
+
 // ---------------------------------------------------------------------------
 // Free-tier lane: keyless public path + local `opencode serve` fallback
 // ---------------------------------------------------------------------------

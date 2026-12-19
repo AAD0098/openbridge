@@ -423,6 +423,9 @@ export function buildClaudeEnv({
     e.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(ctx);
     if (ctx < 1_000_000) e.CLAUDE_CODE_DISABLE_1M_CONTEXT = '1';
     else delete e.CLAUDE_CODE_DISABLE_1M_CONTEXT;
+  } else {
+    delete e.CLAUDE_CODE_MAX_CONTEXT_TOKENS;
+    delete e.CLAUDE_CODE_DISABLE_1M_CONTEXT;
   }
   e.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
   // Populate Claude Code's /model picker from our /v1/models endpoint.
