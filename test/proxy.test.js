@@ -11,6 +11,7 @@ import http from 'node:http';
 import { access, chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -1697,7 +1698,7 @@ test('cli args: --claude is an exact alias for the claude subcommand', () => {
   assert.deepEqual(leading.claudeArgs, []);
 });
 
-test('model catalog: claude-code/<provider>/<model-id> served ids, free badges, first/last ids', () => {
+test('model catalog: claude-code/<provider>/<model-id> served ids, display names, first/last ids', () => {
   assert.equal(servedModelId('opencode', 'big-pickle'), 'claude-code/opencode/big-pickle');
   assert.equal(
     servedModelId('nvidia', 'nvidia/nemotron-3-ultra-550b-a55b'),
@@ -1720,7 +1721,7 @@ test('model catalog: claude-code/<provider>/<model-id> served ids, free badges, 
   assert.equal(data.length, 2);
   assert.equal(data[0].type, 'model');
   assert.equal(data[0].id, 'claude-code/opencode/big-pickle');
-  assert.equal(data[0].display_name, 'opencode \u00b7 Big Pickle [free]');
+  assert.equal(data[0].display_name, 'opencode \u00b7 Big Pickle');
   assert.equal(data[1].id, 'claude-code/nvidia/meta/llama-3.3-70b-instruct');
   assert.equal(data[1].display_name, 'nvidia \u00b7 Llama 3.3 70B');
   assert.equal(first_id, 'claude-code/opencode/big-pickle');
@@ -1896,13 +1897,13 @@ test('integration: /v1/models schema + mid-session switching between two provide
     'claude-code/nvidia/meta/llama-3.3-70b-instruct',
   ]);
   assert.ok(listJson.data.every((m) => m.id.startsWith('claude-code/')), 'every served id has the prefix');
-  assert.equal(listJson.data[0].display_name, 'zenmock \u00b7 Big Pickle [free]');
+  assert.equal(listJson.data[0].display_name, 'zenmock \u00b7 Big Pickle');
   assert.equal(listJson.data[2].display_name, 'nvidia \u00b7 Llama 3.3 70B');
   for (const m of listJson.data) assert.equal(m.type, 'model');
 
   // Single-model lookup by served id and by clean/raw id.
   const one = await request(proxy.port, { method: 'GET', path: '/v1/models/claude-code/zenmock/big-pickle', body: undefined });
-  assert.equal(one.json().display_name, 'zenmock \u00b7 Big Pickle [free]');
+  assert.equal(one.json().display_name, 'zenmock \u00b7 Big Pickle');
   const clean = await request(proxy.port, { method: 'GET', path: '/v1/models/zenmock/big-pickle', body: undefined });
   assert.equal(clean.status, 200);
   assert.equal(clean.json().id, 'claude-code/zenmock/big-pickle');
@@ -4117,7 +4118,7 @@ test('model ids: /v1/models serves claude-code/<provider>/<model-id>, collapses 
   assert.ok(!list.data.some((m) => m.id.includes('/nvidia/nvidia/')), 'the doubled provider segment is collapsed');
   assert.equal(list.first_id, servedNvidia);
   assert.equal(list.data[0].display_name, 'nvidia \u00b7 Nemotron 3 Ultra 550B A55B');
-  assert.equal(list.data[1].display_name, 'opencode \u00b7 Iceman Free [free]');
+  assert.equal(list.data[1].display_name, 'opencode \u00b7 Iceman Free');
 
   // Single-model lookup accepts the served form, the clean/raw form and the
   // raw provider/model form, always returning the canonical served entry.
@@ -7380,4 +7381,129 @@ test('doctor: healthy JSON/text output, secret redaction, --probe, and failure/w
   assert.equal(warnReport.checks.find((c) => c.id === 'state').status, 'WARN');
 });
 
+test('opencode.db diagnostics: surfaces ERR_UNKNOWN_BUILTIN_MODULE, parse failures, and live service overlay', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'ob-sqlite-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataDir = join(root, '.local', 'share', 'opencode');
+  await mkdir(dataDir, { recursive: true });
+  const dbPath = join(dataDir, 'opencode.db');
+  await writeFile(dbPath, 'not a sqlite database');
+  const env = { HOME: root, USERPROFILE: root, XDG_CONFIG_HOME: join(root, '.config'), XDG_DATA_HOME: join(root, '.local', 'share'), XDG_CACHE_HOME: join(root, '.cache'), APPDATA: join(root, 'AppData'), LOCALAPPDATA: join(root, 'LocalAppData'), PATH: '' };
 
+  const missingSqlite = () => { throw Object.assign(new Error('No such built-in module: node:sqlite'), { code: 'ERR_UNKNOWN_BUILTIN_MODULE' }); };
+  const unavail = findOpenCode({ homedir: root, env, platform: 'linux', loadSqlite: missingSqlite });
+  assert.equal(unavail.found, true);
+  assert.equal(unavail.dbPath, dbPath);
+  assert.equal(unavail.dbAuthStatus, 'sqlite-unavailable');
+  assert.deepEqual(unavail.auth, {});
+  assert.match(noProvidersGuide(unavail), /node:sqlite/);
+  assert.match(noProvidersGuide(unavail), /22\.5/);
+
+  const docUnavail = await runDoctor({ env, loadSqlite: missingSqlite });
+  assert.equal(docUnavail.checks.find((c) => c.id === 'node').status, 'WARN');
+  assert.match(docUnavail.checks.find((c) => c.id === 'node').detail, /node:sqlite unavailable/);
+  assert.match(docUnavail.checks.find((c) => c.id === 'providers').detail, /requires node:sqlite/);
+
+  const overlay = mergeDiscoveryAuth(unavail, { opencode: { type: 'oauth', access: 'live-service-token-999' } }, 'service');
+  assert.equal(overlay.authSources.opencode, 'service');
+  assert.equal(listConnectedProviders({ discovery: overlay, env: {} }).find((p) => p.id === 'opencode')?.token, 'live-service-token-999');
+
+  let sqliteMod = null;
+  try { sqliteMod = createRequire(import.meta.url)('node:sqlite'); } catch {}
+  if (!sqliteMod?.DatabaseSync) {
+    assert.equal(findOpenCode({ homedir: root, env, platform: 'linux' }).dbAuthStatus, 'sqlite-unavailable');
+  }
+  const failingSqlite = () => ({ DatabaseSync: class { constructor() { throw new Error('file is not a database'); } } });
+  const parseLoader = sqliteMod?.DatabaseSync ? {} : { loadSqlite: failingSqlite };
+
+  const corrupt = findOpenCode({ homedir: root, env, platform: 'linux', ...parseLoader });
+  assert.equal(corrupt.dbAuthStatus, 'parse-error');
+  assert.ok(corrupt.dbAuthError);
+  assert.match(noProvidersGuide(corrupt), /failed to parse opencode\.db/);
+  const docCorrupt = await runDoctor({ env, ...parseLoader });
+  assert.equal(docCorrupt.checks.find((c) => c.id === 'providers').status, 'FAIL');
+  assert.match(docCorrupt.checks.find((c) => c.id === 'providers').detail, /failed to parse opencode\.db/);
+
+  if (sqliteMod?.DatabaseSync) {
+    await rm(dbPath, { force: true });
+    const db = new sqliteMod.DatabaseSync(dbPath);
+    db.exec('CREATE TABLE credential (integration_id TEXT, value TEXT, active INTEGER, time_updated INTEGER)');
+    db.prepare('INSERT INTO credential VALUES (?, ?, 1, 100)').run('opencode', JSON.stringify({ type: 'api', key: 'db-secret-token-1234' }));
+    db.close();
+    const fromDb = findOpenCode({ homedir: root, env, platform: 'linux' });
+    assert.equal(fromDb.dbAuthStatus, 'ok');
+    assert.equal(fromDb.authSources.opencode, 'db');
+    const merged = mergeDiscoveryAuth(fromDb, { opencode: { type: 'oauth', access: 'live-service-token-999' } }, 'service');
+    assert.equal(merged.authSources.opencode, 'service');
+    assert.equal(merged.auth.opencode.access, 'live-service-token-999');
+  }
+});
+
+
+
+test('invalid OpenCode JSONC files remain visible to discovery, doctor, list, and launch', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'ob-invalid-config-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, 'home');
+  const project = join(root, 'project');
+  const configDir = join(home, '.config', 'opencode');
+  await mkdir(configDir, { recursive: true });
+  await mkdir(project, { recursive: true });
+
+  const validConfig = join(configDir, 'opencode.json');
+  const invalidGlobal = join(configDir, 'opencode.jsonc');
+  const invalidProject = join(project, 'opencode.jsonc');
+  await writeFile(validConfig, [
+    '{',
+    '  // JSONC comments and trailing commas remain supported',
+    '  "model": "opencode/test-model",',
+    '  "provider": {},',
+    '}',
+  ].join('\n'));
+  await writeFile(invalidGlobal, '{ "model": }');
+  await writeFile(invalidProject, '{ "provider": [ }');
+
+  const discovery = findOpenCode({
+    homedir: home,
+    env: { XDG_CONFIG_HOME: join(home, '.config'), XDG_DATA_HOME: join(home, '.local', 'share') },
+    platform: 'linux',
+    cwd: project,
+  });
+  assert.equal(discovery.found, true, 'a malformed config still counts as a discovered installation');
+  assert.equal(discovery.config.model, 'opencode/test-model', 'valid config still loads beside malformed files');
+  assert.deepEqual(discovery.configLoadedPaths, [validConfig]);
+  assert.deepEqual(discovery.configErrors.map((issue) => issue.path), [invalidGlobal, invalidProject]);
+  assert.ok(discovery.configErrors.every((issue) => issue.error), 'each invalid config includes a parse error');
+
+  const env = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    XDG_CONFIG_HOME: join(home, '.config'),
+    XDG_DATA_HOME: join(home, '.local', 'share'),
+    XDG_CACHE_HOME: join(home, '.cache'),
+    APPDATA: join(home, 'AppData'),
+    LOCALAPPDATA: join(home, 'LocalAppData'),
+    PATH: '',
+    OPENBRIDGE_LIVE_CATALOG: '0',
+    OPENBRIDGE_OFFLINE: '1',
+  };
+  const runCli = (...args) => spawnSync(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), ...args], {
+    encoding: 'utf8',
+    env,
+    timeout: 12000,
+  });
+
+  const doctor = runCli('doctor', '--json');
+  assert.equal(doctor.status, 1);
+  const report = JSON.parse(doctor.stdout);
+  const proxyCheck = report.checks.find((check) => check.id === 'proxy');
+  assert.equal(proxyCheck.status, 'FAIL');
+  assert.ok(proxyCheck.detail.includes(`invalid JSONC: ${invalidGlobal}`));
+
+  const list = runCli('--list');
+  assert.ok(list.stderr.includes(`invalid JSONC: ${invalidGlobal}`));
+
+  const launch = runCli('claude');
+  assert.ok(launch.stderr.includes(`invalid JSONC: ${invalidGlobal}`));
+});

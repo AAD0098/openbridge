@@ -44,7 +44,7 @@ behind. It reads the setup you already have.
 
 ## Quick start
 
-Requires **Node.js 20+**, an OpenCode CLI that is signed in, and the Claude Code CLI.
+Requires **Node.js 20+** (22.5+ recommended for offline `opencode.db` SQLite credential discovery), an OpenCode CLI that is signed in, and the Claude Code CLI.
 
 ```bash
 # 1. one-time: connect at least one provider
@@ -107,7 +107,7 @@ Windows. To also clear saved per-session model history, delete
 
 | Requirement | Check | Install |
 | --- | --- | --- |
-| Node.js 20+ | `node --version` | [nodejs.org](https://nodejs.org) or `winget install OpenJS.NodeJS` |
+| Node.js 20+ (22.5+ for offline `opencode.db`) | `node --version` | [nodejs.org](https://nodejs.org) or `winget install OpenJS.NodeJS` |
 | OpenCode CLI, signed in | `opencode --version` | `npm i -g opencode-ai`, then `opencode auth login` |
 | Claude Code CLI | `claude --version` | `npm i -g @anthropic-ai/claude-code` |
 
@@ -119,7 +119,7 @@ through a provider env var such as `OPENROUTER_API_KEY`.
 | Capability | What it means |
 | --- | --- |
 | **Zero-config start** | Reads your active OpenCode credentials (live service/DB over stale `auth.json`), `opencode.json[c]` and the live OpenCode service catalog. Nothing to paste. |
-| **Live `/model` switching** | The live chat-capable catalog — names and presence from `/api/model` — is served to Claude Code, with free models badged `[free]`. |
+| **Live `/model` switching** | The live chat-capable catalog — names and presence from `/api/model` — is served to Claude Code. |
 | **Per-session memory** | A fresh session starts on your default; resuming a bridged session restores its own last pick. |
 | **Silent failover** | A 401/403 marks that provider invalid for the process, reroutes, and heals the session pin. |
 | **Truncation recovery** | A foreground stream that dies mid-answer retries through a local `opencode serve` session. OpenCode-managed providers (`opencode`, `console-*`, entitled `opencode-go`) always run through that local runtime. |
@@ -436,8 +436,8 @@ Thanks to everyone who has contributed to **OpenBridge**!
 
 <!-- contributors:start -->
 <p align="left">
-  <a href="https://github.com/d-kavinraja" title="d-kavinraja (63 contributions)"><img src="assets/contributors/d-kavinraja.svg" width="64" height="64" alt="d-kavinraja"></a>
-  <a href="https://github.com/zt90nqm" title="zt90nqm (6 contributions)"><img src="assets/contributors/zt90nqm.svg" width="64" height="64" alt="zt90nqm"></a>
+  <a href="https://github.com/d-kavinraja" title="d-kavinraja (65 contributions)"><img src="assets/contributors/d-kavinraja.svg" width="64" height="64" alt="d-kavinraja"></a>
+  <a href="https://github.com/zt90nqm" title="zt90nqm (7 contributions)"><img src="assets/contributors/zt90nqm.svg" width="64" height="64" alt="zt90nqm"></a>
   <a href="https://github.com/jay23606" title="jay23606 (5 contributions)"><img src="assets/contributors/jay23606.svg" width="64" height="64" alt="jay23606"></a>
   <a href="https://github.com/mnhimnhi" title="mnhimnhi (5 contributions)"><img src="assets/contributors/mnhimnhi.svg" width="64" height="64" alt="mnhimnhi"></a>
   <a href="https://github.com/kanalia7355" title="kanalia7355 (2 contributions)"><img src="assets/contributors/kanalia7355.svg" width="64" height="64" alt="kanalia7355"></a>
@@ -445,6 +445,8 @@ Thanks to everyone who has contributed to **OpenBridge**!
   <a href="https://github.com/mlscpqyz" title="mlscpqyz (2 contributions)"><img src="assets/contributors/mlscpqyz.svg" width="64" height="64" alt="mlscpqyz"></a>
   <a href="https://github.com/SANTHAN-KUMAR" title="SANTHAN-KUMAR (2 contributions)"><img src="assets/contributors/SANTHAN-KUMAR.svg" width="64" height="64" alt="SANTHAN-KUMAR"></a>
   <a href="https://github.com/cyber-suraj" title="cyber-suraj (1 contribution)"><img src="assets/contributors/cyber-suraj.svg" width="64" height="64" alt="cyber-suraj"></a>
+  <a href="https://github.com/Dani-Google" title="Dani-Google (1 contribution)"><img src="assets/contributors/Dani-Google.svg" width="64" height="64" alt="Dani-Google"></a>
+  <a href="https://github.com/Krish260653" title="Krish260653 (1 contribution)"><img src="assets/contributors/Krish260653.svg" width="64" height="64" alt="Krish260653"></a>
   <a href="https://github.com/Phantom6Paradise7" title="Phantom6Paradise7 (1 contribution)"><img src="assets/contributors/Phantom6Paradise7.svg" width="64" height="64" alt="Phantom6Paradise7"></a>
 </p>
 <!-- contributors:end -->

@@ -33,7 +33,6 @@ import {
   normalizeServedModel,
   openbridgeStatePath,
   readFavorites,
-  readJsoncFile,
   readRememberedModel,
   readSessionModel,
   readStats,
@@ -394,15 +393,26 @@ function checkLocalBind() {
   });
 }
 
-export async function runDoctor({ env = process.env, probe = false } = {}) {
+function dbAuthWarning(discovery) {
+  if (discovery?.dbAuthStatus === 'sqlite-unavailable') {
+    return `warning: opencode.db found at ${discovery.dbPath}, but node:sqlite requires Node.js >=22.5.0; offline DB credentials skipped.`;
+  }
+  if (discovery?.dbAuthStatus === 'parse-error') {
+    return `warning: failed to parse opencode.db at ${discovery.dbPath} (${discovery.dbAuthError || 'invalid database'}); offline DB credentials skipped.`;
+  }
+  return null;
+}
+
+export async function runDoctor({ env = process.env, probe = false, loadSqlite } = {}) {
   const checks = [];
   const homedir = env.HOME || env.USERPROFILE || osHomedir();
   const add = (id, name, status, detail, hint) => checks.push({ id, name, status, detail, ...(hint ? { hint } : {}) });
   const nodeMajor = Number.parseInt(process.versions.node.split('.')[0], 10);
-  add('node', 'Node.js', nodeMajor >= 20 ? 'PASS' : 'FAIL', `${process.version} (${process.platform}/${process.arch})`, nodeMajor >= 20 ? null : `Upgrade Node.js to >=20.0.0 (current: ${process.version}).`);
+  const install = detectInstallation({ homedir, env, ...(loadSqlite ? { loadSqlite } : {}) });
+  const dbUnavailable = install.discovery.dbAuthStatus === 'sqlite-unavailable';
+  const dbCorrupt = install.discovery.dbAuthStatus === 'parse-error';
+  add('node', 'Node.js', nodeMajor < 20 ? 'FAIL' : dbUnavailable ? 'WARN' : 'PASS', `${process.version} (${process.platform}/${process.arch})${dbUnavailable ? '; node:sqlite unavailable for opencode.db' : ''}`, nodeMajor < 20 ? `Upgrade Node.js to >=20.0.0 (current: ${process.version}).` : dbUnavailable ? 'Upgrade Node.js to >=22.5.0 to read opencode.db offline (or use auth.json / env vars / live OpenCode service).' : null);
   add('openbridge', 'OpenBridge', 'PASS', `v${VERSION} (${dirname(dirname(fileURLToPath(import.meta.url)))})`);
-
-  const install = detectInstallation({ homedir, env });
   const ocVer = install.binary ? detectOpencodeCliVersion({ binary: install.binary, env }) : null;
   const urlOverrides = ['OPENCODE_GO_BASE_URL', 'OPENBRIDGE_UPSTREAM_URL'].filter((k) => env[k]?.trim());
   const ocNote = urlOverrides.length ? `; overrides: ${urlOverrides.join(', ')}` : '';
@@ -432,10 +442,13 @@ export async function runDoctor({ env = process.env, probe = false } = {}) {
   const probeSummary = probe && connected.length ? (await syncAllCatalogs({ providers: connected, discovery: install.discovery, timeoutMs: 2000 })).summary : null;
   const probeFails = probeSummary ? probeSummary.filter((s) => !s.ok) : [];
   if (authCorrupt || !connected.length) {
-    add('providers', 'Providers & credentials', 'FAIL', `${authCorrupt ? `corrupt auth.json at ${install.discovery.authPath}` : '0 connected providers'}; ${liveStatus}`, authCorrupt ? `Fix invalid JSON in ${install.discovery.authPath}.` : 'Run `opencode auth login` or export OPENBRIDGE_ZEN_API_KEY.');
-  } else if (badCreds.length || connected.every((p) => !p.routable) || probeFails.length) {
-    const why = badCreds.length ? `invalid credentials (${badCreds.map((p) => p.id).join(', ')})` : probeFails.length ? `probe failed for ${probeFails.map((s) => s.provider).join(', ')}` : 'no routable providers';
-    add('providers', 'Providers & credentials', 'WARN', `${connected.length} connected (${connected.map((p) => p.id).join(', ')}); ${why}; ${liveStatus}`, probeFails.length ? 'Check network access or credentials for failing providers.' : 'Verify provider credentials in auth.json or env.');
+    const detail = authCorrupt ? `corrupt auth.json at ${install.discovery.authPath}` : dbCorrupt ? `failed to parse opencode.db at ${install.discovery.dbPath}${install.discovery.dbAuthError ? ` (${install.discovery.dbAuthError})` : ''}` : dbUnavailable ? `0 connected providers (opencode.db at ${install.discovery.dbPath} requires node:sqlite on Node >=22.5.0)` : '0 connected providers';
+    const hint = authCorrupt ? `Fix invalid JSON in ${install.discovery.authPath}.` : dbCorrupt ? 'Repair or re-authenticate opencode.db (`opencode auth login`), or export OPENBRIDGE_ZEN_API_KEY.' : dbUnavailable ? 'Upgrade Node.js to >=22.5.0 to read opencode.db offline, start the live OpenCode service, or export OPENBRIDGE_ZEN_API_KEY.' : 'Run `opencode auth login` or export OPENBRIDGE_ZEN_API_KEY.';
+    add('providers', 'Providers & credentials', 'FAIL', `${detail}; ${liveStatus}`, hint);
+  } else if (badCreds.length || connected.every((p) => !p.routable) || probeFails.length || dbCorrupt) {
+    const why = badCreds.length ? `invalid credentials (${badCreds.map((p) => p.id).join(', ')})` : probeFails.length ? `probe failed for ${probeFails.map((s) => s.provider).join(', ')}` : dbCorrupt ? `failed to parse opencode.db at ${install.discovery.dbPath}${install.discovery.dbAuthError ? ` (${install.discovery.dbAuthError})` : ''}` : 'no routable providers';
+    const hint = probeFails.length ? 'Check network access or credentials for failing providers.' : dbCorrupt ? 'Repair or re-authenticate opencode.db (`opencode auth login`).' : 'Verify provider credentials in auth.json or env.';
+    add('providers', 'Providers & credentials', 'WARN', `${connected.length} connected (${connected.map((p) => p.id).join(', ')}); ${why}; ${liveStatus}`, hint);
   } else {
     add('providers', 'Providers & credentials', 'PASS', `${connected.length} connected (${connected.map((p) => p.id).join(', ')})${probeSummary ? `; probed ${probeSummary.map((s) => `${s.provider}:${s.count}`).join(', ')}` : ''}; ${liveStatus}`);
   }
@@ -456,11 +469,11 @@ export async function runDoctor({ env = process.env, probe = false } = {}) {
   else add('state', 'State & cache', 'PASS', `${stateFile} (${stateExists ? 'valid JSON' : 'missing; dir ready'}, writable)`);
 
   const bind = await checkLocalBind();
-  const badConfigs = (install.discovery.configPaths || []).filter((p) => readJsoncFile(p) === null);
+  const badConfigs = install.discovery.configErrors || [];
   const badUrls = urlOverrides.filter((k) => { try { const u = new URL(env[k]); return u.protocol !== 'http:' && u.protocol !== 'https:'; } catch { return true; } });
   if (!bind.ok || badConfigs.length || badUrls.length) {
-    const issues = [...(!bind.ok ? [`127.0.0.1 bind failed (${bind.error})`] : []), ...badConfigs.map((p) => `invalid JSONC: ${p}`), ...badUrls.map((k) => `invalid URL: ${k}`)];
-    add('proxy', 'Local proxy & config', 'FAIL', issues.join('; '), 'Ensure 127.0.0.1 TCP bind is allowed and config/URL overrides are valid.');
+    const issues = [...(!bind.ok ? [`127.0.0.1 bind failed (${bind.error})`] : []), ...badConfigs.map(({ path }) => `invalid JSONC: ${path}`), ...badUrls.map((k) => `invalid URL: ${k}`)];
+    add('proxy', 'Local proxy & config', 'FAIL', issues.join('; '), 'Ensure 127.0.0.1 TCP bind is allowed and fix invalid OpenCode JSONC files and URL overrides.');
   } else {
     add('proxy', 'Local proxy & config', 'PASS', `127.0.0.1 bind ok (ephemeral port ${bind.port}), config ok`);
   }
@@ -494,6 +507,9 @@ async function doDoctor(args = []) {
 
 async function doList(flags) {
   const install = detectInstallation({ env: process.env });
+  for (const issue of install.discovery.configErrors || []) {
+    process.stderr.write(`[openbridge] invalid JSONC: ${issue.path} (${issue.error})\n`);
+  }
   if (!install.installed) {
     process.stderr.write(`${installationGuide(install.discovery)}\n`);
     process.exitCode = 1;
@@ -519,6 +535,8 @@ async function doList(flags) {
     process.exitCode = 1;
     return;
   }
+  const dbWarn = !liveCatalog.ok ? dbAuthWarning(install.discovery) : null;
+  if (dbWarn) process.stderr.write(`[openbridge] ${dbWarn}\n`);
 
   // Live OpenCode service catalog is authoritative when available; otherwise
   // fall back to `opencode models` + provider /models + cache metadata.
@@ -550,6 +568,9 @@ async function doList(flags) {
   lines.push('OpenCode installation:');
   lines.push(`  binary: ${install.binary || '(not on PATH)'}`);
   lines.push(`  auth.json:  ${install.discovery.authPath || '(not found)'}`);
+  if (install.discovery.dbPath) {
+    lines.push(`  opencode.db: ${install.discovery.dbPath} (${install.discovery.dbAuthStatus})`);
+  }
   lines.push(`  config:     ${(install.discovery.configPaths || []).join(', ') || '(not found)'}`);
   if (liveCatalog.ok) {
     lines.push(`  live service: ${liveCatalog.url}${liveCatalog.version ? ` (v${liveCatalog.version})` : ''}${liveCatalog.cached ? ' [cached]' : ''}`);
@@ -595,7 +616,7 @@ async function doList(flags) {
   const isFav = (m) => favSet.has(servedModelId(m.provider, m.modelId).toLowerCase());
   const listed = (flags.favorites ? sync.models.filter(isFav) : [...sync.models]).sort((a, b) => Number(isFav(b)) - Number(isFav(a)));
   lines.push('', `Models (${listed.length} ${flags.favorites ? 'favorite' : 'chat-capable'} across providers):`);
-  for (const m of listed.slice(0, 40)) lines.push(`  ${servedModelId(m.provider, m.modelId)}${m.name && m.name !== m.modelId ? ` — ${m.name}` : ''}${m.free ? ' [free]' : ''}${isFav(m) ? ' [favorite]' : ''}`);
+  for (const m of listed.slice(0, 40)) lines.push(`  ${servedModelId(m.provider, m.modelId)}${m.name && m.name !== m.modelId ? ` — ${m.name}` : ''}${isFav(m) ? ' [favorite]' : ''}`);
   if (listed.length > 40) lines.push(`  … and ${listed.length - 40} more`);
 
   process.stdout.write(`${lines.join('\n')}\n`);
@@ -702,6 +723,9 @@ async function main() {
   // ---- Step 1: OpenCode installation check --------------------------------
   const stepInstall = ui.beginStep('Checking OpenCode installation');
   const install = detectInstallation({ env: process.env });
+  for (const issue of install.discovery.configErrors || []) {
+    warn(`invalid JSONC: ${issue.path} (${issue.error})`);
+  }
   if (!install.installed) {
     stepInstall.fail('not found');
     cleanupUi();
@@ -741,6 +765,8 @@ async function main() {
     return;
   }
   stepProviders.succeed(`${connected.length} connected`);
+  const dbWarn = !liveCatalog.ok ? dbAuthWarning(install.discovery) : null;
+  if (dbWarn) warn(dbWarn);
 
   // ---- Step 3: OpenCode's own model catalog (+ metadata enrichment) ------
   const stepSync = ui.beginStep('Syncing models from OpenCode');

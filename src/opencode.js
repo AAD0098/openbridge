@@ -1,7 +1,7 @@
 // src/opencode.js — local OpenCode discovery & auth reader.
 //
-// Zero-dependency. Every reader is defensive: a missing or malformed file is
-// simply "not found", never a crash. All functions accept injected
+// Zero-dependency. Every reader is defensive: malformed config files are
+// recorded for diagnostics instead of crashing. All functions accept injected
 // { homedir, env, platform } so tests can point discovery at mock files.
 
 import { randomUUID } from 'node:crypto';
@@ -422,54 +422,78 @@ export function mergeOpenCodeConfig(target = {}, source = {}) {
   return target;
 }
 
+function readJsoncFileResult(path) {
+  try {
+    const text = stripJsoncTrailingCommas(stripJsoncComments(readFileSync(path, 'utf8')));
+    const config = JSON.parse(text);
+    if (!config || typeof config !== 'object' || Array.isArray(config)) {
+      return { config: null, error: 'expected a JSON object' };
+    }
+    return { config, error: null };
+  } catch (err) {
+    return { config: null, error: err instanceof Error ? err.message : 'invalid JSONC' };
+  }
+}
+
 /** Load and merge every global + project opencode.json[c]; JSONC comments allowed. */
 export function loadOpenCodeConfigs({ homedir, env, platform, cwd } = {}) {
   const paths = findConfigPaths({ homedir, env, platform, cwd });
   const config = {};
-  const loaded = [];
-  for (const p of paths) {
-    const parsed = readJsoncFile(p);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
-    mergeOpenCodeConfig(config, parsed);
-    loaded.push(p);
+  const loadedPaths = [];
+  const errors = [];
+  for (const path of paths) {
+    const result = readJsoncFileResult(path);
+    if (!result.config) {
+      errors.push({ path, error: result.error });
+      continue;
+    }
+    mergeOpenCodeConfig(config, result.config);
+    loadedPaths.push(path);
   }
-  return { config, paths: loaded };
+  return { config, paths, loadedPaths, errors };
 }
 
-/**
- * Read active credentials from OpenCode's local SQLite credential store when
- * `node:sqlite` is available (Node 22.5+/24). Older Node versions simply
- * fall back to auth.json / the live service credential endpoint.
- * Never throws, never logs values.
- */
-export function readOpencodeDbAuth({ homedir = osHomedir(), env = process.env, platform = process.platform } = {}) {
+const defaultLoadSqlite = () => createRequire(import.meta.url)('node:sqlite');
+
+export function inspectOpencodeDbAuth({ homedir = osHomedir(), env = process.env, platform = process.platform, loadSqlite = defaultLoadSqlite } = {}) {
+  const dirs = candidateDirs({ homedir, env, platform });
+  const dbPath = firstExisting(dirs.data.map((d) => join(d, 'opencode.db')));
+  if (!dbPath) return { dbPath: null, status: 'missing', auth: {}, error: null };
+  let sqlite;
   try {
-    const dirs = candidateDirs({ homedir, env, platform });
-    const dbPath = firstExisting(dirs.data.map((d) => join(d, 'opencode.db')));
-    if (!dbPath) return {};
-    const require = createRequire(import.meta.url);
-    const { DatabaseSync } = require('node:sqlite');
-    const db = new DatabaseSync(dbPath, { readOnly: true });
-    let rows = [];
-    try {
-      rows = db.prepare('SELECT integration_id, value FROM credential WHERE active = 1 ORDER BY time_updated DESC').all();
-    } finally {
-      try { db.close(); } catch { /* ignore */ }
-    }
+    sqlite = loadSqlite();
+  } catch (err) {
+    const msg = err?.message || String(err || 'node:sqlite unavailable');
+    const unavailable = err?.code === 'ERR_UNKNOWN_BUILTIN_MODULE' || err?.code === 'MODULE_NOT_FOUND' || /node:sqlite/.test(msg);
+    return { dbPath, status: unavailable ? 'sqlite-unavailable' : 'parse-error', auth: {}, error: msg };
+  }
+  if (!sqlite?.DatabaseSync) return { dbPath, status: 'sqlite-unavailable', auth: {}, error: 'node:sqlite DatabaseSync unavailable' };
+  let db;
+  try {
+    db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+    const rows = db.prepare('SELECT integration_id, value FROM credential WHERE active = 1 ORDER BY time_updated DESC').all();
     const auth = {};
+    let parseErrors = 0;
     for (const row of rows || []) {
       const pid = typeof row.integration_id === 'string' ? row.integration_id : '';
       if (!pid || auth[pid]) continue;
       let entry = row.value;
       if (typeof entry === 'string') {
-        try { entry = JSON.parse(entry); } catch { continue; }
+        try { entry = JSON.parse(entry); } catch { parseErrors += 1; continue; }
       }
       if (entry && typeof entry === 'object' && !Array.isArray(entry)) auth[pid] = entry;
     }
-    return auth;
-  } catch {
-    return {};
+    if (!Object.keys(auth).length && parseErrors > 0) return { dbPath, status: 'parse-error', auth: {}, error: 'invalid credential JSON in opencode.db' };
+    return { dbPath, status: Object.keys(auth).length ? 'ok' : 'empty', auth, error: null };
+  } catch (err) {
+    return { dbPath, status: 'parse-error', auth: {}, error: err?.message || String(err) };
+  } finally {
+    if (db) { try { db.close(); } catch { /* ignore */ } }
   }
+}
+
+export function readOpencodeDbAuth(opts = {}) {
+  return inspectOpencodeDbAuth(opts).auth;
 }
 
 /**
@@ -499,7 +523,7 @@ export function mergeDiscoveryAuth(discovery, extraAuth, source = 'service') {
   };
 }
 
-export function findOpenCode({ homedir, env = process.env, platform = process.platform, cwd = process.cwd() } = {}) {
+export function findOpenCode({ homedir, env = process.env, platform = process.platform, cwd = process.cwd(), loadSqlite } = {}) {
   const dirs = candidateDirs({ homedir, env, platform });
 
   const authPath =
@@ -515,7 +539,8 @@ export function findOpenCode({ homedir, env = process.env, platform = process.pl
     ]) || null;
 
   const fileAuth = authPath ? readJsonFile(authPath) : null;
-  const dbAuth = readOpencodeDbAuth({ homedir, env, platform });
+  const dbResult = inspectOpencodeDbAuth({ homedir, env, platform, ...(loadSqlite ? { loadSqlite } : {}) });
+  const dbAuth = dbResult.auth;
   const auth = { ...(fileAuth && typeof fileAuth === 'object' && !Array.isArray(fileAuth) ? fileAuth : {}) };
   const authSources = {};
   for (const pid of Object.keys(auth)) authSources[pid] = 'auth.json';
@@ -527,10 +552,15 @@ export function findOpenCode({ homedir, env = process.env, platform = process.pl
   const modelsCache = modelsPath ? readJsonFile(modelsPath) : null;
 
   return {
-    found: Boolean(authPath || configPath || Object.keys(dbAuth).length),
+    found: Boolean(authPath || configPath || dbResult.dbPath || Object.keys(dbAuth).length),
     authPath,
+    dbPath: dbResult.dbPath,
+    dbAuthStatus: dbResult.status,
+    dbAuthError: dbResult.error,
     configPath,
     configPaths,
+    configLoadedPaths: loadedConfigs.loadedPaths,
+    configErrors: loadedConfigs.errors,
     modelsPath,
     auth,
     authSources,
@@ -1282,9 +1312,9 @@ export function findOpenCodeBinary({ env = process.env, platform = process.platf
  * e.g. after uninstalling) does not count — `dirsFound` is reported only
  * as a diagnostic for the installation guide.
  */
-export function detectInstallation({ homedir, env = process.env, platform = process.platform } = {}) {
+export function detectInstallation({ homedir, env = process.env, platform = process.platform, loadSqlite } = {}) {
   const binary = findOpenCodeBinary({ env, platform });
-  const discovery = findOpenCode({ homedir, env, platform });
+  const discovery = findOpenCode({ homedir, env, platform, ...(loadSqlite ? { loadSqlite } : {}) });
   const dirsFound = [...discovery.dirs.data, ...discovery.dirs.config].some((d) => existsSync(d));
   const installed = Boolean(binary || discovery.found);
   return { installed, binary, discovery, dirsFound };
@@ -1649,7 +1679,7 @@ export async function fetchOpencodeServiceCatalog({
   let spawned = null;
   let fetchError = null;
   const hasLocalIdentity =
-    Boolean(discovery && ((discovery.auth && Object.keys(discovery.auth).length) || (discovery.config && Object.keys(discovery.config).length))) ||
+    Boolean(discovery && ((discovery.auth && Object.keys(discovery.auth).length) || (discovery.config && Object.keys(discovery.config).length) || discovery.dbPath)) ||
     Object.keys(env || {}).some((k) => /^(OPENCODE|OPENBRIDGE)_.*(KEY|TOKEN|AUTH)$/.test(k) || k === 'OPENCODE_GO_API_KEY');
   try {
     if (!serviceInfo.ok && allowSpawn && hasLocalIdentity) {
@@ -2516,9 +2546,21 @@ export function installationGuide(discovery) {
 
 /** Guidance when OpenCode is installed but no provider is connected. */
 export function noProvidersGuide(discovery) {
+  const dbStatus = discovery?.dbAuthStatus, dbPath = discovery?.dbPath;
+  const lead = dbStatus === 'sqlite-unavailable'
+    ? `No connected providers found (opencode.db exists at ${dbPath}, but Node ${process.versions.node} lacks node:sqlite).`
+    : dbStatus === 'parse-error'
+      ? `No connected providers found (failed to parse opencode.db at ${dbPath}${discovery?.dbAuthError ? `: ${discovery.dbAuthError}` : ''}).`
+      : 'No connected providers found (auth.json has no usable credentials and no provider env keys are set).';
+  const dbHint = dbStatus === 'sqlite-unavailable'
+    ? ['To read opencode.db offline, upgrade to Node.js >=22.5.0 (or start the live OpenCode service, use auth.json, or export a provider key).', '']
+    : dbStatus === 'parse-error'
+      ? ['Repair or re-authenticate opencode.db (`opencode auth login`), or export a provider key.', '']
+      : [];
   return [
-    'No connected providers found (auth.json has no usable credentials and no provider env keys are set).',
+    lead,
     '',
+    ...dbHint,
     'Connect at least one provider:',
     '  opencode auth login            # sign in to OpenCode / Zen, or connect a provider',
     '',
@@ -2526,6 +2568,7 @@ export function noProvidersGuide(discovery) {
     '  OPENCODE_ZEN_API_KEY, OPENROUTER_API_KEY, NVIDIA_API_KEY, GOOGLE_API_KEY',
     '',
     `auth.json: ${discovery?.authPath || '(not found)'}`,
+    ...(dbPath ? [`opencode.db: ${dbPath} (${dbStatus || 'found'}${discovery?.dbAuthError ? `: ${discovery.dbAuthError}` : ''})`] : []),
     `config: ${discovery?.configPath || '(not found)'}`,
   ].join('\n');
 }
