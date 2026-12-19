@@ -1095,10 +1095,28 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
 }
 
 /** Consume an OpenAI SSE response body and emit Anthropic SSE events. */
-export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = () => {}, { sanitizeThink = false, requireFinish = false, requestBody } = {}) {
+export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = () => {}, { sanitizeThink = false, requireFinish = false, requestBody, signal = null } = {}) {
   const sink = createAnthropicSseSink(writeEvent, { sanitizeThink, requestBody });
   const reader = readable.getReader();
   const decoder = new TextDecoder();
+  let aborted = false;
+  let cancelled = false;
+  const cancelReader = () => {
+    if (cancelled) return;
+    cancelled = true;
+    try {
+      const pending = reader.cancel();
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+    } catch { /* already closed */ }
+  };
+  const onAbort = () => {
+    aborted = true;
+    cancelReader();
+  };
+  if (signal && typeof signal.addEventListener === 'function') {
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  }
   const drain = async () => {
     if (typeof writeEvent.drain === 'function') await writeEvent.drain();
   };
@@ -1146,13 +1164,16 @@ export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = 
   };
 
   try {
-    while (!done) {
+    while (!done && !aborted) {
       const { done: readerDone, value } = await reader.read();
       if (readerDone) break;
       lineBuf += decoder.decode(value, { stream: true });
       consumeLines();
       await drain();
     }
+    // A downstream disconnect cancelled the body: never finish the SSE
+    // document as if the upstream had completed.
+    if (aborted) return { complete: false, aborted: true };
     // Flush the decoder and the final line even when the upstream omitted the
     // trailing newline / blank separator on its last SSE frame.
     lineBuf += decoder.decode();
@@ -1165,11 +1186,11 @@ export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = 
   } catch (err) {
     // Cancel the upstream body so no keep-alive socket is left busy (this
     // would otherwise keep the Node event loop alive after claude exits).
-    try {
-      await reader.cancel();
-    } catch { /* best effort */ }
+    cancelReader();
+    if (aborted) return { complete: false, aborted: true };
     throw err;
   } finally {
+    if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', onAbort);
     try {
       reader.releaseLock();
     } catch { /* already released */ }
@@ -1190,16 +1211,82 @@ export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = 
 // ---------------------------------------------------------------------------
 
 /**
+ * Merge abort signals without depending on AbortSignal.any (Node >= 20.3
+ * while package engines allow 20.0). Returns the combined signal plus a
+ * cleanup that removes every listener it added.
+ */
+function combineAbortSignals(signals) {
+  const list = (signals || []).filter((s) => s && typeof s.addEventListener === 'function');
+  if (!list.length) return { signal: null, cleanup: () => {} };
+  if (list.length === 1) return { signal: list[0], cleanup: () => {} };
+  const ctrl = new AbortController();
+  const onAbort = (event) => {
+    if (!ctrl.signal.aborted) ctrl.abort(event?.target?.reason);
+  };
+  for (const s of list) {
+    if (s.aborted) {
+      onAbort({ target: s });
+      break;
+    }
+    s.addEventListener('abort', onAbort, { once: true });
+  }
+  return {
+    signal: ctrl.signal,
+    cleanup: () => {
+      for (const s of list) s.removeEventListener('abort', onAbort);
+    },
+  };
+}
+
+/**
+ * Per-request downstream disconnect signal. Node's HTTP server emits `req`
+ * 'close' as soon as the request body has been read, so that event says
+ * nothing about the client going away: only `res` 'close' before the response
+ * finished (`!res.writableEnded`) and `req` 'aborted' do. The returned cleanup
+ * runs automatically when the response closes, and can be called earlier.
+ */
+function downstreamAbort(req, res) {
+  const ctrl = new AbortController();
+  const cleanup = () => {
+    res.removeListener('close', onClose);
+    req.removeListener('aborted', onAborted);
+  };
+  const onClose = () => {
+    if (!res.writableEnded) ctrl.abort(new Error('downstream client disconnected'));
+    cleanup();
+  };
+  const onAborted = () => {
+    ctrl.abort(new Error('downstream client aborted'));
+    cleanup();
+  };
+  res.once('close', onClose);
+  req.once('aborted', onAborted);
+  if ((res.destroyed || req.aborted) && !res.writableEnded) {
+    ctrl.abort(new Error('downstream client disconnected'));
+  }
+  return { signal: ctrl.signal, cleanup };
+}
+
+/**
  * Upstream request timeout that never lingers: a manual AbortController whose
  * timer is cleared once the response is fully consumed. (AbortSignal.timeout
  * would leave a pending 15-min timer + signal alive at process exit, which
  * trips libuv's UV_HANDLE_CLOSING assertion on Windows.)
+ * `downstreamSignal` is combined in so a client disconnect cancels the
+ * upstream request too; `settled()` clears the timer and every listener added.
  */
-function upstreamTimeout(ms = 15 * 60 * 1000) {
+function upstreamTimeout(ms = 15 * 60 * 1000, downstreamSignal = null) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(new Error('upstream timeout')), ms);
   if (typeof timer.unref === 'function') timer.unref();
-  return { signal: ctrl.signal, settled: () => clearTimeout(timer) };
+  const combined = combineAbortSignals([ctrl.signal, downstreamSignal]);
+  return {
+    signal: combined.signal,
+    settled: () => {
+      clearTimeout(timer);
+      combined.cleanup();
+    },
+  };
 }
 
 const HOP_BY_HOP = new Set([
@@ -1235,7 +1322,7 @@ function collectSafeRelayHeaders(headers, { includeContentType = true } = {}) {
   return out;
 }
 
-async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, res, fetchImpl, log, authScheme = 'bearer', extraHeaders = {} }) {
+async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, res, fetchImpl, log, authScheme = 'bearer', extraHeaders = {}, downstreamSignal = null }) {
   const headers = {
     ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}),
     'content-type': 'application/json',
@@ -1268,7 +1355,7 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
     ...(Array.isArray(body.messages) ? { messages: sanitizedMessages } : {}),
   };
 
-  const timeout = upstreamTimeout();
+  const timeout = upstreamTimeout(undefined, downstreamSignal);
   let up;
   try {
     up = await fetchImpl(`${baseUrl}/messages`, {
@@ -1279,6 +1366,7 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
     });
   } catch (err) {
     timeout.settled();
+    if (downstreamSignal?.aborted) return { ok: false, downstreamAborted: true };
     log(`[openbridge] native passthrough failed: ${err.message}`);
     return {
       ok: false,
@@ -1292,6 +1380,7 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
   if (!up.ok) {
     const text = await up.text().catch(() => '');
     timeout.settled();
+    if (downstreamSignal?.aborted) return { ok: false, downstreamAborted: true };
     const parsed = safeParseJson(text);
     const message = parsed?.error?.message || parsed?.message || text.slice(0, 300) || up.statusText;
     const quotaRefusal = isHardFreeQuotaFailure({
@@ -1312,13 +1401,35 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
     };
   }
 
+  if (downstreamSignal?.aborted) {
+    timeout.settled();
+    try {
+      const pending = up.body?.cancel?.();
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+    } catch { /* already closed */ }
+    return { ok: false, downstreamAborted: true };
+  }
   const resHeaders = { connection: 'keep-alive', ...collectSafeRelayHeaders(up.headers) };
   const upType = up.headers.get('content-type');
   if (upType) resHeaders['content-type'] = upType;
   res.writeHead(up.status, resHeaders);
   const reader = up.body.getReader();
+  let cancelled = false;
+  const cancelReader = () => {
+    if (cancelled) return;
+    cancelled = true;
+    try {
+      const pending = reader.cancel();
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+    } catch { /* already closed */ }
+  };
+  const onDownstreamAbort = () => cancelReader();
+  if (downstreamSignal) {
+    if (downstreamSignal.aborted) onDownstreamAbort();
+    else downstreamSignal.addEventListener('abort', onDownstreamAbort, { once: true });
+  }
   try {
-    while (true) {
+    while (!downstreamSignal?.aborted) {
       const { done: rDone, value } = await reader.read();
       if (rDone) break;
       if (!res.destroyed) {
@@ -1342,11 +1453,14 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
       }
     }
   } catch (err) {
-    log(`[openbridge] passthrough stream error: ${err.message}`);
+    if (downstreamSignal?.aborted) cancelReader();
+    else log(`[openbridge] passthrough stream error: ${err.message}`);
   } finally {
+    downstreamSignal?.removeEventListener?.('abort', onDownstreamAbort);
     timeout.settled();
-    if (!res.writableEnded) res.end();
+    if (!res.writableEnded && !res.destroyed) res.end();
   }
+  if (downstreamSignal?.aborted) return { ok: false, downstreamAborted: true };
   return { ok: true };
 }
 
@@ -1995,9 +2109,18 @@ async function attemptRoute({
   isBackground = false,
   sessionId = null,
   beforeResponse = null,
+  downstreamSignal = null,
 }) {
   const { fetchImpl } = opts;
   const target = route.modelId;
+  const downstreamAborted = () => ({
+    ok: false,
+    downstreamAborted: true,
+    status: 499,
+    type: 'api_error',
+    message: 'OpenBridge: client disconnected',
+    authFailure: false,
+  });
   const protocol = providerProtocolFor(provider, target);
   const usesServe =
     provider.viaServe === true ||
@@ -2018,8 +2141,9 @@ async function attemptRoute({
       writeEvent,
       isBackground,
       sessionId,
+      signal: downstreamSignal,
     });
-    if (outcome && outcome.ok) return outcome;
+    if (outcome && (outcome.ok || outcome.downstreamAborted)) return outcome;
     return outcome || { ok: false, status: 502, type: 'api_error', message: 'OpenBridge: opencode serve lane failed' };
   }
 
@@ -2054,8 +2178,9 @@ async function attemptRoute({
       log,
       authScheme: provider.authScheme || 'bearer',
       extraHeaders,
+      downstreamSignal,
     });
-    if (outcome && outcome.ok) return outcome;
+    if (outcome && (outcome.ok || outcome.downstreamAborted)) return outcome;
     return outcome || { ok: false, status: 502, type: 'api_error', message: 'native passthrough failed' };
   }
 
@@ -2066,7 +2191,7 @@ async function attemptRoute({
       ? { 'x-api-key': provider.token, 'anthropic-version': '2023-06-01' }
       : { authorization: `Bearer ${provider.token}` };
 
-  const timeout = upstreamTimeout();
+  const timeout = upstreamTimeout(undefined, downstreamSignal);
   const send = async (payload) => {
     const response = await fetchImpl(`${baseUrl}/chat/completions`, {
       method: 'POST',
@@ -2086,10 +2211,14 @@ async function attemptRoute({
   let result;
   try {
     result = await send(openaiBody);
-    const retry = streamUsageRetryBody(openaiBody, result.response.status, result.errorText);
+    // Never retry (or fail over) once the client that asked is already gone.
+    const retry = downstreamSignal?.aborted
+      ? null
+      : streamUsageRetryBody(openaiBody, result.response.status, result.errorText);
     if (retry) result = await send(retry);
   } catch (err) {
     timeout.settled();
+    if (downstreamSignal?.aborted) return downstreamAborted();
     log(`[openbridge] upstream fetch failed (${route.provider}): ${err.message}`);
     return {
       ok: false,
@@ -2104,6 +2233,7 @@ async function attemptRoute({
   if (!up.ok) {
     const text = result.errorText;
     timeout.settled();
+    if (downstreamSignal?.aborted) return downstreamAborted();
     const parsed = safeParseJson(text);
     const message = parsed?.error?.message || parsed?.message || text.slice(0, 300) || up.statusText;
     const quotaRefusal = isHardFreeQuotaFailure({
@@ -2127,29 +2257,40 @@ async function attemptRoute({
   }
 
   if (openaiBody.stream) {
-    const served = await writeLaneResponse({
-      res,
-      up,
-      requestBody: body,
-      requestedModel,
-      writeEvent,
-      log,
-      wantsStream: true,
-      sanitizeThink: false,
-      bufferForBackground: isBackground,
-    });
-    timeout.settled(); // response fully consumed — no pending timer at exit
+    let served;
+    try {
+      served = await writeLaneResponse({
+        res,
+        up,
+        requestBody: body,
+        requestedModel,
+        writeEvent,
+        log,
+        wantsStream: true,
+        sanitizeThink: false,
+        bufferForBackground: isBackground,
+        signal: timeout.signal,
+        downstreamSignal,
+      });
+    } finally {
+      timeout.settled(); // response fully consumed — no pending timer at exit
+    }
+    if (served?.aborted) {
+      return downstreamSignal?.aborted ? downstreamAborted() : { ok: false, status: 504, type: 'api_error', message: 'OpenBridge: upstream timed out while streaming' };
+    }
     if (served && served.truncated) {
+      if (downstreamSignal?.aborted) return downstreamAborted();
       if (served.buffered || isBackground) {
-        return await recoverTruncatedBuffered({ res, body, route, opts, log, requestedModel, writeEvent });
+        return await recoverTruncatedBuffered({ res, body, route, opts, log, requestedModel, writeEvent, signal: downstreamSignal });
       }
-      return await recoverTruncatedStream({ res, body, route, opts, log, writeEvent, nextIndex: served.nextIndex, usage: served.usage });
+      return await recoverTruncatedStream({ res, body, route, opts, log, writeEvent, nextIndex: served.nextIndex, usage: served.usage, signal: downstreamSignal });
     }
     return { ok: true, usage: served?.usage, estimatedInput: served?.estimatedInput, estimatedOutput: served?.estimatedOutput };
   }
 
   const text = up.body ? await up.text().catch(() => '') : '';
   timeout.settled();
+  if (downstreamSignal?.aborted) return downstreamAborted();
   const ctype = (up.headers && typeof up.headers.get === 'function' ? up.headers.get('content-type') : '') || '';
   let json = null;
   if (ctype.includes('text/event-stream')) {
@@ -2236,7 +2377,7 @@ function pickFreeOpencodeModel(catalog, providers, fallbackModel = null) {
   return 'big-pickle';
 }
 
-async function handleServeLane({ res, body, route, provider, opts, log, requestedModel, writeEvent, isBackground = false }) {
+async function handleServeLane({ res, body, route, provider, opts, log, requestedModel, writeEvent, isBackground = false, signal = null }) {
   const chatImpl = typeof opts.chatImpl === 'function' ? opts.chatImpl : serveChat;
   const { fetchImpl } = opts;
   const wantsStream = body.stream === true;
@@ -2255,13 +2396,15 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
   let server = null;
   const attemptServe = async () => {
     server = await opts.ensureServe();
-    return chatImpl({ server, providerID: route.provider, modelId: route.modelId, body, fetchImpl, log });
+    return chatImpl({ server, providerID: route.provider, modelId: route.modelId, body, fetchImpl, log, signal });
   };
   try {
     let answer;
     try {
       answer = await attemptServe();
     } catch (err) {
+      // The client went away: never restart the serve bridge or retry for it.
+      if (signal?.aborted) return { ok: false, downstreamAborted: true };
       if (!isServeDeadError(err)) throw err;
       log(
         `[openbridge] opencode serve bridge failed${describeServeFailure(server, err)}: ${err.message}; restarting local opencode serve once`,
@@ -2281,6 +2424,7 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
       }
       answer = await attemptServe();
     }
+    if (signal?.aborted) return { ok: false, downstreamAborted: true };
     const synth = {
       id: `chatcmpl-serve-${Date.now()}`,
       model: route.modelId,
@@ -2308,6 +2452,7 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
     }
     return { ok: true, usage: sseMeta?.usage, estimatedInput: true, estimatedOutput: true };
   } catch (err) {
+    if (signal?.aborted) return { ok: false, downstreamAborted: true };
     const cause = err && err.cause;
     const causeText = cause ? ` (cause ${[err.causeCode || cause.code, cause.message].filter(Boolean).join(': ')})` : '';
     log(`[openbridge] opencode serve bridge failed${describeServeFailure(server, err)}: ${err.message}${causeText}`);
@@ -2385,11 +2530,13 @@ function writeSseError(writeEvent, message) {
  * bytes were written. Retry once through `opencode serve`; only if that fails
  * emit an explicit error document (never a truncated "success").
  */
-async function recoverTruncatedBuffered({ res, body, route, opts, log, requestedModel, writeEvent }) {
+async function recoverTruncatedBuffered({ res, body, route, opts, log, requestedModel, writeEvent, signal = null }) {
   log('[openbridge] upstream stream ended before completion; retrying through opencode serve');
+  if (signal?.aborted) return { ok: false, downstreamAborted: true };
   if (typeof opts.ensureServe === 'function') {
     try {
       const server = await opts.ensureServe();
+      if (signal?.aborted) return { ok: false, downstreamAborted: true };
       const answer = await serveChat({
         server,
         providerID: route.provider,
@@ -2397,7 +2544,9 @@ async function recoverTruncatedBuffered({ res, body, route, opts, log, requested
         body,
         fetchImpl: opts.fetchImpl,
         log,
+        signal,
       });
+      if (signal?.aborted) return { ok: false, downstreamAborted: true };
       const synth = {
         id: `chatcmpl-serve-${Date.now()}`,
         model: route.modelId,
@@ -2410,9 +2559,11 @@ async function recoverTruncatedBuffered({ res, body, route, opts, log, requested
       await endResponse(res);
       return { ok: true };
     } catch (err) {
+      if (signal?.aborted) return { ok: false, downstreamAborted: true };
       log(`[openbridge] opencode serve retry after truncation failed: ${err.message}`);
     }
   }
+  if (signal?.aborted) return { ok: false, downstreamAborted: true };
   res.writeHead(200, SSE_HDR);
   writeSseError(writeEvent, 'Upstream stream ended before completion and the local opencode retry failed.');
   if (typeof writeEvent.drain === 'function') await writeEvent.drain();
@@ -2426,11 +2577,13 @@ async function recoverTruncatedBuffered({ res, body, route, opts, log, requested
  * instead of silently ending the turn mid-word. Only if that retry fails is a
  * truncation error surfaced.
  */
-async function recoverTruncatedStream({ res, body, route, opts, log, writeEvent, nextIndex, usage }) {
+async function recoverTruncatedStream({ res, body, route, opts, log, writeEvent, nextIndex, usage, signal = null }) {
   log('[openbridge] upstream stream ended before completion; retrying through opencode serve');
+  if (signal?.aborted) return { ok: false, downstreamAborted: true };
   if (typeof opts.ensureServe === 'function') {
     try {
       const server = await opts.ensureServe();
+      if (signal?.aborted) return { ok: false, downstreamAborted: true };
       const answer = await serveChat({
         server,
         providerID: route.provider,
@@ -2438,7 +2591,9 @@ async function recoverTruncatedStream({ res, body, route, opts, log, writeEvent,
         body,
         fetchImpl: opts.fetchImpl,
         log,
+        signal,
       });
+      if (signal?.aborted) return { ok: false, downstreamAborted: true };
       const text = stripThinkTags(answer.text || '');
       const index = typeof nextIndex === 'number' ? nextIndex : 1;
       if (text) {
@@ -2460,9 +2615,11 @@ async function recoverTruncatedStream({ res, body, route, opts, log, writeEvent,
       await endResponse(res);
       return { ok: true };
     } catch (err) {
+      if (signal?.aborted) return { ok: false, downstreamAborted: true };
       log(`[openbridge] opencode serve retry after truncation failed: ${err.message}`);
     }
   }
+  if (signal?.aborted) return { ok: false, downstreamAborted: true };
   writeEvent('error', {
     type: 'error',
     error: { type: 'api_error', message: 'Upstream stream ended before completion and the local opencode retry failed.' },
@@ -2479,16 +2636,24 @@ async function recoverTruncatedStream({ res, body, route, opts, log, writeEvent,
  * background/alias helpers must never receive a truncated fragment.
  * Returns `{ truncated, nextIndex, usage }` when a foreground stream ended early.
  */
-async function writeLaneResponse({ res, up, requestBody, requestedModel, writeEvent, log, wantsStream, sanitizeThink = false, bufferForBackground = false }) {
+async function writeLaneResponse({ res, up, requestBody, requestedModel, writeEvent, log, wantsStream, sanitizeThink = false, bufferForBackground = false, signal = null, downstreamSignal = null }) {
   const ctype = (up.headers && typeof up.headers.get === 'function' ? up.headers.get('content-type') : '') || '';
   const isSse = ctype.includes('text/event-stream');
+  const aborted = () => Boolean(signal?.aborted || downstreamSignal?.aborted);
   const drain = async () => {
     if (typeof writeEvent.drain === 'function') await writeEvent.drain();
   };
 
   if (wantsStream && bufferForBackground) {
     // Background helpers get the whole answer at once, never a prefix.
-    const raw = await up.text();
+    let raw;
+    try {
+      raw = await up.text();
+    } catch (err) {
+      if (aborted()) return { aborted: true, truncated: false };
+      throw err;
+    }
+    if (aborted()) return { aborted: true, truncated: false };
     if (isSse && !sseSawTerminal(raw)) return { truncated: true, buffered: true };
     let json = null;
     let streamErr = null;
@@ -2517,19 +2682,22 @@ async function writeLaneResponse({ res, up, requestBody, requestedModel, writeEv
     res.writeHead(200, SSE_HDR);
     try {
       if (isSse && up.body) {
-        const bridged = await bridgeOpenaiStreamToAnthropic(up.body, writeEvent, log, { sanitizeThink, requireFinish: true, requestBody });
+        const bridged = await bridgeOpenaiStreamToAnthropic(up.body, writeEvent, log, { sanitizeThink, requireFinish: true, requestBody, signal });
+        if (bridged.aborted) return { aborted: true, truncated: false };
         if (bridged.complete === false) return { truncated: true, nextIndex: bridged.nextIndex, usage: bridged.usage };
         await drain();
         await endResponse(res);
         return { truncated: false, usage: bridged.usage, estimatedInput: bridged.estimatedInput, estimatedOutput: bridged.estimatedOutput };
       }
       let json = safeParseJson(await up.text());
+      if (aborted()) return { aborted: true, truncated: false };
       if (json && sanitizeThink) json = sanitizeOpenaiLike(json);
       const meta = json ? bridgeNonStreamIntoSse(json, requestedModel, writeEvent, requestBody) : null;
       await drain();
       await endResponse(res);
       return { truncated: false, ...meta };
     } catch (err) {
+      if (aborted()) return { aborted: true, truncated: false };
       log(`[openbridge] free-lane stream bridge failed: ${err.message}`);
       writeEvent('error', { type: 'error', error: { type: 'api_error', message: `Upstream stream error: ${err.message}` } });
       writeEvent('message_stop', { type: 'message_stop' });
@@ -2540,7 +2708,15 @@ async function writeLaneResponse({ res, up, requestBody, requestedModel, writeEv
   }
 
   // Claude Code asked for JSON but the lane always streams: buffer and convert.
-  const raw = await up.text();
+  let raw;
+  try {
+    raw = await up.text();
+  } catch (err) {
+    if (aborted()) return { aborted: true, truncated: false };
+    sendAnthropicError(res, 502, 'api_error', `Upstream stream error: ${err.message}`);
+    return { truncated: false };
+  }
+  if (aborted()) return { aborted: true, truncated: false };
   let json;
   try {
     json = isSse ? collectSseToOpenai(raw) : safeParseJson(raw);
@@ -2660,6 +2836,14 @@ async function handleMessages(req, res, opts, log) {
     sendAnthropicError(res, 400, 'invalid_request_error', 'OpenBridge: request body is not valid JSON');
     return;
   }
+
+  // Downstream disconnect scope: the request body is fully read at this point,
+  // so any later client disappearance can safely cancel upstream work. `req`
+  // 'close' is deliberately ignored (it fires when the body finishes, not when
+  // the client leaves); downstreamAbort watches `res` close before the
+  // response finished plus `req` 'aborted', and cleans itself up on close.
+  const downstream = downstreamAbort(req, res);
+  const downstreamSignal = downstream.signal;
 
   const rawModel = typeof body.model === 'string' ? body.model.trim() : '';
   const requestedModel = rawModel || servedModelId(defaultRoute.provider, defaultRoute.modelId);
@@ -2821,6 +3005,7 @@ async function handleMessages(req, res, opts, log) {
     }
   };
   for (let attempt = 0; attempt < 4; attempt += 1) {
+    if (downstreamSignal.aborted) return;
     const provider = providers.get(current.provider);
     if (!provider) break;
     const key = `${current.provider}/${current.modelId}`;
@@ -2843,7 +3028,11 @@ async function handleMessages(req, res, opts, log) {
       isBackground,
       sessionId,
       beforeResponse: persistSuccessfulRoute,
+      downstreamSignal,
     });
+    // The client is gone: never fail over, retry, or record a provider
+    // failure for a disconnect that was not the upstream's fault.
+    if (outcome?.downstreamAborted) return;
     try {
       opts.recordStat?.({ provider: current.provider, modelId: current.modelId, ok: Boolean(outcome?.ok), status: outcome?.ok ? 200 : (outcome?.status || 502), latencyMs: Date.now() - attemptStart, free: routeIsFreeOpencode(current.provider, current.modelId, provider), inputTokens: outcome?.usage?.input_tokens || 0, outputTokens: outcome?.usage?.output_tokens || 0, cacheReadTokens: outcome?.usage?.cache_read_input_tokens || 0, cacheWriteTokens: outcome?.usage?.cache_creation_input_tokens || 0, estimatedInput: Boolean(outcome?.estimatedInput), estimatedOutput: Boolean(outcome?.estimatedOutput), authFailure: Boolean(outcome?.authFailure), failover: attempt > 0, failoverReason: attempt > 0 ? failoverReason : null });
     } catch { /* stats must never break request handling */ }
@@ -2883,6 +3072,7 @@ async function handleMessages(req, res, opts, log) {
     current = next;
   }
 
+  if (downstreamSignal.aborted) return;
   if (res.headersSent) {
     if (!res.writableEnded) res.end();
     return;
