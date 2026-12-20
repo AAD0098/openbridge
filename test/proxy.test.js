@@ -9,8 +9,8 @@ import { execFile, spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import { access, chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { homedir as osHomedir, tmpdir } from 'node:os';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
@@ -41,6 +41,7 @@ import {
   parseServeToolCalls,
   parseSinceWindow,
   loadOpenCodeConfigs,
+  opencodeServiceStatePaths,
   readFavorites,
   readJsonFile,
   readJsoncFile,
@@ -422,6 +423,42 @@ test('candidateDirs: windows APPDATA/LOCALAPPDATA layout', () => {
   const norm = (p) => p.replace(/\\/g, '/');
   assert.ok(dirs.config.some((p) => norm(p).includes('AppData/Roaming/opencode')));
   assert.ok(dirs.data.some((p) => norm(p).includes('AppData/Local/opencode')));
+});
+
+test('candidateDirs: relative XDG overrides are resolved to absolute paths', () => {
+  const home = '/home/u';
+  const dirs = candidateDirs({
+    homedir: home,
+    env: { XDG_CONFIG_HOME: 'rel-config', XDG_DATA_HOME: 'rel-data', XDG_CACHE_HOME: 'rel-cache' },
+    platform: 'linux',
+  });
+  assert.equal(dirs.config[0], resolve(home, 'rel-config', 'opencode'));
+  assert.equal(dirs.data[0], resolve(home, 'rel-data', 'opencode'));
+  assert.equal(dirs.cache[0], resolve(home, 'rel-cache', 'opencode'));
+  const relativeHome = candidateDirs({
+    env: { HOME: 'rel-home', XDG_CONFIG_HOME: 'rel-config' },
+    platform: 'linux',
+  });
+  assert.equal(relativeHome.config[0], resolve('rel-home', 'rel-config', 'opencode'));
+});
+
+test('opencodeServiceStatePaths: relative XDG_STATE_HOME is resolved against homedir', () => {
+  const home = '/home/u';
+  const paths = opencodeServiceStatePaths({
+    homedir: home,
+    env: { XDG_STATE_HOME: 'rel-state' },
+    platform: 'linux',
+  });
+  assert.equal(paths[0], resolve(home, 'rel-state', 'opencode', 'service.json'));
+});
+
+test('resolveHomedir: HOME, then USERPROFILE, then the OS home', async () => {
+  // Loaded lazily so the rest of this file still loads on builds without it.
+  const { resolveHomedir } = await import('../src/opencode.js');
+  assert.equal(resolveHomedir({ HOME: '/srv/home', USERPROFILE: 'C:/u' }), resolve('/srv/home'));
+  assert.equal(resolveHomedir({ USERPROFILE: '/win/u' }), resolve('/win/u'));
+  assert.equal(resolveHomedir({ HOME: 'rel-home' }), resolve('rel-home'));
+  assert.equal(resolveHomedir({}), osHomedir());
 });
 
 // ---------------------------------------------------------------------------
@@ -5303,6 +5340,18 @@ test('discovery: UTF-8 BOM is accepted in auth, models cache, and JSONC config f
   assert.equal(malformed.errors.length, 1);
   assert.equal(malformed.errors[0].path, jsoncPath);
   assert.equal(readJsonFile(join(home, '.local', 'share', 'opencode', 'auth.json')).opencode.key, 'oc_sk_bom');
+
+  // State reads and async updates also tolerate a leading BOM.
+  const stateEnv = { XDG_CACHE_HOME: join(home, '.cache') };
+  const stateOpts = { homedir: home, env: stateEnv, platform: 'linux' };
+  const statePath = join(home, '.cache', 'openbridge', 'state.json');
+  await mkdir(dirname(statePath), { recursive: true });
+  await writeFile(statePath, `${bom}${JSON.stringify({ revision: 1, sessions: { 'sess-bom': { model: 'claude-code/opencode/big-pickle' } } })}`);
+  assert.equal(readOpenbridgeState(stateOpts).sessions['sess-bom'].model, 'claude-code/opencode/big-pickle');
+  assert.equal((await readSessionModelAsync('sess-bom', stateOpts)).model, 'claude-code/opencode/big-pickle');
+  assert.equal(await updateOpenbridgeStateAsync((state) => ({ ...state, asyncFlag: true }), stateOpts), true);
+  assert.equal(readOpenbridgeState(stateOpts).asyncFlag, true);
+  assert.equal(readOpenbridgeState(stateOpts).sessions['sess-bom'].model, 'claude-code/opencode/big-pickle');
 });
 
 test('cli & runner: -r=<id> sets resume mode, missing/empty flag values emit clean usage errors, malformed model URI returns 400', async (t) => {
@@ -8505,4 +8554,23 @@ test('invalid OpenCode JSONC files remain visible to discovery, doctor, list, an
 
   const launch = runCli('claude');
   assert.ok(launch.stderr.includes(`invalid JSONC: ${invalidGlobal}`));
+});
+
+test('mergeDiscoveryAuth keeps local auth when service credential has no usable secret', () => {
+  const local = {
+    auth: { opencode: { type: 'api', key: 'local-secret-123456' } },
+    authSources: { opencode: 'db' },
+  };
+
+  const overlay = mergeDiscoveryAuth(local, { opencode: { type: 'api' } }, 'service');
+  assert.deepEqual(overlay.auth.opencode, { type: 'api', key: 'local-secret-123456' });
+  assert.equal(overlay.authSources.opencode, 'db');
+
+  const emptyOnly = mergeDiscoveryAuth({}, { opencode: { type: 'oauth' } }, 'service');
+  assert.deepEqual(emptyOnly.auth, {});
+  assert.equal(emptyOnly.found, false);
+
+  const live = mergeDiscoveryAuth(local, { opencode: { type: 'oauth', access: 'live-service-token-999' } }, 'service');
+  assert.equal(live.authSources.opencode, 'service');
+  assert.equal(live.auth.opencode.access, 'live-service-token-999');
 });

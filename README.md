@@ -54,9 +54,10 @@ opencode auth login
 npx github:d-kavinraja/openbridge claude
 ```
 
-OpenBridge is distributed via GitHub only — it is not published to the npm
-registry, so always use the `github:` spec above instead of a bare
-`openbridge` package name.
+OpenBridge releases are published to the npm registry from the release
+workflow when `NPM_TOKEN` is configured, and attached to GitHub Releases. Use
+the `github:` spec above to install the latest commit directly or when a
+release is not yet available on npm.
 
 Then type `/model` inside Claude Code to switch providers mid-conversation.
 
@@ -362,14 +363,23 @@ More detail, including the session state machine and truncation recovery:
 | `OPENBRIDGE_PREFER_FAVORITES=1` | Prefer the first routable favorite when auto-selecting a default model |
 | `OPENBRIDGE_LIVE_CATALOG=0` | Skip the live OpenCode service catalog and use the offline fallback (`opencode models` + provider `/models` + cache) |
 | `OPENBRIDGE_OFFLINE=1` | Skip the live OpenCode service catalog without contacting or spawning the local service; doctor reports offline status |
+| `OPENBRIDGE_REFRESH=1` | Request `opencode models --refresh` during offline/fallback catalog sync (does not bypass the live service cache; use `--refresh` for that) |
 | `OPENBRIDGE_SYNC_TIMEOUT_MS` | Per-provider `/models` timeout in ms (default 2000) |
 | `OPENBRIDGE_SERVE_PROMPT_MAX_CHARS` | Character budget for the `opencode serve` prompt containing system instructions, tool definitions, and conversation history (default 64000; older turns are dropped first) |
 | `OPENBRIDGE_SERVE_TIMEOUT_MS` | Outer timeout for an `opencode serve` run in ms (default 900000 = 15 minutes; clamped 100–3600000); streaming requests emit SSE keepalives while waiting |
 | `OPENBRIDGE_MAX_BODY_BYTES` | Maximum request body size in bytes (default 33554432 = 32 MB); larger requests get an HTTP 413 |
 | `OPENBRIDGE_TRANSLATION=always-openai` | Force OpenAI translation for Claude-family ids |
-| `OPENCODE_ZEN_API_KEY` / `OPENCODE_API_KEY` | Credential override for the Zen gateway |
+| `OPENBRIDGE_USER_AGENT` | Override the `User-Agent` header sent to upstream endpoints (default `openbridge/<version>`) |
+| `OPENBRIDGE_UPSTREAM_URL` | Override the upstream base URL fallback for providers without a higher-precedence override (does not apply to `opencode-go`, where `OPENCODE_GO_BASE_URL` wins) |
+| `OPENBRIDGE_ZEN_API_KEY` / `OPENCODE_ZEN_API_KEY` / `OPENCODE_API_KEY` | Credential override for the Zen gateway, checked in that order (else `OPENCODE_AUTH_CONTENT` / `auth.json`) |
+| `OPENCODE_GO_API_KEY` | Credential override for `opencode-go`, checked before `OPENCODE_API_KEY` and `OPENCODE_ZEN_API_KEY` |
 | `OPENCODE_GO_BASE_URL` | OpenCode Go gateway override; applies to both discovery and chat routing, and wins over the models cache and `OPENBRIDGE_UPSTREAM_URL` for `opencode-go` |
 | `OPENCODE_AUTH_JSON` | Alternate `auth.json` path |
+| `OPENCODE_AUTH_CONTENT` | Inline JSON `auth.json` blob (used after explicit API key env vars and before reading `auth.json` from disk) |
+| `OPENCODE_HOME` | Alternate OpenCode data root directory (checked after `XDG_DATA_HOME` and before platform defaults) |
+| `OPENCODE_MODELS_PATH` | Alternate `models.json` cache path (checked before default cache locations) |
+| `OPENCODE_STATE_DIR` | Alternate OpenCode state directory containing `service.json` (checked after `OPENCODE_SERVICE_JSON` and before `XDG_STATE_HOME`) |
+| `OPENCODE_SERVICE_JSON` | Explicit path to the running OpenCode service descriptor (`service.json`; highest precedence) |
 | `OPENBRIDGE_NO_UI=1`, `NO_COLOR` | Disable the animated preflight / ANSI colors |
 | `OPENBRIDGE_COLOR_DEPTH` | Force ANSI color depth: `4` (16-color), `8` (256-color), or `24` (TrueColor); aliases `16`, `256`, `truecolor`; ignored when `NO_COLOR` is set |
 | `CLAUDE_PATH` | Explicit path to the `claude` executable |
@@ -438,7 +448,9 @@ website/            GitHub Pages site
 ```
 
 Only `bin/`, `src/`, `README.md` and `LICENSE` ship in the tarball attached
-to GitHub Releases — the package is not published to the npm registry. See
+to GitHub Releases. The release workflow creates the GitHub Release first and
+then publishes to npmjs.com with provenance when `NPM_TOKEN` is configured;
+GitHub Packages stays skipped for the unscoped `openbridge` name. See
 [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
 
 ## Contributors
@@ -447,14 +459,14 @@ Thanks to everyone who has contributed to **OpenBridge**!
 
 <!-- contributors:start -->
 <p align="left">
-  <a href="https://github.com/d-kavinraja" title="d-kavinraja (92 contributions)"><img src="assets/contributors/d-kavinraja.svg" width="64" height="64" alt="d-kavinraja"></a>
+  <a href="https://github.com/d-kavinraja" title="d-kavinraja (100 contributions)"><img src="assets/contributors/d-kavinraja.svg" width="64" height="64" alt="d-kavinraja"></a>
   <a href="https://github.com/Krish260653" title="Krish260653 (8 contributions)"><img src="assets/contributors/Krish260653.svg" width="64" height="64" alt="Krish260653"></a>
-  <a href="https://github.com/zt90nqm" title="zt90nqm (7 contributions)"><img src="assets/contributors/zt90nqm.svg" width="64" height="64" alt="zt90nqm"></a>
+  <a href="https://github.com/zt90nqm" title="zt90nqm (8 contributions)"><img src="assets/contributors/zt90nqm.svg" width="64" height="64" alt="zt90nqm"></a>
   <a href="https://github.com/jay23606" title="jay23606 (5 contributions)"><img src="assets/contributors/jay23606.svg" width="64" height="64" alt="jay23606"></a>
+  <a href="https://github.com/liluollk" title="liluollk (5 contributions)"><img src="assets/contributors/liluollk.svg" width="64" height="64" alt="liluollk"></a>
   <a href="https://github.com/mnhimnhi" title="mnhimnhi (5 contributions)"><img src="assets/contributors/mnhimnhi.svg" width="64" height="64" alt="mnhimnhi"></a>
   <a href="https://github.com/musaaak" title="musaaak (5 contributions)"><img src="assets/contributors/musaaak.svg" width="64" height="64" alt="musaaak"></a>
   <a href="https://github.com/Dani-Google" title="Dani-Google (4 contributions)"><img src="assets/contributors/Dani-Google.svg" width="64" height="64" alt="Dani-Google"></a>
-  <a href="https://github.com/liluollk" title="liluollk (4 contributions)"><img src="assets/contributors/liluollk.svg" width="64" height="64" alt="liluollk"></a>
   <a href="https://github.com/kanalia7355" title="kanalia7355 (2 contributions)"><img src="assets/contributors/kanalia7355.svg" width="64" height="64" alt="kanalia7355"></a>
   <a href="https://github.com/mikemikimike" title="mikemikimike (2 contributions)"><img src="assets/contributors/mikemikimike.svg" width="64" height="64" alt="mikemikimike"></a>
   <a href="https://github.com/mlscpqyz" title="mlscpqyz (2 contributions)"><img src="assets/contributors/mlscpqyz.svg" width="64" height="64" alt="mlscpqyz"></a>
@@ -464,6 +476,7 @@ Thanks to everyone who has contributed to **OpenBridge**!
   <a href="https://github.com/Divyanshgupta2580" title="Divyanshgupta2580 (1 contribution)"><img src="assets/contributors/Divyanshgupta2580.svg" width="64" height="64" alt="Divyanshgupta2580"></a>
   <a href="https://github.com/ladyvengean" title="ladyvengean (1 contribution)"><img src="assets/contributors/ladyvengean.svg" width="64" height="64" alt="ladyvengean"></a>
   <a href="https://github.com/Phantom6Paradise7" title="Phantom6Paradise7 (1 contribution)"><img src="assets/contributors/Phantom6Paradise7.svg" width="64" height="64" alt="Phantom6Paradise7"></a>
+  <a href="https://github.com/pranaykhodade1922-dot" title="pranaykhodade1922-dot (1 contribution)"><img src="assets/contributors/pranaykhodade1922-dot.svg" width="64" height="64" alt="pranaykhodade1922-dot"></a>
   <a href="https://github.com/rajvveer" title="rajvveer (1 contribution)"><img src="assets/contributors/rajvveer.svg" width="64" height="64" alt="rajvveer"></a>
   <a href="https://github.com/xbsheng" title="xbsheng (1 contribution)"><img src="assets/contributors/xbsheng.svg" width="64" height="64" alt="xbsheng"></a>
   <a href="https://github.com/y-67-l" title="y-67-l (1 contribution)"><img src="assets/contributors/y-67-l.svg" width="64" height="64" alt="y-67-l"></a>
