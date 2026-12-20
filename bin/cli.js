@@ -48,7 +48,7 @@ import {
   stripUtf8Bom,
   syncAllCatalogs,
 } from '../src/opencode.js';
-import { servedModelId, startProxy } from '../src/proxy.js';
+import { buildModelCatalog, servedModelId, startProxy } from '../src/proxy.js';
 import {
   buildClaudeEnv,
   claudeNotFoundHint,
@@ -667,11 +667,15 @@ async function doList(flags) {
   } else {
     lines.push('Default route: (none resolved) — pass --model <provider>/<model> or connect a provider');
   }
-  const favSet = new Set(readFavorites({ env: process.env }).map((f) => servedModelId(f.provider, f.modelId).toLowerCase()));
-  const isFav = (m) => favSet.has(servedModelId(m.provider, m.modelId).toLowerCase());
-  const listed = (flags.favorites ? sync.models.filter(isFav) : [...sync.models]).sort((a, b) => Number(isFav(b)) - Number(isFav(a)));
+  const favorites = readFavorites({ env: process.env });
+  const catalog = buildModelCatalog(sync.models, {
+    defaultRoute: initial,
+    favorites,
+    warn: (m) => process.stderr.write(`${m}\n`),
+  });
+  const listed = flags.favorites ? catalog.entries.filter((e) => e.isFavorite) : catalog.entries;
   lines.push('', `Models (${listed.length} ${flags.favorites ? 'favorite' : 'chat-capable'} across providers):`);
-  for (const m of listed.slice(0, 40)) lines.push(`  ${servedModelId(m.provider, m.modelId)}${m.name && m.name !== m.modelId ? ` — ${m.name}` : ''}${isFav(m) ? ' [favorite]' : ''}`);
+  for (const m of listed.slice(0, 40)) lines.push(`  ${m.id}${m.name && m.name !== m.modelId ? ` — ${m.name}` : ''}${m.isFavorite ? ' [favorite]' : ''}`);
   if (listed.length > 40) lines.push(`  … and ${listed.length - 40} more`);
 
   process.stdout.write(`${lines.join('\n')}\n`);
