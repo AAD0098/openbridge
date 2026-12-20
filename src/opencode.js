@@ -249,13 +249,19 @@ function sleepSync(ms) {
   Atomics.wait(SLEEP_ARRAY, 0, 0, ms);
 }
 
+// Windows editors often save UTF-8 files with a leading byte-order mark,
+// which JSON.parse rejects even though the document itself is valid.
+export function stripUtf8Bom(text) {
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
 export function readJsonFile(path) {
   // Windows briefly locks a file while it is being written/replaced, and a
   // reader may catch a partial write; retry a few times before giving up.
   let lastErr = null;
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      return JSON.parse(readFileSync(path, 'utf8'));
+      return JSON.parse(stripUtf8Bom(readFileSync(path, 'utf8')));
     } catch (err) {
       lastErr = err;
       if (err && err.code === 'ENOENT') return null;
@@ -351,7 +357,7 @@ function stripJsoncTrailingCommas(text) {
 
 export function readJsoncFile(path) {
   try {
-    const text = stripJsoncTrailingCommas(stripJsoncComments(readFileSync(path, 'utf8')));
+    const text = stripJsoncTrailingCommas(stripJsoncComments(stripUtf8Bom(readFileSync(path, 'utf8'))));
     return JSON.parse(text);
   } catch {
     return null;
@@ -445,7 +451,7 @@ export function mergeOpenCodeConfig(target = {}, source = {}) {
 
 function readJsoncFileResult(path) {
   try {
-    const text = stripJsoncTrailingCommas(stripJsoncComments(readFileSync(path, 'utf8')));
+    const text = stripJsoncTrailingCommas(stripJsoncComments(stripUtf8Bom(readFileSync(path, 'utf8'))));
     const config = JSON.parse(text);
     if (!config || typeof config !== 'object' || Array.isArray(config)) {
       return { config: null, error: 'expected a JSON object' };
@@ -4060,7 +4066,7 @@ function delay(ms) {
 async function readOpenbridgeStateForWrite(file) {
   for (let attempt = 0; attempt < 5; attempt += 1) {
     try {
-      const raw = JSON.parse(await readFileAsync(file, 'utf8'));
+      const raw = JSON.parse(stripUtf8Bom(await readFileAsync(file, 'utf8')));
       return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
     } catch (err) {
       if (err?.code === 'ENOENT') return null;
@@ -4345,7 +4351,7 @@ export async function readSessionModelAsync(sessionId, opts = {}) {
   try { state = cacheHit(file, await statAsync(file)); } catch { stateCache.delete(file); return null; }
   if (!state) {
     for (let i = 0; i < 4 && !state; i++) {
-      try { const raw = JSON.parse(await readFileAsync(file, 'utf8')); state = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null; }
+      try { const raw = JSON.parse(stripUtf8Bom(await readFileAsync(file, 'utf8'))); state = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null; }
       catch (err) { if (err?.code === 'ENOENT' || i === 3) break; await new Promise((r) => setTimeout(r, 10)); }
     }
     try { cacheSet(file, state ? await statAsync(file) : null, state); } catch { stateCache.delete(file); }

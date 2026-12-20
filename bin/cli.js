@@ -45,6 +45,7 @@ import {
   selectInitialModel,
   selectSmallModel,
   splitModelRef,
+  stripUtf8Bom,
   syncAllCatalogs,
 } from '../src/opencode.js';
 import { servedModelId, startProxy } from '../src/proxy.js';
@@ -483,7 +484,7 @@ export async function runDoctor({ env = process.env, probe = false, loadSqlite }
 
   let authCorrupt = false;
   if (install.discovery.authPath && existsSync(install.discovery.authPath)) {
-    try { JSON.parse(readFileSync(install.discovery.authPath, 'utf8')); } catch { authCorrupt = true; }
+    try { JSON.parse(stripUtf8Bom(readFileSync(install.discovery.authPath, 'utf8'))); } catch { authCorrupt = true; }
   }
   const connected = listConnectedProviders({ discovery: install.discovery, env }).filter((p) => p.connected);
   const badCreds = connected.filter((p) => !p.viaServe && (!p.token || typeof p.token !== 'string' || !p.token.trim()));
@@ -505,7 +506,7 @@ export async function runDoctor({ env = process.env, probe = false, loadSqlite }
   const stateExists = existsSync(stateFile);
   let stateCorrupt = false;
   if (stateExists) {
-    try { const p = JSON.parse(readFileSync(stateFile, 'utf8')); if (!p || typeof p !== 'object' || Array.isArray(p)) stateCorrupt = true; } catch { stateCorrupt = true; }
+    try { const p = JSON.parse(stripUtf8Bom(readFileSync(stateFile, 'utf8'))); if (!p || typeof p !== 'object' || Array.isArray(p)) stateCorrupt = true; } catch { stateCorrupt = true; }
   }
   let staleLock = false;
   if (existsSync(lockFile)) { try { staleLock = Date.now() - statSync(lockFile).mtimeMs > 60000; } catch { staleLock = true; } }
