@@ -146,7 +146,7 @@ ENVIRONMENT
   OPENBRIDGE_MAX_BODY_BYTES                 max request body in bytes (default 33554432 = 32 MB; larger gets HTTP 413)
   OPENBRIDGE_OFFLINE=1                        skip live OpenCode service catalog (offline status; no live-service fetch/spawn)
   OPENBRIDGE_LIVE_CATALOG=0                   skip the live OpenCode service catalog (offline fallback)
-  OPENBRIDGE_REFRESH=1                        force a fresh catalog read (same as --refresh)
+  OPENBRIDGE_REFRESH=1                        request opencode models --refresh in offline/fallback catalog sync
   OPENBRIDGE_PREFER_FAVORITES=1               prefer favorite models when auto-selecting a default
   OPENBRIDGE_ZEN_API_KEY / OPENCODE_ZEN_API_KEY / OPENCODE_API_KEY  Zen credential (else OPENCODE_AUTH_CONTENT / auth.json)
   OPENCODE_GO_API_KEY                         opencode-go credential (wins over OPENCODE_API_KEY / OPENCODE_ZEN_API_KEY)
