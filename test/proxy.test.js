@@ -433,6 +433,11 @@ test('candidateDirs: relative XDG overrides are resolved to absolute paths', () 
   assert.equal(dirs.config[0], resolve(home, 'rel-config', 'opencode'));
   assert.equal(dirs.data[0], resolve(home, 'rel-data', 'opencode'));
   assert.equal(dirs.cache[0], resolve(home, 'rel-cache', 'opencode'));
+  const relativeHome = candidateDirs({
+    env: { HOME: 'rel-home', XDG_CONFIG_HOME: 'rel-config' },
+    platform: 'linux',
+  });
+  assert.equal(relativeHome.config[0], resolve('rel-home', 'rel-config', 'opencode'));
 });
 
 test('opencodeServiceStatePaths: relative XDG_STATE_HOME is resolved against homedir', () => {
@@ -448,8 +453,9 @@ test('opencodeServiceStatePaths: relative XDG_STATE_HOME is resolved against hom
 test('resolveHomedir: HOME, then USERPROFILE, then the OS home', async () => {
   // Loaded lazily so the rest of this file still loads on builds without it.
   const { resolveHomedir } = await import('../src/opencode.js');
-  assert.equal(resolveHomedir({ HOME: '/srv/home', USERPROFILE: 'C:/u' }), '/srv/home');
-  assert.equal(resolveHomedir({ USERPROFILE: '/win/u' }), '/win/u');
+  assert.equal(resolveHomedir({ HOME: '/srv/home', USERPROFILE: 'C:/u' }), resolve('/srv/home'));
+  assert.equal(resolveHomedir({ USERPROFILE: '/win/u' }), resolve('/win/u'));
+  assert.equal(resolveHomedir({ HOME: 'rel-home' }), resolve('rel-home'));
   assert.equal(resolveHomedir({}), osHomedir());
 });
 

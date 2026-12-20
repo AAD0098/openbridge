@@ -147,7 +147,8 @@ function absoluteEnv(env, names, homedir) {
  * agree. HOME wins over USERPROFILE (Windows), then the OS-reported home.
  */
 export function resolveHomedir(env = process.env) {
-  return firstEnv(env, ['HOME', 'USERPROFILE']) || osHomedir();
+  const raw = firstEnv(env, ['HOME', 'USERPROFILE']);
+  return raw ? resolve(raw) : osHomedir();
 }
 
 /**
