@@ -1197,7 +1197,7 @@ export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = 
     else signal.addEventListener('abort', onAbort, { once: true });
   }
   const drain = async () => {
-    if (typeof writeEvent.drain === 'function') await writeEvent.drain();
+    if (typeof writeEvent.drain === 'function') await writeEvent.drain(signal);
   };
   let lineBuf = '';
   let dataLines = [];
@@ -1514,20 +1514,7 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
       if (!res.destroyed) {
         const ok = res.write(value);
         if (ok === false && typeof res.once === 'function') {
-          await new Promise((resolve) => {
-            let settled = false;
-            const done = () => {
-              if (settled) return;
-              settled = true;
-              res.removeListener?.('drain', done);
-              res.removeListener?.('close', done);
-              res.removeListener?.('error', done);
-              resolve();
-            };
-            res.once('drain', done);
-            res.once('close', done);
-            res.once('error', done);
-          });
+          await waitForDrain(res, timeout.signal);
         }
       }
     }
@@ -3003,7 +2990,7 @@ async function writeLaneResponse({ res, up, requestBody, requestedModel, writeEv
   const isSse = ctype.includes('text/event-stream');
   const aborted = () => Boolean(signal?.aborted || downstreamSignal?.aborted);
   const drain = async () => {
-    if (typeof writeEvent.drain === 'function') await writeEvent.drain();
+    if (typeof writeEvent.drain === 'function') await writeEvent.drain(signal);
   };
 
   if (wantsStream && bufferForBackground) {
@@ -3098,21 +3085,25 @@ async function writeLaneResponse({ res, up, requestBody, requestedModel, writeEv
 }
 
 /** Wait for a response write to drain when backpressure is signaled. */
-function waitForDrain(res) {
-  if (!res || res.destroyed || res.writableEnded) return Promise.resolve();
+export function waitForDrain(res, signal = null) {
+  if (!res || res.destroyed || res.writableEnded || signal?.aborted) return Promise.resolve();
   return new Promise((resolve) => {
     let settled = false;
+    const abortSignal = signal && typeof signal.addEventListener === 'function' ? signal : null;
     const done = () => {
       if (settled) return;
       settled = true;
       res.removeListener?.('drain', done);
       res.removeListener?.('close', done);
       res.removeListener?.('error', done);
+      abortSignal?.removeEventListener?.('abort', done);
       resolve();
     };
     res.once('drain', done);
     res.once('close', done);
     res.once('error', done);
+    abortSignal?.addEventListener('abort', done, { once: true });
+    if (abortSignal?.aborted) done();
   });
 }
 
@@ -3340,16 +3331,32 @@ async function handleMessages(req, res, opts, log) {
   // Backpressure-aware Anthropic SSE writer shared by every route attempt.
   let drainPromise = null;
   const writeEvent = (name, data) => {
-    if (res.destroyed || res.writableEnded) return true;
+    if (res.destroyed || res.writableEnded || downstreamSignal.aborted) return true;
     const ok = res.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
     if (ok === false && !drainPromise) {
-      drainPromise = waitForDrain(res).then(() => {
+      drainPromise = waitForDrain(res, downstreamSignal).then(() => {
         drainPromise = null;
       });
     }
     return ok;
   };
-  writeEvent.drain = () => drainPromise || Promise.resolve();
+  writeEvent.drain = (signal = null) => {
+    if (!drainPromise) return Promise.resolve();
+    const abortSignal = signal && signal !== downstreamSignal && typeof signal.addEventListener === 'function' ? signal : null;
+    if (!abortSignal) return drainPromise;
+    if (abortSignal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        abortSignal.removeEventListener('abort', done);
+        resolve();
+      };
+      abortSignal.addEventListener('abort', done, { once: true });
+      drainPromise.then(done, done);
+    });
+  };
 
   // Route attempts with credential failover: a 401/403 marks the provider
   // invalid for this process and the request is retried on the session's

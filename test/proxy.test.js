@@ -7291,7 +7291,8 @@ test('serveChat: creates a plain session without deny-all permissions and sends 
     timeoutMs: 5000,
   });
   assert.equal(answer.text, 'ok');
-  assert.deepEqual(sessionBody, { title: 'openbridge' });
+  assert.deepEqual(Object.keys(sessionBody), ['title']);
+  assert.match(sessionBody.title, /^openbridge:[0-9a-f-]+$/i);
   assert.equal(Object.hasOwn(sessionBody, 'permissions'), false, 'no deny-all permissions (causes false 429 FreeUsageLimit)');
   assert.match(promptBody.id, /^msg_/, 'prompt idempotency id uses Session.Message.ID format');
   assert.ok(promptBody.text.endsWith('hi'));
@@ -7329,6 +7330,69 @@ test('serveChat: session creation failure surfaces SESSION_CREATE_FAILED without
   );
   assert.ok(!calls.some((call) => call.endsWith('/prompt')), 'does not prompt without a session');
   assert.ok(!calls.some((call) => call.startsWith('DELETE')), 'no session id to clean up');
+});
+
+test('serveChat: reconciles orphaned sessions after ambiguous create failures and skips pre-connect errors', async () => {
+  const runCase = async ({ post, list, signal }) => {
+    const calls = [];
+    let createdTitle = null;
+    const fetchImpl = async (url, init = {}) => {
+      const u = new URL(url);
+      const method = init.method || 'GET';
+      calls.push(`${method} ${u.pathname}`);
+      if (u.pathname === '/api/session' && method === 'POST') {
+        createdTitle = JSON.parse(init.body).title;
+        return post(createdTitle);
+      }
+      if (u.pathname === '/api/session' && method === 'GET') {
+        assert.equal(init.signal.aborted, false, 'reconcile ignores caller abort signal');
+        assert.equal(u.searchParams.get('search'), createdTitle);
+        return jsonReply(list(createdTitle));
+      }
+      if (method === 'DELETE') {
+        assert.equal(init.signal.aborted, false, 'cleanup ignores caller abort signal');
+        return jsonReply({});
+      }
+      return new Response('not found', { status: 404 });
+    };
+    let caught;
+    await assert.rejects(
+      serveChat({ server: { url: 'http://serve.test', password: 'pw' }, modelId: 'm', body: SESSION_BODY, fetchImpl, signal, requestTimeoutMs: 1000, deleteTimeoutMs: 1000 }),
+      (err) => ((caught = err), true),
+    );
+    return { err: caught, calls };
+  };
+
+  const reset = await runCase({
+    post: () => { throw new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } }); },
+    list: (title) => ({ data: [{ id: 'ses_other', title: 'openbridge:other' }, { id: 'ses_orphan', title }] }),
+  });
+  assert.match(reset.err.message, /ECONNRESET/);
+  assert.ok(reset.calls.includes('DELETE /api/session/ses_orphan'));
+  assert.ok(!reset.calls.includes('DELETE /api/session/ses_other'));
+
+  const truncated = await runCase({
+    post: () => new Response('{"data":{"id":"ses_trunc', { status: 200, headers: { 'content-type': 'application/json' } }),
+    list: (title) => [{ id: 'ses_truncated', title }],
+  });
+  assert.equal(truncated.err.code, 'SESSION_CREATE_FAILED');
+  assert.ok(truncated.calls.includes('DELETE /api/session/ses_truncated'));
+
+  const ctrl = new AbortController();
+  const cancelled = await runCase({
+    signal: ctrl.signal,
+    post: () => { ctrl.abort(); throw new DOMException('Aborted', 'AbortError'); },
+    list: (title) => ({ data: [{ id: 'ses_cancelled', title }] }),
+  });
+  assert.equal(cancelled.err.code, 'SERVE_CANCELLED');
+  assert.ok(cancelled.calls.includes('DELETE /api/session/ses_cancelled'));
+
+  const refused = await runCase({
+    post: () => { throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } }); },
+    list: () => ({ data: [] }),
+  });
+  assert.equal(refused.err.code, 'SERVE_UNREACHABLE');
+  assert.deepEqual(refused.calls, ['POST /api/session']);
 });
 
 test('serveChat: permission-check errors are logged, not swallowed silently', async () => {
