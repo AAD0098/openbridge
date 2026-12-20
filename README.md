@@ -183,6 +183,9 @@ mid-conversation without restarting.
   session restores it — even if other sessions chose different models since.
   The latest explicit foreground choice is also stored as the preferred default
   for new sessions. Only the 100 most recent sessions are kept.
+- A raw `<provider>/<model>` request (for example `google/gemini-2.5-pro`) runs on
+  that model for that request even when the session has a saved pin, and does not
+  replace the saved pin. Generic aliases such as `sonnet` or `haiku` still restore it.
 - Modern Claude Code launches receive `ANTHROPIC_DEFAULT_MODEL` (never an
   implicit `ANTHROPIC_MODEL`) and an empty isolated `--settings` file, so
   Claude's own `/model` choice remains authoritative; `-m` remains an explicit

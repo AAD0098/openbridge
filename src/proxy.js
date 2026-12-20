@@ -3816,7 +3816,7 @@ async function handleMessages(req, res, opts, log) {
     storedSessionModel &&
     storedUsable &&
     !opts.lockModel &&
-    (!rawModel || (!looksServed && !isCustomModelAlias) || requestedBackgroundDefault || bareResumeDefault)
+    (!rawModel || (!looksServed && !isKnownProviderModel && !isCustomModelAlias) || requestedBackgroundDefault || bareResumeDefault)
   ) {
     route = storedRoute;
     sessionEnforced = true;
@@ -3856,8 +3856,12 @@ async function handleMessages(req, res, opts, log) {
     (route.provider === haikuRoute.provider && route.modelId === haikuRoute.modelId);
   const explicitModelRef = looksServed || isKnownProviderModel || isCustomModelAlias || switchedAway;
   const storedCanonical = storedSessionModel ? normalizeServedModel(storedSessionModel) : null;
+  // A raw provider/model request that bypasses the stored pin is a one-off
+  // request for this turn; it must not replace the session's saved pick, which
+  // generic aliases and background calls keep restoring.
+  const oneOffPinBypass = Boolean(storedUsable && !looksServed && isKnownProviderModel && !isCustomModelAlias);
   let pendingSessionSelection = null;
-  if (sessionId && !sessionEnforced && explicitModelRef) {
+  if (sessionId && !sessionEnforced && explicitModelRef && !oneOffPinBypass) {
     const backgroundNoise =
       !isConversationTurn &&
       (targetsBackgroundRoute ||
