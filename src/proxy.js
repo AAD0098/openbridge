@@ -20,11 +20,13 @@ import {
   rememberModelSelectionAsync,
   rememberSessionModelAsync,
   resolveModelAliases,
+  parseServeToolCalls,
   sanitizeQuotaDetail,
   serveChat,
   startOpencodeServer,
   userAgent,
 } from './opencode.js';
+import { createServeToolBridge } from './serve-tool-bridge.js';
 
 // ---------------------------------------------------------------------------
 // Model tier mapping
@@ -595,6 +597,91 @@ function assembleOpenaiContent(textParts, imageParts) {
   return textParts.length ? textParts.join('\n\n') : null;
 }
 
+const INLINE_SYSTEM_ROLES = new Set(['system', 'developer', 'context']);
+
+function inlineSystemText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((b) => b && (b.type === 'text' || b.type === 'input_text') && typeof b.text === 'string')
+    .map((b) => b.text)
+    .join('\n');
+}
+
+/**
+ * Claude Code sends mid-conversation reminders as `role: "system"` entries in
+ * `messages[]` (today's date, invoked skills, auto-mode notes). OpenAI-chat
+ * upstreams expect a single leading system message, and a system message that
+ * follows the user turn makes models answer the notice instead of the user's
+ * text (observed: the user's "2" was ignored because the trailing skills
+ * notice came last). Fold those entries into the nearest user turn as
+ * `<system-reminder>` blocks prefixed before the user's own text, so the
+ * converted list still ends with the user's message. Entries with no user
+ * turn to attach to stay `system` messages, as before.
+ */
+export function foldInlineSystemMessages(messages) {
+  if (!Array.isArray(messages)) return messages;
+  const out = messages.map((m) => (m && typeof m === 'object' ? { ...m } : m));
+  const pending = new Map(); // target index -> [{ index, text }]
+  const roleOf = (m) => String(m?.role || '').toLowerCase();
+  const isUser = (m) => Boolean(m) && roleOf(m) === 'user';
+  let seenConversationTurn = false; // any user/assistant entry seen so far
+  for (let i = 0; i < out.length; i += 1) {
+    const m = out[i];
+    if (!m || typeof m !== 'object') continue;
+    const role = roleOf(m);
+    if (role === 'user' || role === 'assistant') seenConversationTurn = true;
+    if (!INLINE_SYSTEM_ROLES.has(role)) continue;
+    // Leading system/context entries (before the first user turn) stay system
+    // messages: convertMessage sanitises them as before.
+    if (!seenConversationTurn) continue;
+    const text = inlineSystemText(m.content).trim();
+    out[i] = null;
+    if (!text) continue;
+    // Nearest user turn before this note, without crossing an assistant turn;
+    // otherwise the next user turn; otherwise any earlier user turn.
+    let target = -1;
+    for (let j = i - 1; j >= 0; j -= 1) {
+      const prev = out[j];
+      if (!prev) continue;
+      if (roleOf(prev) === 'assistant') break;
+      if (isUser(prev)) { target = j; break; }
+    }
+    if (target === -1) {
+      for (let j = i + 1; j < out.length; j += 1) {
+        if (isUser(out[j])) { target = j; break; }
+      }
+    }
+    if (target === -1) {
+      for (let j = i - 1; j >= 0; j -= 1) {
+        if (isUser(out[j])) { target = j; break; }
+      }
+    }
+    if (target === -1) {
+      out[i] = m; // nothing to fold into: keep it as a system message
+      continue;
+    }
+    const list = pending.get(target) || [];
+    list.push({ index: i, text });
+    pending.set(target, list);
+  }
+  for (const [target, list] of pending) {
+    const msg = out[target];
+    const reminder = list
+      .sort((a, b) => a.index - b.index)
+      .map((entry) => `<system-reminder>\n${entry.text}\n</system-reminder>`)
+      .join('\n\n');
+    if (typeof msg.content === 'string') {
+      out[target] = { ...msg, content: msg.content ? `${reminder}\n\n${msg.content}` : reminder };
+    } else if (Array.isArray(msg.content)) {
+      out[target] = { ...msg, content: [{ type: 'text', text: reminder }, ...msg.content] };
+    } else {
+      out[target] = { ...msg, content: reminder };
+    }
+  }
+  return out.filter(Boolean);
+}
+
 function convertMessage(msg, out, { targetModel = '' } = {}) {
   const rawRole = String(msg?.role || '').toLowerCase();
   if (rawRole === 'system' || rawRole === 'developer' || rawRole === 'context') {
@@ -707,7 +794,7 @@ export function anthropicToOpenai(body, { model, haikuModel, maxImageBytes, maxI
     out.stop = body.stop_sequences.slice(0, 4);
   }
 
-  for (const msg of body.messages || []) convertMessage(msg, out.messages, { targetModel: target });
+  for (const msg of foldInlineSystemMessages(body.messages || [])) convertMessage(msg, out.messages, { targetModel: target });
   return out;
 }
 
@@ -738,16 +825,27 @@ export function parseToolArguments(raw) {
   }
 }
 
+/** True when raw tool arguments are already a complete JSON value. */
+function isCompleteJsonText(raw) {
+  try {
+    JSON.parse(String(raw));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Translate an OpenAI chat-completion JSON response into an Anthropic message. */
 export function openaiToAnthropic(resp, servedModel, requestBody) {
   const choice = resp?.choices?.[0] || {};
   const msg = choice.message || {};
   const content = [];
 
-  const text = typeof msg.content === 'string' ? msg.content : '';
+  const text = typeof msg.content === 'string' ? stripDsmlTags(msg.content) : '';
   // Some free-tier models park the whole answer in reasoning_content and leave
   // content empty — surface it as text rather than an empty reply.
-  const reasoning = typeof msg.reasoning === 'string' ? msg.reasoning : typeof msg.reasoning_content === 'string' ? msg.reasoning_content : '';
+  const reasoningRaw = typeof msg.reasoning === 'string' ? msg.reasoning : typeof msg.reasoning_content === 'string' ? msg.reasoning_content : '';
+  const reasoning = stripDsmlTags(reasoningRaw);
   if (text) content.push({ type: 'text', text });
   else if (reasoning) content.push({ type: 'text', text: reasoning });
 
@@ -939,43 +1037,72 @@ export function parseSseEvents(rawText) {
  * buffered per tool index and flushed (repaired) when the call completes so
  * malformed JSON from free-tier models never breaks Claude Code's tool loop.
  */
+// DeepSeek-style DSML tool framing that some providers leak into visible text,
+// e.g. `<\u200b/\uff5cDSML\uff5c calls>` (zero-width space after `<`, full-width
+// bars). Only the framing tags are stripped; the surrounding text stays.
+const DSML_TAG_RE = /<[\u200b\u200c\u200d\ufeff]*\/?\s*[\uff5c|]\s*DSML\s*[\uff5c|][^>]*>/gi;
+
+/** Could this trailing fragment (starting at `<`) still become a DSML tag? */
+function looksLikePartialDsmlTag(tail) {
+  const m = /^<[\u200b\u200c\u200d\ufeff]*\/?\s*([\s\S]*)$/.exec(tail);
+  if (!m) return false;
+  const rest = m[1];
+  if (!rest) return true; // "<", "<\u200b", "</", "<\u200b/"
+  if (!/^[\uff5c|]/.test(rest)) return false;
+  const afterBar = rest.slice(1).replace(/^\s+/, '').toUpperCase();
+  if (!afterBar) return true; // "<\u200b\uff5c"
+  if (afterBar.startsWith('DSML')) return true; // "DSML" or "DSML\uff5c..." before ">"
+  return 'DSML'.startsWith(afterBar); // "D", "DS", "DSM"
+}
+
 /**
- * Free models (big-pickle, iceman-free, ...) occasionally leak reasoning
- * wrappers into visible text: `<think>...</think>` blocks or stray closers like
- * `</think:6124c78e>`. Strip them from text output only; genuine thinking
- * blocks are separate content blocks and stay untouched.
+ * Chunk-safe tag stripper used by streaming and non-streaming text output.
  *
- * Streaming-safe: a partially received tag at a chunk boundary is held back
- * until the next chunk (or flush()).
+ * `think` removes leaked reasoning wrappers (`<think>...</think>` blocks and
+ * stray closers like `</think:6124c78e>`); `dsml` removes leaked DeepSeek
+ * DSML framing tags (`<\u200b/\uff5cDSML\uff5c calls>` and friends). Only a
+ * trailing fragment that could still become one of those tags is held back at
+ * a chunk boundary, so ordinary `<` text (code, HTML) is emitted untouched
+ * and is never delayed past the next chunk.
  */
-export function createThinkStripper() {
+function createStreamingTagStripper({ think = true, dsml = true } = {}) {
   let carry = '';
   const TAGS = /<\/?(?:think|thinking|reasoning)(?::[^>]*)?>/gi;
   const BLOCKS = /<(?:think|thinking|reasoning)(?::[^>]*)?>[\s\S]*?<\/(?:think|thinking|reasoning)(?::[^>]*)?>/gi;
   const TAG_WORDS = ['think', 'thinking', 'reasoning'];
   // Could this trailing fragment still become a reasoning tag? Handles a chunk
   // boundary in the middle of the keyword ("<thi") as well as in the suffix.
-  const looksLikePartialTag = (s) => {
+  const looksLikePartialThinkTag = (s) => {
     const m = /^<(\/?)([a-z]*)(?::[^>]*)?$/i.exec(s);
     if (!m) return false;
     const word = m[2].toLowerCase();
     if (!word) return true; // "<" or "</"
     return TAG_WORDS.some((w) => w.startsWith(word));
   };
-  const strip = (text) => String(text).replace(BLOCKS, '').replace(TAGS, '');
+  const strip = (text) => {
+    let out = String(text);
+    if (think) out = out.replace(BLOCKS, '').replace(TAGS, '');
+    if (dsml) out = out.replace(DSML_TAG_RE, '');
+    return out;
+  };
   return {
     push(chunk) {
       let text = carry + String(chunk || '');
       carry = '';
-      text = text.replace(BLOCKS, '');
-      // Hold a trailing partial tag ("</thi", "<think:ab") so it never splits
-      // across two deltas.
-      const partial = text.match(/<(?:[^>]{0,24})$/);
-      if (partial && looksLikePartialTag(partial[0])) {
-        carry = partial[0];
-        text = text.slice(0, partial.index);
+      text = strip(text);
+      // Hold only a trailing fragment that could still close into a tag.
+      const lt = text.lastIndexOf('<');
+      if (lt !== -1) {
+        const tail = text.slice(lt);
+        if (!tail.includes('>')) {
+          const partial = (think && looksLikePartialThinkTag(tail)) || (dsml && looksLikePartialDsmlTag(tail));
+          if (partial) {
+            carry = tail;
+            text = text.slice(0, lt);
+          }
+        }
       }
-      return strip(text);
+      return text;
     },
     flush() {
       const out = strip(carry);
@@ -985,15 +1112,44 @@ export function createThinkStripper() {
   };
 }
 
+/**
+ * Free models (big-pickle, iceman-free, ...) occasionally leak reasoning
+ * wrappers into visible text: `<think>...</think>` blocks or stray closers like
+ * `</think:6124c78e>`, and DeepSeek-style DSML framing tags. Strip them from
+ * text output only; genuine thinking blocks are separate content blocks and
+ * stay untouched.
+ *
+ * Streaming-safe: a partially received tag at a chunk boundary is held back
+ * until the next chunk (or flush()).
+ */
+export function createThinkStripper() {
+  return createStreamingTagStripper({ think: true, dsml: true });
+}
+
+/** Chunk-safe DSML framing stripper (no reasoning-tag handling). */
+export function createDsmlStripper() {
+  return createStreamingTagStripper({ think: false, dsml: true });
+}
+
 /** Strip leaked reasoning tags from a complete string. */
 export function stripThinkTags(text) {
   const stripper = createThinkStripper();
   return stripper.push(text) + stripper.flush();
 }
 
-export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requestBody, defaultModel = 'unknown' } = {}) {
-  const stripper = sanitizeThink ? createThinkStripper() : null;
+/** Strip leaked DSML framing tags from a complete string. */
+export function stripDsmlTags(text) {
+  const stripper = createDsmlStripper();
+  return stripper.push(text) + stripper.flush();
+}
+
+export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requestBody, defaultModel = 'unknown', liveTools = false } = {}) {
+  // DSML framing tags are stripped from every lane; reasoning wrappers keep
+  // their explicit opt-in (sanitizeThink).
+  const stripper = sanitizeThink ? createThinkStripper() : createDsmlStripper();
+  const thinkStripper = createThinkStripper();
   let started = false;
+  let finished = false;
   let finishReason = null;
   let usage;
   let outputChars = 0;
@@ -1001,6 +1157,8 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
   const msgId = `msg_${randomUUID().replace(/-/g, '').slice(0, 24)}`;
   let blockIndex = 0;
   let textBlockIndex = -1;
+  let thinkingBlockIndex = -1;
+  let liveToolCount = 0;
   const toolBlocks = new Map(); // OpenAI tool index -> Anthropic tool block state
   let lastTool = null;
 
@@ -1024,6 +1182,7 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
   };
 
   const openText = () => {
+    closeThinking();
     textBlockIndex = blockIndex++;
     writeEvent('content_block_start', {
       type: 'content_block_start',
@@ -1036,6 +1195,34 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
     if (textBlockIndex < 0) return;
     writeEvent('content_block_stop', { type: 'content_block_stop', index: textBlockIndex });
     textBlockIndex = -1;
+  };
+
+  const openThinking = () => {
+    if (thinkingBlockIndex >= 0) return;
+    if (textBlockIndex >= 0) closeText();
+    thinkingBlockIndex = blockIndex++;
+    writeEvent('content_block_start', {
+      type: 'content_block_start',
+      index: thinkingBlockIndex,
+      content_block: { type: 'thinking', thinking: '' },
+    });
+  };
+
+  const closeThinking = () => {
+    if (thinkingBlockIndex < 0) return;
+    writeEvent('content_block_stop', { type: 'content_block_stop', index: thinkingBlockIndex });
+    thinkingBlockIndex = -1;
+  };
+
+  const emitThinking = (text) => {
+    if (!text) return;
+    outputChars += text.length;
+    openThinking();
+    writeEvent('content_block_delta', {
+      type: 'content_block_delta',
+      index: thinkingBlockIndex,
+      delta: { type: 'thinking_delta', thinking: text },
+    });
   };
 
   const emitText = (text) => {
@@ -1052,13 +1239,16 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
     if (!text) return;
     // Late argument fragments update their original tool, not the position
     // where new text belongs. Only a newly seen tool advances this boundary.
-    if (lastTool) lastTool.followingText += text;
+    // A tool block already closed live has no pending arguments, so text
+    // after it streams like any other text.
+    if (lastTool && !lastTool.closed) lastTool.followingText += text;
     else emitText(text);
   };
 
-  const flushCarry = () => appendText(stripper?.flush());
+  const flushCarry = () => appendText(stripper.flush());
 
   const emitTool = (tb) => {
+    closeThinking();
     const index = blockIndex++;
     writeEvent('content_block_start', {
       type: 'content_block_start',
@@ -1076,9 +1266,26 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
     writeEvent('content_block_stop', { type: 'content_block_stop', index });
   };
 
+  // liveTools: the tool_use block was already started when its id+name were
+  // known; close it now with the repaired arguments (one valid JSON delta).
+  const closeLiveTool = (tb) => {
+    if (!tb || !tb.started || tb.closed) return;
+    if (tb.rawArgs.length) {
+      outputChars += tb.rawArgs.length;
+      writeEvent('content_block_delta', {
+        type: 'content_block_delta',
+        index: tb.index,
+        delta: { type: 'input_json_delta', partial_json: safeStringify(repairJson(tb.rawArgs)) },
+      });
+    }
+    writeEvent('content_block_stop', { type: 'content_block_stop', index: tb.index });
+    tb.closed = true;
+  };
+
   const flushToolBlocks = (complete) => {
     for (const tb of toolBlocks.values()) {
-      if (complete) emitTool(tb);
+      if (tb.started) closeLiveTool(tb);
+      else if (complete) emitTool(tb);
       if (tb.followingText) {
         emitText(tb.followingText);
         closeText();
@@ -1086,6 +1293,19 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
     }
     toolBlocks.clear();
     lastTool = null;
+  };
+
+  const emitProgressUsage = () => {
+    // Only report usage once the model has actually produced something; an
+    // idle wait must not invent token counts.
+    if (!started || finished) return false;
+    if (outputChars <= 0 && !usage) return false;
+    writeEvent('message_delta', {
+      type: 'message_delta',
+      delta: { stop_reason: null, stop_sequence: null },
+      usage: currentUsage(),
+    });
+    return true;
   };
 
   return {
@@ -1106,24 +1326,45 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
       if (content || toolCalls) {
         ensureStarted(chunk.model);
         if (content) {
-          appendText(stripper ? stripper.push(content) : content);
+          appendText(stripper.push(content));
         }
         if (toolCalls) {
           // Tool calls are buffered and only emitted once complete: a stream
           // truncated mid-call must never expose a half-built tool_use.
           flushCarry();
           closeText();
+          closeThinking();
           for (const tc of toolCalls) {
             const idx = typeof tc.index === 'number' ? tc.index : 0;
             let tb = toolBlocks.get(idx);
             if (!tb) {
-              tb = { id: tc.id || `toolu_${randomUUID()}`, name: tc.function?.name || null, rawArgs: '', followingText: '' };
+              tb = { id: tc.id || `toolu_${randomUUID()}`, name: tc.function?.name || null, rawArgs: '', followingText: '', started: false, closed: false, index: -1 };
               toolBlocks.set(idx, tb);
               lastTool = tb;
             }
             if (!tb.name && tc.function?.name) tb.name = tc.function.name;
             if (tc.function?.arguments) {
               tb.rawArgs += tc.function.arguments;
+            }
+            // liveTools: once a call's arguments are already a complete JSON
+            // object, emit its tool_use block immediately. Calls whose
+            // arguments are still streaming (or truncated) stay buffered until
+            // close so a half-built call is never exposed — atomic repair
+            // safety is preserved for those.
+            if (liveTools && !tb.started && tb.name && tb.rawArgs.trim() && isCompleteJsonText(tb.rawArgs)) {
+              for (const other of toolBlocks.values()) {
+                if (other !== tb) closeLiveTool(other);
+              }
+              closeThinking();
+              closeText();
+              tb.index = blockIndex++;
+              tb.started = true;
+              writeEvent('content_block_start', {
+                type: 'content_block_start',
+                index: tb.index,
+                content_block: { type: 'tool_use', id: tb.id, name: tb.name, input: {} },
+              });
+              closeLiveTool(tb);
             }
           }
         }
@@ -1141,10 +1382,64 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
      * the turn completed: no message_delta/message_stop. The caller either
      * appends the recovered answer and finishes, or emits an error.
      */
+    /**
+     * Emit a reasoning/thinking delta (serve-lane models expose their
+     * reasoning parts separately). DSML/reasoning wrappers are stripped
+     * chunk-safely, like text.
+     */
+    handleThinking(text, model) {
+      const clean = thinkStripper.push(String(text ?? ''));
+      if (!clean) return;
+      ensureStarted(model);
+      emitThinking(clean);
+    },
+
+    /** Emit one complete tool_use block immediately (serve-lane tool tags). */
+    emitLiveToolCall(call) {
+      ensureStarted();
+      flushCarry();
+      closeText();
+      closeThinking();
+      const index = blockIndex++;
+      liveToolCount += 1;
+      const id = call && call.id ? call.id : `toolu_${randomUUID().replace(/-/g, '').slice(0, 24)}`;
+      const name = call && typeof call.name === 'string' && call.name ? call.name : 'unknown_tool';
+      const args = safeStringify((call && call.input) ?? {});
+      writeEvent('content_block_start', {
+        type: 'content_block_start',
+        index,
+        content_block: { type: 'tool_use', id, name, input: {} },
+      });
+      outputChars += args.length;
+      writeEvent('content_block_delta', {
+        type: 'content_block_delta',
+        index,
+        delta: { type: 'input_json_delta', partial_json: args },
+      });
+      writeEvent('content_block_stop', { type: 'content_block_stop', index });
+    },
+
+    /** Open the SSE message without content (used for slow serve runs). */
+    start(model) {
+      ensureStarted(model);
+    },
+
+    /** Protocol heartbeat while a committed stream is genuinely idle. */
+    ping() {
+      if (!started || finished) return;
+      writeEvent('ping', { type: 'ping' });
+    },
+
+    /** Emit a mid-stream message_delta carrying the running token estimate. */
+    emitProgressUsage,
+
     finishPartial() {
       if (!started) ensureStarted();
       flushCarry();
-      const hadToolBlocks = toolBlocks.size > 0;
+      const thinkRest = thinkStripper.flush();
+      if (thinkRest) emitThinking(thinkRest);
+      closeThinking();
+      const hadToolBlocks = toolBlocks.size > 0 || liveToolCount > 0;
       flushToolBlocks(false);
       if (textBlockIndex < 0 && blockIndex === 0) openText();
       closeText();
@@ -1152,9 +1447,13 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
     },
 
     finish() {
+      finished = true;
       flushCarry();
       closeText();
-      const hadTools = toolBlocks.size > 0;
+      const thinkRest = thinkStripper.flush();
+      if (thinkRest) emitThinking(thinkRest);
+      closeThinking();
+      const hadTools = toolBlocks.size > 0 || liveToolCount > 0;
       flushToolBlocks(true);
 
       if (!started) {
@@ -1178,8 +1477,8 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
 }
 
 /** Consume an OpenAI SSE response body and emit Anthropic SSE events. */
-export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = () => {}, { sanitizeThink = false, requireFinish = false, requestBody, signal = null, model = 'unknown' } = {}) {
-  const sink = createAnthropicSseSink(writeEvent, { sanitizeThink, requestBody, defaultModel: model });
+export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = () => {}, { sanitizeThink = false, requireFinish = false, requestBody, signal = null, model = 'unknown', liveTools = false } = {}) {
+  const sink = createAnthropicSseSink(writeEvent, { sanitizeThink, requestBody, defaultModel: model, liveTools });
   const reader = readable.getReader();
   const decoder = new TextDecoder();
   let aborted = false;
@@ -1390,6 +1689,13 @@ const HOP_BY_HOP = new Set([
 const SAFE_RELAY_HEADER_RE =
   /^(?:content-type|request-id|x-request-id|openai-request-id|retry-after|anthropic-ratelimit-[a-z0-9-]+|x-ratelimit-[a-z0-9-]+|ratelimit-[a-z0-9-]+)$/i;
 
+// Client capability headers forwarded unchanged to an Anthropic-format upstream.
+// The Claude Code gateway protocol pairs beta body fields with headers and adds
+// new `anthropic-*` / `x-claude-code-*` headers per release, so the whole family
+// is forwarded instead of an allowlist of today's names. Credential headers
+// (`x-api-key`, `authorization`) and hop-by-hop headers never match.
+const NATIVE_FORWARD_HEADER_RE = /^(?:anthropic-[a-z0-9-]+|x-claude-code-[a-z0-9-]+|x-stainless-[a-z0-9-]+)$/i;
+
 function collectSafeRelayHeaders(headers, { includeContentType = true } = {}) {
   const out = {};
   if (!headers || typeof headers.forEach !== 'function') return out;
@@ -1417,9 +1723,13 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
   } else {
     headers.authorization = `Bearer ${token}`;
   }
-  for (const h of ['anthropic-version', 'anthropic-beta', 'x-stainless-lang', 'x-stainless-runtime']) {
-    const v = req.headers[h];
-    if (v) headers[h] = v;
+  for (const [rawName, value] of Object.entries(req.headers || {})) {
+    const name = String(rawName || '').toLowerCase();
+    if (!name || HOP_BY_HOP.has(name)) continue;
+    if (!NATIVE_FORWARD_HEADER_RE.test(name)) continue;
+    if (value == null) continue;
+    const text = Array.isArray(value) ? value.join(', ') : String(value);
+    if (text) headers[name] = text;
   }
   if (authScheme === 'x-api-key' && !headers['anthropic-version']) {
     headers['anthropic-version'] = '2023-06-01';
@@ -2558,6 +2868,11 @@ function pickFreeOpencodeModel(catalog, providers, fallbackModel = null) {
 
 const SERVE_STREAM_KEEPALIVE_MS = 15000;
 const SERVE_STREAM_KEEPALIVE_GRACE_MS = 15000;
+// A serve run that emits nothing for this long still opens the SSE message so
+// Claude Code shows the turn in progress instead of a silent spinner.
+const SERVE_PROGRESS_GRACE_MS = 15000;
+// Cadence of mid-stream message_delta events carrying the running token count.
+const SERVE_PROGRESS_USAGE_MS = 2000;
 
 function formatServeTimeoutSeconds(timeoutMs, elapsedMs) {
   const raw = Number.isFinite(timeoutMs) && timeoutMs > 0
@@ -2657,18 +2972,206 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
     ? createServeSseKeepalive({ res, graceMs: keepaliveGraceMs, intervalMs: keepaliveMs, signal })
     : null;
   let server = null;
+  const progressGraceMs = Number.isFinite(opts?.serveProgressGraceMs) && opts.serveProgressGraceMs >= 0
+    ? opts.serveProgressGraceMs
+    : SERVE_PROGRESS_GRACE_MS;
+  const progressUsageMs = Number.isFinite(opts?.serveProgressUsageMs) && opts.serveProgressUsageMs > 0
+    ? opts.serveProgressUsageMs
+    : SERVE_PROGRESS_USAGE_MS;
+
+  // Live progress for streaming requests: `opencode serve` exposes the growing
+  // assistant message on each poll, so serveChat forwards new text, reasoning
+  // and internal tool steps through onProgress and they are emitted as
+  // Anthropic SSE events as they arrive instead of being held behind keepalive
+  // comments until the run reaches `idle`.
+  const SERVE_TOOL_TAG = '<openbridge_tool_call>';
+  const SERVE_TOOL_TAG_CLOSE = '</openbridge_tool_call>';
+  const serveTools = Array.isArray(body?.tools) ? body.tools : [];
+  const toolChoiceNone =
+    body?.tool_choice === 'none' ||
+    (body?.tool_choice && typeof body.tool_choice === 'object' && body.tool_choice.type === 'none');
+  const liveModel = servedModelId(route.provider, route.modelId);
+  let liveSink = null;
+  let liveCommitted = false;
+  let heldText = '';
+  let progressTimer = null;
+  let progressGraceTimer = null;
+  // Counts of tool calls already emitted live, keyed by name+input, so finish
+  // can emit only the remainder without suppressing genuinely distinct
+  // identical calls.
+  const liveToolCounts = new Map();
+  const serveToolKey = (call) => `${String(call?.name || '')}\u0000${safeStringify(call?.input ?? {})}`;
+  const consumeLiveTool = (call) => {
+    const key = serveToolKey(call);
+    const count = liveToolCounts.get(key) || 0;
+    if (count <= 0) return false;
+    if (count === 1) liveToolCounts.delete(key);
+    else liveToolCounts.set(key, count - 1);
+    return true;
+  };
+  const clearProgressTimers = () => {
+    if (progressTimer) {
+      clearInterval(progressTimer);
+      progressTimer = null;
+    }
+    if (progressGraceTimer) {
+      clearTimeout(progressGraceTimer);
+      progressGraceTimer = null;
+    }
+  };
+  const ensureLiveSink = () => {
+    if (liveSink) return liveSink;
+    liveSink = createAnthropicSseSink(writeEvent, {
+      sanitizeThink: true,
+      requestBody: body,
+      defaultModel: liveModel,
+    });
+    liveCommitted = true;
+    keepalive?.stop();
+    if (!res.headersSent) res.writeHead(200, SSE_HDR);
+    progressTimer = setInterval(() => {
+      if (signal?.aborted || res.destroyed || res.writableEnded) {
+        clearProgressTimers();
+        return;
+      }
+      try {
+        const emitted = liveSink?.emitProgressUsage?.();
+        // Keep the committed stream alive during genuine provider silence
+        // without inventing content or token counts.
+        if (!emitted) liveSink?.ping?.();
+      } catch {
+        /* stream already closed */
+      }
+    }, progressUsageMs);
+    if (typeof progressTimer.unref === 'function') progressTimer.unref();
+    return liveSink;
+  };
+  const emitLiveText = (text) => {
+    if (!text) return;
+    ensureLiveSink().handleDelta({
+      model: liveModel,
+      choices: [{ index: 0, delta: { content: text } }],
+    });
+  };
+  const emitLiveThinking = (text) => {
+    if (!text) return;
+    ensureLiveSink().handleThinking(text, liveModel);
+  };
+  const emitLiveToolCall = (call) => {
+    if (!call || typeof call.name !== 'string' || !call.name.trim()) return;
+    if (toolChoiceNone) return;
+    const key = serveToolKey(call);
+    liveToolCounts.set(key, (liveToolCounts.get(key) || 0) + 1);
+    ensureLiveSink().emitLiveToolCall(call);
+  };
+  // Serve-lane tool calls are encoded as `<openbridge_tool_call>` tags in the
+  // text. Hold the tag back while streaming so only visible narration reaches
+  // the client, and emit a completed tag as a tool_use block immediately
+  // instead of waiting for the terminal `idle` item.
+  const pushLiveText = (chunk) => {
+    if (typeof chunk !== 'string' || !chunk) return;
+    if (signal?.aborted || res.destroyed || res.writableEnded) return;
+    heldText += chunk;
+    for (;;) {
+      const open = heldText.indexOf(SERVE_TOOL_TAG);
+      if (open === 0) {
+        const close = heldText.indexOf(SERVE_TOOL_TAG_CLOSE);
+        if (close === -1) return; // wait for the closing tag
+        const tagBlock = heldText.slice(0, close + SERVE_TOOL_TAG_CLOSE.length);
+        heldText = heldText.slice(close + SERVE_TOOL_TAG_CLOSE.length);
+        const parsed = parseServeToolCalls(tagBlock, serveTools);
+        for (const call of parsed.toolCalls) emitLiveToolCall(call);
+        continue;
+      }
+      if (open > 0) {
+        emitLiveText(heldText.slice(0, open));
+        heldText = heldText.slice(open);
+        continue;
+      }
+      // Hold only a trailing fragment that could still become the open tag.
+      let keep = 0;
+      const maxKeep = Math.min(SERVE_TOOL_TAG.length - 1, heldText.length);
+      for (let len = maxKeep; len > 0; len -= 1) {
+        if (SERVE_TOOL_TAG.startsWith(heldText.slice(-len))) {
+          keep = len;
+          break;
+        }
+      }
+      const out = heldText.slice(0, heldText.length - keep);
+      heldText = heldText.slice(heldText.length - keep);
+      if (out) emitLiveText(out);
+      return;
+    }
+  };
+  const handleServeProgress = (event) => {
+    if (!event || typeof event !== 'object') return;
+    if (signal?.aborted || res.destroyed || res.writableEnded) return;
+    if (event.type === 'text') {
+      pushLiveText(event.delta);
+      return;
+    }
+    if (event.type === 'thinking') {
+      emitLiveThinking(event.delta);
+      return;
+    }
+    if (event.type === 'tool') {
+      const name = typeof event.name === 'string' && event.name ? event.name : 'tool';
+      const state = event.state ? ` (${event.state})` : '';
+      emitLiveThinking(`[OpenCode step: ${name}${state}]\n`);
+    }
+  };
+  const flushHeldText = () => {
+    if (!heldText) return;
+    let rest = heldText;
+    heldText = '';
+    // Never leak an unterminated tool tag as visible text.
+    const open = rest.indexOf(SERVE_TOOL_TAG);
+    if (open >= 0) rest = rest.slice(0, open);
+    if (rest) emitLiveText(rest);
+  };
+  const startSilenceProgress = () => {
+    if (!wantsStream || progressGraceMs <= 0) return;
+    progressGraceTimer = setTimeout(() => {
+      progressGraceTimer = null;
+      if (liveCommitted || signal?.aborted || res.destroyed || res.writableEnded) return;
+      // Open the message so Claude Code shows the model and elapsed time while
+      // the serve run is still silent. No fabricated thinking text: real
+      // reasoning, text and tool events stream in as the provider emits them.
+      ensureLiveSink();
+      liveSink.start?.(liveModel);
+    }, progressGraceMs);
+    if (typeof progressGraceTimer.unref === 'function') progressGraceTimer.unref();
+  };
+  // The native MCP tool bridge publishes Claude Code's own tool definitions to
+  // OpenCode. OpenCode Zen's free tier refuses such requests (a request with
+  // Claude-style tool names gets `FreeUsageLimitError`), so free models keep
+  // the prompt-tool channel instead; paid/key-backed routes get the bridge.
+  const bridgeForRoute = opts.toolBridge && !isFreeOpencodeModel(route.modelId) ? opts.toolBridge : null;
   const attemptServe = async () => {
     server = await opts.ensureServe();
-    return chatImpl({ server, providerID: route.provider, modelId: route.modelId, body, fetchImpl, log, signal });
+    return chatImpl({
+      server,
+      providerID: route.provider,
+      modelId: route.modelId,
+      body,
+      fetchImpl,
+      log,
+      signal,
+      ...(bridgeForRoute ? { toolBridge: bridgeForRoute } : {}),
+      ...(wantsStream ? { onProgress: handleServeProgress } : {}),
+    });
   };
   try {
+    startSilenceProgress();
     let answer;
     try {
       answer = await attemptServe();
     } catch (err) {
       // The client went away: never restart the serve bridge or retry for it.
       if (signal?.aborted) return { ok: false, downstreamAborted: true };
-      if (!isServeDeadError(err)) throw err;
+      // Once text has been streamed the SSE document is committed; a retry
+      // would duplicate it, so report the error through the committed path.
+      if (!isServeDeadError(err) || liveCommitted) throw err;
       log(
         `[openbridge] opencode serve bridge failed${describeServeFailure(server, err)}: ${err.message}; restarting local opencode serve once`,
       );
@@ -2690,6 +3193,8 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
     if (signal?.aborted) return { ok: false, downstreamAborted: true };
     const visibleText = stripThinkTags(answer && answer.text ? answer.text : '');
     const toolCalls = Array.isArray(answer?.toolCalls) ? answer.toolCalls : [];
+    const answerModelId = typeof answer?.modelId === 'string' && answer.modelId.trim() ? answer.modelId.trim() : '';
+    const actualModel = servedModelId(route.provider, answerModelId || route.modelId);
     const message = { role: 'assistant', content: visibleText };
     if (toolCalls.length) {
       message.content = visibleText || null;
@@ -2702,8 +3207,6 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
         },
       }));
     }
-    const answerModelId = typeof answer?.modelId === 'string' && answer.modelId.trim() ? answer.modelId.trim() : '';
-    const actualModel = servedModelId(route.provider, answerModelId || route.modelId);
     const synth = {
       id: `chatcmpl-serve-${Date.now()}`,
       model: actualModel,
@@ -2718,9 +3221,42 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
     };
     let sseMeta = null;
     if (wantsStream) {
-      keepalive?.stop();
-      if (!res.headersSent) res.writeHead(200, SSE_HDR);
-      sseMeta = bridgeNonStreamIntoSse(synth, actualModel, writeEvent, body);
+      clearProgressTimers();
+      if (liveCommitted) {
+        // Narration was streamed live; finish with any tool calls that were not
+        // already emitted when their <openbridge_tool_call> tag completed.
+        flushHeldText();
+        const pendingCalls = toolCalls.filter((call) => !consumeLiveTool(call));
+        if (pendingCalls.length) {
+          liveSink.handleDelta({
+            model: actualModel,
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  tool_calls: pendingCalls.map((call, index) => ({
+                    index,
+                    id: call?.id || `call_${index}`,
+                    type: 'function',
+                    function: {
+                      name: call?.name || 'unknown_tool',
+                      arguments: safeStringify(call?.input ?? {}),
+                    },
+                  })),
+                },
+                finish_reason: 'tool_calls',
+              },
+            ],
+          });
+        }
+        sseMeta = liveSink.finish();
+      } else {
+        // Nothing was streamed (or chatImpl produced no progress events):
+        // emit the whole answer as one SSE document.
+        keepalive?.stop();
+        if (!res.headersSent) res.writeHead(200, SSE_HDR);
+        sseMeta = bridgeNonStreamIntoSse(synth, actualModel, writeEvent, body);
+      }
       if (typeof writeEvent.drain === 'function') await writeEvent.drain();
       await endResponse(res);
     } else {
@@ -2732,6 +3268,7 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
     return { ok: true, usage: sseMeta?.usage, estimatedInput: true, estimatedOutput: true };
   } catch (err) {
     keepalive?.stop();
+    clearProgressTimers();
     if (signal?.aborted) return { ok: false, downstreamAborted: true };
     const cause = err && err.cause;
     const causeText = cause ? ` (cause ${[err.causeCode || cause.code, cause.message].filter(Boolean).join(': ')})` : '';
@@ -2745,7 +3282,14 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
     });
     const emitCommittedError = async (outcome) => {
       if (!res.headersSent) return outcome;
-      writeSseError(writeEvent, outcome.message, servedModelId(route.provider, route.modelId));
+      if (liveCommitted) {
+        // A message_start was already streamed: report the failure in place
+        // instead of opening a second message.
+        writeEvent('error', { type: 'error', error: { type: 'api_error', message: outcome.message } });
+        writeEvent('message_stop', { type: 'message_stop' });
+      } else {
+        writeSseError(writeEvent, outcome.message, servedModelId(route.provider, route.modelId));
+      }
       if (typeof writeEvent?.drain === 'function') await writeEvent.drain();
       await endResponse(res);
       return { ...outcome, headersSent: true };
@@ -2809,6 +3353,7 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
     });
   } finally {
     keepalive?.stop();
+    clearProgressTimers();
   }
 }
 
@@ -3035,7 +3580,7 @@ async function writeLaneResponse({ res, up, requestBody, requestedModel, writeEv
     res.writeHead(200, SSE_HDR);
     try {
       if (isSse && up.body) {
-        const bridged = await bridgeOpenaiStreamToAnthropic(up.body, writeEvent, log, { sanitizeThink, requireFinish: true, requestBody, signal, model: requestedModel });
+        const bridged = await bridgeOpenaiStreamToAnthropic(up.body, writeEvent, log, { sanitizeThink, requireFinish: true, requestBody, signal, model: requestedModel, liveTools: true });
         if (bridged.aborted) return { aborted: true, truncated: false };
         if (bridged.complete === false) return { truncated: true, nextIndex: bridged.nextIndex, usage: bridged.usage };
         await drain();
@@ -3673,6 +4218,15 @@ export function startProxy(opts) {
   };
   const injectedServe = typeof opts?.ensureServe === 'function' ? opts.ensureServe : null;
   const startServerImpl = typeof opts?.startOpencodeServerImpl === 'function' ? opts.startOpencodeServerImpl : startOpencodeServer;
+  // The MCP tool bridge only applies to a proxy-owned `opencode serve` child
+  // (its URL has to be in the child's config at spawn time). Injected servers
+  // keep the prompt-tag tool fallback.
+  const serveToolBridge =
+    injectedServe || opts?.serveToolBridge === false
+      ? null
+      : opts?.serveToolBridge && typeof opts.serveToolBridge.ensureStarted === 'function'
+        ? opts.serveToolBridge
+        : createServeToolBridge({ log });
   const closeServerQuietly = (server) => {
     if (!server || typeof server.close !== 'function' || server.exited) return;
     try {
@@ -3716,7 +4270,16 @@ export function startProxy(opts) {
       const controller = new AbortController();
       serveState.startingGeneration = generation;
       serveState.startingController = controller;
-      serveState.starting = startServerImpl({ binary: opts?.opencodeBinary, signal: controller.signal, log })
+      const bridgeReady = serveToolBridge
+        ? serveToolBridge.ensureStarted().catch((err) => {
+            log(`[openbridge] serve tool bridge failed to start: ${err?.message || err}`);
+            return '';
+          })
+        : Promise.resolve('');
+      serveState.starting = bridgeReady
+        .then((bridgeUrl) =>
+          startServerImpl({ binary: opts?.opencodeBinary, signal: controller.signal, log, ...(bridgeUrl ? { bridgeUrl } : {}) }),
+        )
         .then((server) => {
           // `proxy.close()` (or a newer invalidation) landed while the child was
           // starting: never cache or leak it, close it immediately.
@@ -3778,6 +4341,11 @@ export function startProxy(opts) {
       ]);
       clearTimeout(timer);
     }
+    try {
+      await serveToolBridge?.close?.();
+    } catch {
+      /* best effort */
+    }
   };
 
   const statsEnabled = opts?.recordStats !== false && (!process.env.NODE_TEST_CONTEXT || Boolean(opts?.stateEnv) || opts?.recordStats === true);
@@ -3808,9 +4376,12 @@ export function startProxy(opts) {
     opencodeBinary: opts?.opencodeBinary,
     ensureServe,
     invalidateServe: resetServe,
+    toolBridge: serveToolBridge,
     chatImpl: opts?.chatImpl,
     serveKeepaliveMs: opts?.serveKeepaliveMs,
     serveKeepaliveGraceMs: opts?.serveKeepaliveGraceMs,
+    serveProgressGraceMs: opts?.serveProgressGraceMs,
+    serveProgressUsageMs: opts?.serveProgressUsageMs,
     gatewayRetryDelayMs: opts?.gatewayRetryDelayMs,
     stateEnv: opts?.stateEnv,
     rememberModel: opts?.rememberModel,

@@ -59,6 +59,7 @@ import {
   extractResumeSessionId,
   findClaudeExecutable,
   hasResumeFlag,
+  missingContextWindowNote,
   readClaudeUserModel,
   runClaude,
   withInitialModel,
@@ -1098,6 +1099,8 @@ async function main() {
   note(`providers: ${[...registry.keys()].join(', ')}`);
   note(`default route: ${servedDefault}`);
   note(`haiku/background route: ${servedHaiku}`);
+  const contextNote = missingContextWindowNote(servedDefault, upstream?.contextTokens);
+  if (contextNote) note(`[openbridge] ${contextNote}`);
   const breakdown = [...providerCounts.entries()]
     .sort((a, b) => a[0].localeCompare(b[0]))
     .map(([provider, count]) => `${provider}:${count}`)

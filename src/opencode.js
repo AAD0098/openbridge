@@ -20,6 +20,7 @@ import {
 import { homedir as osHomedir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { resolveExecutablePath, spawnSafe, spawnSyncSafe } from './spawn.js';
+import { SERVE_BRIDGE_AGENT, SERVE_BRIDGE_SERVER_NAME, mergeServeBridgeConfigContent } from './serve-tool-bridge.js';
 import { VERSION as PACKAGE_VERSION } from './version.js';
 
 export const VERSION = PACKAGE_VERSION;
@@ -2372,17 +2373,27 @@ export function modelContextLimit(models, provider, modelId) {
   const targetProvider = String(provider || '').trim();
   const targetModel = String(modelId || '').trim().replace(/^claude-code\//, '').replace(/\[[^\]]*\]$/, '');
   if (!targetProvider || !targetModel) return null;
+  // Another provider's catalog can carry the same model id with real limits
+  // (e.g. console-freepi/<model> when only opencode/<model> is in models.json).
+  const crossProvider = [];
   for (const m of models || []) {
-    if (!m || m.provider !== targetProvider) continue;
+    if (!m) continue;
     const rawId = String(m.modelId || m.id || '');
     const normalized = rawId.replace(/^claude-code\//, '');
+    const own = String(m.provider || '').trim();
     const collapsed = normalized.startsWith(`${targetProvider}/`) ? normalized.slice(targetProvider.length + 1) : normalized;
-    if (normalized !== targetModel && collapsed !== targetModel) continue;
+    const bare = own && normalized.startsWith(`${own}/`) ? normalized.slice(own.length + 1) : normalized;
+    if (normalized !== targetModel && collapsed !== targetModel && bare !== targetModel) continue;
     const raw = m.context ?? m.context_window ?? m.max_input_tokens ?? m.limit?.context;
     const n = Number(raw);
-    return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+    const limit = Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+    if (m.provider === targetProvider) {
+      if (limit) return limit;
+      continue;
+    }
+    if (limit) crossProvider.push(limit);
   }
-  return null;
+  return crossProvider.length ? crossProvider[0] : null;
 }
 
 function providerRank(pid) {
@@ -2747,7 +2758,7 @@ const SERVER_STDERR_TAIL_MAX = 4096;
  * tail for failure diagnostics. The returned object exposes `pid`, `exited`,
  * `exitCode`, `exitSignal`, `stderrTail`, `close()` and `onExit(fn)`.
  */
-export function startOpencodeServer({ binary, env = process.env, platform = process.platform, spawnImpl = null, timeoutMs = 30000, signal = null, log = () => {} } = {}) {
+export function startOpencodeServer({ binary, env = process.env, platform = process.platform, spawnImpl = null, timeoutMs = 30000, signal = null, log = () => {}, bridgeUrl = '', bridgeExtraConfig = null } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new OpenBridgeError('opencode serve startup aborted', { code: 'SERVER_ABORTED' }));
@@ -2757,14 +2768,28 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
       reject(new OpenBridgeError('The opencode binary is required for the local server fallback.', { code: 'NO_OPENCODE_BINARY' }));
       return;
     }
+    // Register the local MCP tool bridge (and its restricted agent) in the
+    // serve child's config so OpenCode can expose Claude Code's tools to the
+    // model natively. The user's own OPENCODE_CONFIG_CONTENT is merged, never
+    // replaced; when it cannot be parsed the bridge is skipped and the
+    // prompt-tag tool fallback still applies.
+    let childEnv = env;
+    if (bridgeUrl) {
+      const merged = mergeServeBridgeConfigContent(env?.OPENCODE_CONFIG_CONTENT, bridgeUrl, bridgeExtraConfig);
+      if (merged.ok) {
+        childEnv = { ...env, OPENCODE_CONFIG_CONTENT: merged.content };
+      } else {
+        log(`[openbridge] serve tool bridge disabled: ${merged.reason}`);
+      }
+    }
     const exe = resolveExecutablePath(binary, platform);
     let child;
     try {
       child = spawnSafe(
         exe,
         ['serve', '--hostname', '127.0.0.1', '--port', '0', '--print-logs'],
-        { env, windowsHide: true, detached: platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] },
-        { platform, env, ...(spawnImpl ? { spawnImpl } : {}) },
+        { env: childEnv, windowsHide: true, detached: platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] },
+        { platform, env: childEnv, ...(spawnImpl ? { spawnImpl } : {}) },
       );
     } catch (err) {
       reject(new OpenBridgeError(`Could not start \`opencode serve\`: ${err.message}`, { code: 'SERVER_SPAWN_FAILED' }));
@@ -3091,6 +3116,7 @@ function serveToolSection(tools, toolChoice, maxChars) {
     'You can call the Claude Code tools listed below. To call a tool, end your reply with one tag per call using exactly this format:',
     `${SERVE_TOOL_CALL_OPEN}{"name":"TOOL_NAME","input":{...}}${SERVE_TOOL_CALL_CLOSE}`,
     'The client executes the tool and sends the result back in the next user turn. Do not invent tool results, do not execute shell commands yourself, and do not call OpenCode built-in tools.',
+    'When a tool is needed, emit the tag(s) immediately — at most one short line of narration before them — and end your reply there; do not write the final answer or a long plan before calling the tool.',
     choiceNote,
     'Available tools (JSON):',
   ]
@@ -3124,9 +3150,90 @@ function serveToolResultText(content) {
   return '';
 }
 
+const INLINE_SYSTEM_MESSAGE_ROLES = new Set(['system', 'developer', 'context']);
+
+function inlineMessageText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((b) => b && (b.type === 'text' || b.type === 'input_text') && typeof b.text === 'string')
+    .map((b) => b.text)
+    .join('\n');
+}
+
+/**
+ * Claude Code sends mid-conversation reminders as `role: "system"` entries in
+ * `messages[]` (today's date, invoked skills, auto-mode notes). The serve-lane
+ * prompt is plain text, so a trailing system notice would otherwise become the
+ * last `User:` block and models would answer the notice instead of the user's
+ * message (observed: the user's "2" was ignored because the trailing skills
+ * notice came last). Fold each system entry into the nearest user turn as a
+ * `<system-reminder>` prefix, keeping the user's own text at the end.
+ */
+function foldInlineSystemMessagesForServe(messages) {
+  const list = Array.isArray(messages) ? messages.map((m) => (m && typeof m === 'object' ? m : null)) : [];
+  const notes = new Map();
+  const consumed = new Set();
+  const roleOf = (m) => String(m?.role || '').toLowerCase();
+  const isUserAt = (i) => Boolean(list[i]) && roleOf(list[i]) === 'user';
+  let seenConversationTurn = false; // any user/assistant entry seen so far
+  for (let i = 0; i < list.length; i += 1) {
+    const m = list[i];
+    if (!m) continue;
+    const role = roleOf(m);
+    if (role === 'user' || role === 'assistant') seenConversationTurn = true;
+    if (!INLINE_SYSTEM_MESSAGE_ROLES.has(role)) continue;
+    // Leading system entries stay as their own System block.
+    if (!seenConversationTurn) continue;
+    const text = inlineMessageText(m.content).trim();
+    consumed.add(i);
+    if (!text) continue;
+    let target = -1;
+    for (let j = i - 1; j >= 0; j -= 1) {
+      const prev = list[j];
+      if (!prev) continue;
+      if (roleOf(prev) === 'assistant') break;
+      if (isUserAt(j)) { target = j; break; }
+    }
+    if (target === -1) {
+      for (let j = i + 1; j < list.length; j += 1) {
+        if (isUserAt(j)) { target = j; break; }
+      }
+    }
+    if (target === -1) {
+      for (let j = i - 1; j >= 0; j -= 1) {
+        if (isUserAt(j)) { target = j; break; }
+      }
+    }
+    if (target === -1) {
+      consumed.delete(i);
+      continue;
+    }
+    const arr = notes.get(target) || [];
+    arr.push(text);
+    notes.set(target, arr);
+  }
+  const out = [];
+  list.forEach((m, i) => {
+    if (!m || consumed.has(i)) return;
+    let msg = m;
+    const extra = notes.get(i);
+    if (extra && extra.length) {
+      const reminder = extra.map((t) => `<system-reminder>\n${t}\n</system-reminder>`).join('\n\n');
+      const content = msg.content;
+      if (typeof content === 'string') msg = { ...msg, content: content ? `${reminder}\n\n${content}` : reminder };
+      else if (Array.isArray(content)) msg = { ...msg, content: [{ type: 'text', text: reminder }, ...content] };
+      else msg = { ...msg, content: reminder };
+    }
+    out.push(msg);
+  });
+  return out;
+}
+
 /** Serialize one Anthropic message into one transcript entry. */
 function serveTranscriptEntry(msg) {
-  const role = msg?.role === 'assistant' ? 'assistant' : 'user';
+  const rawRole = String(msg?.role || 'user').toLowerCase();
+  const role = rawRole === 'assistant' ? 'assistant' : rawRole === 'user' ? 'user' : 'system';
   const parts = [];
   const addText = (raw) => {
     const text = role === 'user' ? stripClaudeControlBlocks(raw) : String(raw || '').trim();
@@ -3160,7 +3267,7 @@ function serveTranscriptEntry(msg) {
     }
   }
   if (!parts.length) return '';
-  const label = role === 'assistant' ? 'Assistant' : 'User';
+  const label = role === 'assistant' ? 'Assistant' : role === 'system' ? 'System' : 'User';
   return `${label}:\n${parts.join('\n')}`;
 }
 
@@ -3213,7 +3320,7 @@ function fitServePrompt(header, entries, maxChars) {
  */
 export function anthropicPromptText(body, options = {}) {
   const maxChars = servePromptMaxChars(options);
-  const messages = Array.isArray(body?.messages) ? body.messages : [];
+  const messages = foldInlineSystemMessagesForServe(Array.isArray(body?.messages) ? body.messages : []);
   const systemText = anthropicSystemText(body?.system);
   const tools = serveEnabledTools(body);
   const entries = messages.map(serveTranscriptEntry).filter(Boolean);
@@ -3258,6 +3365,37 @@ export function parseServeToolCalls(text, tools = []) {
   if (!allowed.size || !raw.includes(SERVE_TOOL_CALL_OPEN)) {
     return { text: raw.trim(), toolCalls: [] };
   }
+  // Exact match first, then a case/prefix-only match ("bash" or
+  // "openbridge_Bash" for the declared "Bash") so a near-miss name from a
+  // weaker model still maps to a declared tool and never to an undeclared one.
+  const allowedByLower = new Map();
+  for (const name of allowed) allowedByLower.set(name.toLowerCase(), name);
+  const resolveAllowed = (name) => {
+    if (!name) return null;
+    if (allowed.has(name)) return name;
+    const lower = name.toLowerCase();
+    if (allowedByLower.has(lower)) return allowedByLower.get(lower);
+    const stripped = lower.replace(/^openbridge[_:-]/, '');
+    return allowedByLower.get(stripped) || null;
+  };
+  const parsePayload = (text) => {
+    const attempts = [text];
+    const first = text.indexOf('{');
+    const last = text.lastIndexOf('}');
+    if (first >= 0 && last > first) {
+      const slice = text.slice(first, last + 1);
+      attempts.push(slice, slice.replace(/,\s*([}\]])/g, '$1'));
+    }
+    for (const attempt of attempts) {
+      try {
+        const parsed = JSON.parse(attempt);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+      } catch {
+        /* try the next salvage */
+      }
+    }
+    return null;
+  };
   const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const re = new RegExp(`${escapeRe(SERVE_TOOL_CALL_OPEN)}([\\s\\S]*?)${escapeRe(SERVE_TOOL_CALL_CLOSE)}`, 'g');
   const matches = [...raw.matchAll(re)];
@@ -3266,25 +3404,18 @@ export function parseServeToolCalls(text, tools = []) {
   for (const match of matches) {
     let payload = String(match[1] || '').trim();
     payload = payload.replace(/^\s*```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '');
-    let parsed;
-    try {
-      parsed = JSON.parse(payload);
-    } catch {
-      continue;
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+    const parsed = parsePayload(payload);
+    if (!parsed) continue;
     const name = typeof parsed.name === 'string' ? parsed.name.trim() : '';
-    if (!name || !allowed.has(name)) continue;
-    let input = parsed.input ?? parsed.arguments ?? {};
+    const resolvedName = resolveAllowed(name);
+    if (!resolvedName) continue;
+    let input = parsed.input ?? parsed.arguments ?? parsed.parameters ?? {};
     if (typeof input === 'string') {
-      try {
-        input = JSON.parse(input);
-      } catch {
-        input = {};
-      }
+      const parsedInput = parsePayload(input);
+      input = parsedInput || {};
     }
     if (!input || typeof input !== 'object' || Array.isArray(input)) input = {};
-    toolCalls.push({ id: `toolu_${randomUUID().replace(/-/g, '').slice(0, 24)}`, name, input });
+    toolCalls.push({ id: `toolu_${randomUUID().replace(/-/g, '').slice(0, 24)}`, name: resolvedName, input });
   }
   if (!toolCalls.length) return { text: raw.trim(), toolCalls: [] };
   const visible = raw.replace(re, '').trim();
@@ -3560,6 +3691,9 @@ export async function serveChat({
   deleteTimeoutMs = 5000,
   signal = null,
   log = () => {},
+  onText = null,
+  onProgress = null,
+  toolBridge = null,
 } = {}) {
   if (!server || !server.url) throw new OpenBridgeError('opencode serve is not running', { code: 'SERVER_UNAVAILABLE' });
   const headers = serveHeaders(server.password);
@@ -3663,6 +3797,9 @@ export async function serveChat({
     return fallback;
   };
 
+  let bridgeAgentUnavailable = false;
+  const MAX_BRIDGE_PERMISSION_REJECTS = 6;
+  let bridgePermissionRejects = 0;
   let lastPermissionIssue = null;
 
   /**
@@ -3763,14 +3900,65 @@ export async function serveChat({
 
   let sessionId = null;
   let cleanupTimeoutMs = deleteTimeoutMs;
+  // Structured tool bridge: when the serve child was started with the bridge
+  // MCP server configured, use the restricted bridge agent (only the bridge
+  // tools are permitted; built-in OpenCode tools are denied). If the server
+  // does not know that agent (older/different serve instance), fall back to a
+  // plain session and keep the prompt-tag tool fallback.
+  const clientTools = Array.isArray(body?.tools) ? body.tools : [];
+  const useBridge = Boolean(toolBridge && clientTools.length);
+  let detachBridge = null;
+  let bridgeCalls = [];
+  let bridgeSettleResolve = null;
+  let bridgeSettleTimer = null;
+  const BRIDGE_CALL_SETTLE_MS = 120;
+  const settleBridgeCalls = () => {
+    if (bridgeSettleTimer) {
+      clearTimeout(bridgeSettleTimer);
+      bridgeSettleTimer = null;
+    }
+    if (bridgeSettleResolve) {
+      const resolve = bridgeSettleResolve;
+      bridgeSettleResolve = null;
+      resolve();
+    }
+  };
+  const bridgeSettled = new Promise((resolve) => {
+    bridgeSettleResolve = resolve;
+  });
+  const onBridgeToolCall = (call) => {
+    if (!call) return;
+    if (signal?.aborted) return;
+    bridgeCalls.push(call);
+    // Give a parallel tool burst a short window to arrive before ending the
+    // OpenCode run for this turn.
+    if (bridgeSettleTimer) clearTimeout(bridgeSettleTimer);
+    bridgeSettleTimer = setTimeout(() => {
+      bridgeSettleTimer = null;
+      settleBridgeCalls();
+    }, BRIDGE_CALL_SETTLE_MS);
+    if (typeof bridgeSettleTimer.unref === 'function') bridgeSettleTimer.unref();
+  };
   try {
     checkCancelled();
     // Plain session creation only: deny-all permission rules make the
     // OpenCode gateway refuse free-tier runs with a false 429 FreeUsageLimit.
     const sessionTitle = `openbridge:${randomUUID()}`;
     let created;
+    const createSession = (extra = {}) =>
+      call('POST', '/api/session', { title: sessionTitle, ...extra });
     try {
-      created = await call('POST', '/api/session', { title: sessionTitle });
+      created = await createSession(useBridge ? { agent: SERVE_BRIDGE_AGENT } : {});
+      if (useBridge && !created.ok) {
+        const rejectedAgent = /agent/i.test(String(created.text || '')) || [400, 404, 422].includes(created.status);
+        if (rejectedAgent) {
+          log(
+            `[openbridge] opencode serve rejected the ${SERVE_BRIDGE_AGENT} bridge agent (HTTP ${created.status}); using prompt tool fallback`,
+          );
+          created = await createSession();
+          bridgeAgentUnavailable = true;
+        }
+      }
     } catch (err) {
       if (!preConnectCodes.has(err?.causeCode || err?.cause?.code)) sessionId = await reconcileCreatedSession(sessionTitle);
       throw err;
@@ -3783,6 +3971,9 @@ export async function serveChat({
         code: 'SESSION_CREATE_FAILED',
         hint: detailText.slice(0, 200),
       });
+    }
+    if (useBridge && !bridgeAgentUnavailable) {
+      detachBridge = toolBridge.registerSession(sessionId, { tools: clientTools, onToolCall: onBridgeToolCall });
     }
 
     checkCancelled();
@@ -3820,10 +4011,145 @@ export async function serveChat({
     let lastText = '';
     let stableCompleteKey = null;
     let consecutivePollFailures = 0;
+
+    // Live progress: `opencode serve` appends text to the assistant message
+    // while the run streams, and each poll exposes it. Track the newest
+    // assistant message's raw text and forward only the newly written suffix
+    // through onText, so a caller can emit live SSE deltas (and a running
+    // token estimate) before the terminal `idle` item exists.
+    const rawAssistantText = (item) =>
+      serveMessageParts(item)
+        .filter((part) => part && part.type === 'text' && typeof part.text === 'string')
+        .map((part) => part.text)
+        .join('');
+    // Reasoning/thinking parts are progress too: a model can spend minutes
+    // inside `opencode serve` without appending visible text.
+    const rawAssistantReasoning = (item) =>
+      serveMessageParts(item)
+        .filter((part) => part && (part.type === 'reasoning' || part.type === 'thinking'))
+        .map((part) => (typeof part.text === 'string' ? part.text : typeof part.reasoning === 'string' ? part.reasoning : ''))
+        .join('');
+    const serveToolPartInfo = (part, index) => {
+      if (!servePartIsTool(part)) return null;
+      const stateObj = part.state && typeof part.state === 'object' ? part.state : null;
+      const state =
+        typeof part.state === 'string'
+          ? part.state
+          : (stateObj && (stateObj.status || stateObj.state)) || part.status || '';
+      const rawName = part.tool || part.toolName || part.name || 'tool';
+      const name = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : 'tool';
+      const id =
+        part.id || part.callID || part.toolCallId || part.callId || `part:${index}:${name}`;
+      const input = (stateObj && (stateObj.input ?? stateObj.args)) ?? part.input ?? part.args ?? null;
+      return { id: String(id), name, state: String(state || ''), input };
+    };
+    let streamKey = null;
+    let textEmitted = 0;
+    let reasoningEmitted = 0;
+    const emittedToolParts = new Set();
+    const notify = (event) => {
+      if (typeof onProgress !== 'function') return;
+      try {
+        onProgress(event);
+      } catch (err) {
+        log(`[openbridge] opencode serve progress callback failed: ${err.message}`);
+      }
+    };
+    const emitProgress = (ordered) => {
+      if (typeof onText !== 'function' && typeof onProgress !== 'function') return;
+      const assistants = ordered.filter((item) => serveMessageKind(item) === 'assistant');
+      if (!assistants.length) return;
+      const newest = assistants[assistants.length - 1];
+      const key = newest.id || newest.info?.id || `assistant:${assistants.length}`;
+      if (key !== streamKey) {
+        streamKey = key;
+        textEmitted = 0;
+        reasoningEmitted = 0;
+        emittedToolParts.clear();
+      }
+      // 1) reasoning/thinking first, so a thinking turn never looks silent.
+      const reasoning = rawAssistantReasoning(newest);
+      if (reasoning.length > reasoningEmitted) {
+        const delta = reasoning.slice(reasoningEmitted);
+        reasoningEmitted = reasoning.length;
+        notify({ type: 'thinking', delta });
+      }
+      // 2) internal tool steps (opencode built-in tools), deduplicated per state.
+      // Bridge MCP calls (`openbridge_*`) are delivered as real tool_use
+      // blocks through the tool bridge, not as thinking lines.
+      serveMessageParts(newest).forEach((part, index) => {
+        const info = serveToolPartInfo(part, index);
+        if (!info) return;
+        if (info.name.startsWith(`${SERVE_BRIDGE_SERVER_NAME}_`)) return;
+        const partKey = `${info.id}:${info.state}`;
+        if (emittedToolParts.has(partKey)) return;
+        emittedToolParts.add(partKey);
+        notify({ type: 'tool', name: info.name, state: info.state, input: info.input });
+      });
+      // 3) visible text.
+      const text = rawAssistantText(newest);
+      if (text.length > textEmitted) {
+        const delta = text.slice(textEmitted);
+        textEmitted = text.length;
+        notify({ type: 'text', delta });
+        if (typeof onText === 'function') {
+          try {
+            onText(delta);
+          } catch (err) {
+            log(`[openbridge] opencode serve progress callback failed: ${err.message}`);
+          }
+        }
+      }
+    };
+    // A long run that ends with a plain text answer and no
+    // <openbridge_tool_call> blocks is worth a log line: it explains a long
+    // quiet turn that never reached Claude Code's tool loop.
+    const SERVE_LONG_TEXT_ONLY_MS = 30000;
+    const finalAnswer = (payload) => {
+      const elapsed = Date.now() - pollStartedAt;
+      if (!payload?.toolCalls?.length && elapsed >= SERVE_LONG_TEXT_ONLY_MS) {
+        log(
+          `[openbridge] opencode serve ${modelId} finished after ${Math.round(elapsed / 1000)}s with a text-only reply and no <openbridge_tool_call> tool calls`,
+        );
+      }
+      return payload;
+    };
     while (Date.now() < deadline) {
       checkCancelled();
-      await waitPoll(pollMs);
+      await Promise.race([waitPoll(pollMs), bridgeSettled]);
       checkCancelled();
+      // A tool call arrived over the MCP bridge: end this OpenCode run now and
+      // hand the call(s) to Claude Code for approval and execution.
+      if (bridgeCalls.length) {
+        const bridgedCalls = bridgeCalls;
+        bridgeCalls = [];
+        let narration = lastText;
+        try {
+          const listedNow = await call(
+            'GET',
+            `/api/session/${sessionId}/message?order=asc&limit=100`,
+            undefined,
+            Math.min(Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0 ? requestTimeoutMs : 5000, 5000),
+          );
+          const itemsNow = Array.isArray(listedNow.json?.data)
+            ? listedNow.json.data
+            : Array.isArray(listedNow.json)
+              ? listedNow.json
+              : [];
+          if (itemsNow.length) {
+            const orderedNow = orderServeMessages(itemsNow);
+            narration = latestAssistantText(orderedNow) ?? narration;
+            const reportedModel = modelIdFrom(orderedNow, modelId);
+            if (reportedModel) modelId = reportedModel;
+          }
+        } catch (err) {
+          if (err && err.code === 'SERVE_CANCELLED') throw err;
+        }
+        const served = parseServeToolCalls(narration || '', allowedTools);
+        const seenIds = new Set(bridgedCalls.map((c) => c.id));
+        const mergedCalls = [...bridgedCalls, ...served.toolCalls.filter((c) => !seenIds.has(c.id))];
+        return finalAnswer({ text: served.text, modelId, sessionId, toolCalls: mergedCalls });
+      }
 
       // v2.6.0 supports explicit ordering/limit pagination on /message.
       let listed;
@@ -3865,6 +4191,7 @@ export async function serveChat({
       // default), so chronological order is rebuilt from timestamps and every
       // decision below reads the normalized list.
       const ordered = orderServeMessages(items);
+      emitProgress(ordered);
       const textOut = latestAssistantText(ordered);
       if (textOut) lastText = textOut;
 
@@ -3873,6 +4200,17 @@ export async function serveChat({
       const pending = await pendingPermission(sessionId);
       if (pending) {
         await replyPermission(sessionId, pending);
+        // With the structured tool bridge active, a built-in OpenCode tool
+        // (or another MCP server's tool) only reaches a permission prompt;
+        // rejecting it is not fatal — the model gets a denied result and can
+        // continue with the OpenBridge bridge tools that Claude Code runs.
+        if (useBridge && !bridgeAgentUnavailable && bridgePermissionRejects < MAX_BRIDGE_PERMISSION_REJECTS) {
+          bridgePermissionRejects += 1;
+          log(
+            `[openbridge] rejected internal OpenCode tool request (${pending.label}); only Claude Code client tools run in this session`,
+          );
+          continue;
+        }
         throw new OpenBridgeError(
           `opencode serve requested tool permission (${pending.label}) and the bridge auto-rejected it`,
           {
@@ -3922,7 +4260,7 @@ export async function serveChat({
         // deadline on a genuinely empty answer.
         const served = parseServeToolCalls(textOut || '', allowedTools);
         if (served.toolCalls.length) {
-          return { text: served.text, modelId: modelIdFrom(ordered, modelId), sessionId, toolCalls: served.toolCalls };
+          return finalAnswer({ text: served.text, modelId: modelIdFrom(ordered, modelId), sessionId, toolCalls: served.toolCalls });
         }
         if (textOut === null || textOut === '') {
           throw new OpenBridgeError('opencode serve finished the run without any assistant text', {
@@ -3930,7 +4268,7 @@ export async function serveChat({
             hint: 'the model returned no visible text (it may have attempted a tool call the bridge cannot complete)',
           });
         }
-        return { text: textOut, modelId: modelIdFrom(ordered, modelId), sessionId };
+        return finalAnswer({ text: textOut, modelId: modelIdFrom(ordered, modelId), sessionId });
       }
 
       // Legacy/compat path: no `idle` item, so the newest assistant message's
@@ -3949,9 +4287,9 @@ export async function serveChat({
           }
           const served = parseServeToolCalls(finalText, allowedTools);
           if (served.toolCalls.length) {
-            return { text: served.text, modelId: modelIdFrom(ordered, modelId), sessionId, toolCalls: served.toolCalls };
+            return finalAnswer({ text: served.text, modelId: modelIdFrom(ordered, modelId), sessionId, toolCalls: served.toolCalls });
           }
-          return { text: finalText, modelId: modelIdFrom(ordered, modelId), sessionId };
+          return finalAnswer({ text: finalText, modelId: modelIdFrom(ordered, modelId), sessionId });
         }
         // Empty completion without a terminal idle is ambiguous; deliberately
         // do not throw SERVE_EMPTY_ANSWER here (only a terminal idle proves
@@ -3968,6 +4306,8 @@ export async function serveChat({
       hint: lastText ? `last partial message: ${lastText.slice(0, 120)}` : undefined,
     });
   } finally {
+    if (bridgeSettleTimer) clearTimeout(bridgeSettleTimer);
+    settleBridgeCalls?.();
     // Bounded, awaited cleanup only once the run has ended: terminal idle
     // (answers/empty/run-failure), an explicit error, timeout, or caller
     // cancellation. An intermediate tool step never throws a false empty
@@ -3978,6 +4318,11 @@ export async function serveChat({
       } catch (err) {
         log(`[openbridge] opencode serve session cleanup failed: ${err.message}`);
       }
+    }
+    try {
+      detachBridge?.();
+    } catch {
+      /* best effort */
     }
   }
 }

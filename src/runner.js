@@ -397,6 +397,20 @@ export function createClaudeSettingsGuard({
  * would override the user's /model choice every time a session is resumed.
  * It is only pinned when the user passed openbridge -m/--model explicitly.
  */
+/**
+ * Diagnostic note when the launch model has no context-window metadata in the
+ * OpenCode catalog. The Claude Code child then has no
+ * `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, so Claude Code falls back to its own
+ * default window for an unrecognized model id. Returning the note (instead of
+ * staying silent) makes that fallback visible at launch.
+ */
+export function missingContextWindowNote(model, contextTokens) {
+  const ctx = Number(contextTokens);
+  if (Number.isFinite(ctx) && ctx > 0) return null;
+  const label = String(model || 'the selected model').trim() || 'the selected model';
+  return `no context-window metadata for ${label} in the OpenCode catalog; Claude Code keeps its default context window for this model id (set CLAUDE_CODE_MAX_CONTEXT_TOKENS to override)`;
+}
+
 export function buildClaudeEnv({
   env = process.env,
   port,

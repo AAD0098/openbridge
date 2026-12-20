@@ -347,8 +347,42 @@ a provider hiccup can never inject a partial sentence into the TUI. All
 OpenCode-managed providers route through the local `opencode serve` session API;
 third-party providers use their own credentials and wire protocol directly.
 Genuine free-tier quota refusals return a clear reset time and retry advice
-instead of a misleading 429. Streamed tool arguments are buffered and repaired
-before Claude Code's tool loop sees them.
+instead of a misleading 429. Streamed tool arguments are repaired before Claude
+Code's tool loop sees them.
+
+### Structured tool bridge for `opencode serve` models
+
+`opencode serve` accepts a text prompt per session, but OpenCode exposes MCP
+servers to its agent as native tools. OpenBridge therefore runs a small
+in-process MCP server and registers it in the serve child's
+`OPENCODE_CONFIG_CONTENT` (merged over your existing value, never replacing it)
+as `mcp.servers.openbridge`, together with a hidden `openbridge` agent whose
+permission rules disable Code Mode (`execute`) so MCP tools are listed directly,
+and allow only `openbridge_*` bridge tools. Built-in OpenCode tools stay at the
+default `ask` permission (kept in the model request because OpenCode's free Zen
+tier refuses tool lists that omit them); every internal permission prompt is
+auto-rejected and the run continues, so no OpenCode built-in tool or other MCP
+server tool ever runs here — only Claude Code executes tools. The Claude Code request's own `tools` are published
+through that MCP server; when the OpenCode model calls one, OpenBridge ends the
+OpenCode run and returns a normal Anthropic `tool_use` block (`stop_reason:
+tool_use`). Claude Code keeps permission prompts and tool execution, and the
+following request continues with the `tool_result` folded into the new session's
+prompt. Nothing is executed inside OpenCode twice, and an undeclared tool is
+refused.
+
+OpenCode Zen's free tier refuses requests that carry Claude-style tool
+definitions (it answers `FreeUsageLimitError`, `utm_source=gateway`), so free
+`opencode` models keep the prompt-tool channel instead of the native bridge;
+non-free and key-backed routes use the bridge. When the serve instance or model
+does not use the bridge (free tier, older serve builds, injected servers, or a
+model that only writes markup), the prompt-based `<openbridge_tool_call>`
+channel remains: complete tags are parsed live and emitted as `tool_use`, and
+near-miss tool names or slightly malformed JSON are salvaged. Live progress for every serve model includes
+`message_start` before the first token (so Claude Code shows the model and
+elapsed time), real reasoning `thinking_delta` blocks, streamed text, and
+periodic `message_delta` usage updates carrying the running `output_tokens`
+count; no synthetic reasoning, tool activity, or token counts are invented
+while the provider is silent.
 
 More detail, including the session state machine and truncation recovery:
 [docs/architecture.md](docs/architecture.md).
@@ -386,7 +420,48 @@ More detail, including the session state machine and truncation recovery:
 ## Local API
 
 - **`GET /v1/models`** returns the Anthropic-shaped model catalog (`data`, `has_more`, `first_id`, `last_id`, `next_cursor`). It accepts `limit` (integer `1`–`1000`, default `1000`), `after_id` and `before_id` cursors (mutually exclusive), `search`/`q`/`query` substring matching, `provider`, `free=true|false`, `favorite=true|false`, `lifecycle=active|deprecated|retired`, and `capability=chat|text`. Each model includes `is_favorite` (boolean). Invalid values return `400 invalid_request_error`; unknown cursors also return `400`. `next_cursor` is the id to pass as `after_id` (or `before_id` when paging backwards) for the next page. Model metadata has no reliable creation timestamp, so `created_at` is omitted unless a provider supplies one; OpenBridge does not fabricate a constant date. When normalized served ids collide, OpenBridge keeps the explicit/default or canonical raw route, drops the shadowed duplicate, and warns.
-- **Anthropic-native passthrough** preserves safe upstream response metadata (`request-id`, `x-request-id`, `retry-after`, `anthropic-ratelimit-*`, `x-ratelimit-*`, and equivalents) while stripping hop-by-hop headers. Transparent OpenAI translation preserves Anthropic-style `msg_` ids without double-prefixing.
+- **Anthropic-native passthrough** preserves safe upstream response metadata (`request-id`, `x-request-id`, `retry-after`, `anthropic-ratelimit-*`, `x-ratelimit-*`, and equivalents) while stripping hop-by-hop headers. It forwards the client's `anthropic-*` and `x-claude-code-*` request headers (beta capabilities, compaction markers, `safeguards`) and the request body fields unchanged; credential headers stay OpenBridge's own. Transparent OpenAI translation preserves Anthropic-style `msg_` ids without double-prefixing.
+
+## Claude Code gateway protocol: Auto Mode and context windows
+
+- **Auto Mode server-side safety check** — Claude Code's auto mode sends the
+  action review to the Anthropic API (`safeguards` body field paired with the
+  `dangerous-tool-use-…` beta header; results come back in `safeguard_results`).
+  That check lives on the Anthropic API only. It works through OpenBridge when
+  the session runs on a **Claude model through an Anthropic-format upstream**
+  (the `anthropic` provider with a real key): the native relay forwards the
+  `anthropic-*` / `x-claude-code-*` headers and the body unchanged and returns
+  the response untouched. `opencode` and third-party OpenAI-compatible backends
+  cannot run Anthropic's server-side classifier, and OpenBridge never fakes
+  `safeguard_results`; Claude Code reports "Auto mode can't check actions in
+  this session" and asks for approval on each action that needs the check. Use
+  another permission mode (`shift+tab`, `--permission-mode acceptEdits`, or
+  `--allowedTools`) for unattended runs on those models. On the OpenAI
+  translation lanes a `safeguards` body field and the
+  `dangerous-tool-use-…` beta header are ignored cleanly (never a 400), and the
+  native relay streams the upstream response's `safeguard_results` and
+  `tool_use` ids through byte-for-byte.
+- **Context window** — for a model id Claude Code does not recognize,
+  `openbridge claude` sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` from the OpenCode
+  catalog's context limit (falling back to the same model id under another
+  provider, e.g. `console-freepi/<model>` → `opencode/<model>`). When the
+  catalog has no context metadata for the launch model, OpenBridge logs
+  `no context-window metadata for <model>` and leaves Claude Code's default
+  window in place; set `CLAUDE_CODE_MAX_CONTEXT_TOKENS=<tokens>` yourself if you
+  know the real window. A mid-session `/model` switch keeps the launch window.
+- **Mid-conversation system notes** — Claude Code sends some reminders as
+  `role: "system"` entries inside `messages[]`. On the OpenAI-compatible and
+  `opencode serve` lanes OpenBridge folds those entries into the nearest user
+  turn as `<system-reminder>` text so the user's own message stays last; the
+  Anthropic-native relay passes them through unchanged.
+- **Provider capability matrix** (all providers): live text, live progress,
+  running token count, tool-call continuation, DSML/thinking-tag stripping,
+  cancellation cleanup. Anthropic-format Claude upstreams also get Auto Mode
+  server-side review and native streaming. `opencode serve` models get the
+  structured MCP tool bridge when the installed OpenCode supports V2
+  `mcp.servers` + custom agents (verified on opencode 2.6.5), otherwise the
+  prompt tool fallback. Reasoning (`thinking_delta`) appears where the provider
+  streams reasoning.
 
 ## Design constraints
 
