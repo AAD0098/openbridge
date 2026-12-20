@@ -17,12 +17,8 @@ upgrade it, and remove it cleanly. All of them need the same prerequisites:
 
 ## Method 1 — `npx` via GitHub (no installation)
 
-OpenBridge releases are published to the npm registry from the release
-workflow with provenance using staged publishing (human 2FA approval) or OIDC
-trusted publishing. To run the latest GitHub version directly, or if an npm
-release is not yet available, use the `github:` spec.
-A bare `npx openbridge` / `npm install -g openbridge` requires a published npm
-release. Run the latest GitHub version directly, without installing anything:
+OpenBridge is not currently published to the npm registry, so use the
+`github:` spec to run the latest GitHub version directly.
 
 ```bash
 npx github:d-kavinraja/openbridge claude

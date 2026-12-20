@@ -24,8 +24,7 @@
     "start": "node bin/cli.js claude",
     "list": "node bin/cli.js --list",
     "lint:syntax": "node scripts/lint-syntax.mjs",
-    "pack:check": "npm pack --dry-run",
-    "prepublishOnly": "npm run lint:syntax && npm test"
+    "pack:check": "npm pack --dry-run"
   },
   "engines": {
     "node": ">=20.0.0"
@@ -54,8 +53,5 @@
     "cli",
     "developer-tools"
   ],
-  "license": "MIT",
-  "publishConfig": {
-    "access": "public"
-  }
+  "license": "MIT"
 }

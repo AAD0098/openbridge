@@ -41,7 +41,6 @@ linking.
 | `node bin/cli.js --list` | Manual catalog check against your real OpenCode setup. |
 | `node bin/cli.js --verbose claude` | Manual run with routing logs on stderr. |
 | `npm run pack:check` | Shows exactly what the release tarball contains. |
-| `npm run prepublishOnly` | Syntax check + full test suite (runs before any publish). |
 
 Targeted test runs are faster while iterating:
 
@@ -67,10 +66,8 @@ scripts/            asset generation (not shipped in the tarball)
 ```
 
 Only `bin/`, `src/`, `README.md`, and `LICENSE` ship in the tarball attached
-to GitHub Releases. The release workflow also publishes to the npm registry
-using staged publishing (human 2FA approval) or OIDC trusted publishing.
-Anything under `assets/`, `docs/`, `scripts/`, `test/`, or `website/` stays in
-the repo.
+to GitHub Releases. Anything under `assets/`, `docs/`, `scripts/`, `test/`, or
+`website/` stays in the repo.
 
 ## Coding style
 
@@ -167,22 +164,13 @@ Maintainers only:
 
 1. Update `CHANGELOG` notes (or the GitHub release body) and the version in
    `package.json`.
-2. Run `npm run prepublishOnly`.
+2. Run `npm run lint:syntax && npm test`.
 3. Tag and push: `git tag v0.x.y && git push origin v0.x.y`.
 4. The release workflow runs syntax checks and tests, verifies the tag matches
-   `package.json`, packs the tarball, and creates the GitHub Release first.
-   It then publishes to npmjs.com with provenance using staged publishing by
-   default: CI runs `npm stage publish` (works with a normal token without a
-   2FA bypass) and a maintainer approves the staged version with 2FA
-   (`npm stage approve <stage-id>` or npmjs.com). Once a version exists and a
-   GitHub Actions trusted publisher is configured on npmjs.com, the workflow
-   can be dispatched with mode `publish` to use OIDC trusted publishing with no
-   long-lived publish token. GitHub Packages publish runs only for scoped
-   package names. Because the GitHub Release is created before the registry
-   publish steps, a failed publish leaves the GitHub Release in place until the
-   workflow is re-run or the release is adjusted manually. Re-running the
-   workflow for the same tag updates the existing GitHub Release via
-   `softprops/action-gh-release@v2`, then runs the publish step again.
+   `package.json`, packs the tarball, and creates the GitHub Release with the
+   tarball attached. npm registry publishing is currently disabled because
+   npm rejects the unscoped `openbridge` package name as too similar to
+   existing packages; revisit with a scoped or renamed package later.
 5. Pages deploys automatically from `website/` on `main`.
 
 Workflow action SHA pinning is tracked separately in issue #31.
