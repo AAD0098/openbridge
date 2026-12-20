@@ -3471,6 +3471,26 @@ test('opencode.jsonc: model, small_model, enabled/disabled providers and allowli
   );
 });
 
+test('default model selection never picks a code-completion-only model, even as the sole provider', () => {
+  const starOnly = [
+    { id: 'nvidia/bigcode/starcoder2-15b', provider: 'nvidia', modelId: 'bigcode/starcoder2-15b', live: true, context: 16384 },
+  ];
+  assert.equal(
+    selectInitialModel({ models: starOnly, config: {}, providerIds: ['nvidia'] }),
+    null,
+    'a sole provider with only a completion model resolves no default route',
+  );
+  const starAndChat = [
+    ...starOnly,
+    { id: 'nvidia/meta/llama-3.3-70b-instruct', provider: 'nvidia', modelId: 'meta/llama-3.3-70b-instruct', live: true, context: 131072 },
+  ];
+  assert.equal(
+    selectInitialModel({ models: starAndChat, config: {}, providerIds: ['nvidia'] }).modelId,
+    'meta/llama-3.3-70b-instruct',
+    'a sole provider with a chat model picks the chat model over the completion model',
+  );
+});
+
 test('opencode-go: only exposed when the live catalog proves entitlement, then runs via serve', async (t) => {
   // Built-in endpoint wins over the possibly stale models-cache URL.
   const conn = providerConnection({ pid: 'opencode-go', discovery: { modelsCache: { 'opencode-go': { api: 'https://old.example/v1' } } }, env: {} });
