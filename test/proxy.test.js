@@ -3471,7 +3471,7 @@ test('opencode.jsonc: model, small_model, enabled/disabled providers and allowli
   );
 });
 
-test('default model selection never picks a code-completion-only model, even as the sole provider', () => {
+test('default model selection never picks a code-completion-only model, even as the sole provider', async () => {
   const starOnly = [
     { id: 'nvidia/bigcode/starcoder2-15b', provider: 'nvidia', modelId: 'bigcode/starcoder2-15b', live: true, context: 16384 },
   ];
@@ -3480,6 +3480,7 @@ test('default model selection never picks a code-completion-only model, even as 
     null,
     'a sole provider with only a completion model resolves no default route',
   );
+  assert.equal(selectDefaultModel(starOnly), null, 'fallback selection also excludes completion-only models');
   const starAndChat = [
     ...starOnly,
     { id: 'nvidia/meta/llama-3.3-70b-instruct', provider: 'nvidia', modelId: 'meta/llama-3.3-70b-instruct', live: true, context: 131072 },
@@ -3489,6 +3490,71 @@ test('default model selection never picks a code-completion-only model, even as 
     'meta/llama-3.3-70b-instruct',
     'a sole provider with a chat model picks the chat model over the completion model',
   );
+  assert.equal(selectDefaultModel(starAndChat), 'nvidia/meta/llama-3.3-70b-instruct');
+
+  const completionDiscovery = {
+    auth: { nvidia: { type: 'api', key: 'test-key-nvidia' } },
+    config: {},
+    modelsCache: {
+      nvidia: {
+        api: 'https://integrate.api.nvidia.com/v1',
+        npm: '@ai-sdk/openai-compatible',
+        models: { 'bigcode/starcoder2-15b': { id: 'bigcode/starcoder2-15b', name: 'StarCoder2', modalities: { output: ['text'] } } },
+      },
+    },
+  };
+  await assert.rejects(
+    () => resolveUpstream({ discovery: completionDiscovery, providerOverride: 'nvidia', env: {} }),
+    (err) => err.code === 'NO_PROVIDER_MODEL' && /No usable chat model/.test(err.message),
+    'provider fallback never chooses a completion-only model',
+  );
+});
+
+test('cli: sole completion-only provider gives an actionable no-agent-model error', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'openbridge-completion-only-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const cfgDir = join(home, '.config', 'opencode');
+  const dataDir = join(home, '.local', 'share', 'opencode');
+  await mkdir(cfgDir, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+  await writeFile(
+    join(cfgDir, 'opencode.json'),
+    JSON.stringify({
+      provider: {
+        nvidia: {
+          npm: '@ai-sdk/openai-compatible',
+          options: { baseURL: 'http://127.0.0.1:1/v1' },
+          models: { 'bigcode/starcoder2-15b': { name: 'StarCoder2' } },
+        },
+      },
+    }),
+    'utf8',
+  );
+  await writeFile(
+    join(dataDir, 'auth.json'),
+    JSON.stringify({ nvidia: { type: 'api', key: 'test-key-nvidia' } }),
+    'utf8',
+  );
+  const env = {
+    PATH: '', HOME: home, USERPROFILE: home,
+    XDG_CONFIG_HOME: join(home, '.config'), XDG_DATA_HOME: join(home, '.local', 'share'),
+    XDG_CACHE_HOME: join(home, '.cache'), APPDATA: join(home, 'appdata'), LOCALAPPDATA: join(home, 'local'),
+    OPENBRIDGE_OFFLINE: '1', OPENBRIDGE_LIVE_CATALOG: '0', OPENBRIDGE_SYNC_TIMEOUT_MS: '100',
+  };
+  const run = (...args) => spawnSync(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), ...args], {
+    cwd: home, env, encoding: 'utf8', timeout: 12000,
+  });
+
+  const list = run('--list');
+  assert.equal(list.status, 1, list.stderr);
+  assert.match(list.stdout, /Default route: \(none resolved\)/);
+  for (const args of [['claude'], ['--provider', 'nvidia', 'claude']]) {
+    const res = run(...args);
+    assert.equal(res.status, 1, `${args.join(' ')}: ${res.stderr}`);
+    assert.match(res.stderr, /No agent-capable model found/);
+    assert.match(res.stderr, /--model/);
+    assert.doesNotMatch(res.stderr, /Locating Claude|unexpected error/);
+  }
 });
 
 test('opencode-go: only exposed when the live catalog proves entitlement, then runs via serve', async (t) => {
