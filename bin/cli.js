@@ -931,6 +931,12 @@ async function main() {
         hint: `OpenCode reports ${sync.models.length} models in total. Run \`openbridge --list\` to see them, or \`opencode auth login\` to connect ${providerFlag}.`,
         code: 'NO_PROVIDER_MODELS',
       });
+    } else if (routableIds.length && sync.models.some((m) => m && m.tools !== false && routableIds.includes(m.provider))) {
+      const scopeLabel = providerFlag ? `provider "${providerFlag}"` : 'the connected providers';
+      throw new OpenBridgeError(`No agent-capable model found for ${scopeLabel}.`, {
+        hint: 'Only code-completion-only models are available. Connect a chat-capable provider, or pass --model with a chat model id.',
+        code: 'NO_AGENT_MODEL',
+      });
     } else {
       // No usable route in the synced catalog (e.g. --provider with no key):
       // fall back to the resolver so the user gets an actionable error.

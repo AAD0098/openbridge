@@ -788,10 +788,13 @@ export function mergeModelLists(cacheModels, liveModels) {
   return [...byId.values()].sort((a, b) => Number(b.free) - Number(a.free) || a.id.localeCompare(b.id));
 }
 
+const CODE_COMPLETION_MODEL_RE = /(starcoder|bigcode|codegen|code-completion|code_completion|bladecoder)/i;
+
 /** Pick a reliable free tool-capable coding model from a catalog. */
 export function selectDefaultModel(models) {
-  const list = (models || []).filter((m) => m.tools !== false);
-  const pool = list.length ? list : models || [];
+  const all = (models || []).filter((m) => m && typeof m === 'object');
+  const list = all.filter((m) => m.tools !== false);
+  const pool = (list.length ? list : all).filter((m) => !CODE_COMPLETION_MODEL_RE.test(String(m.modelId || m.id || '')));
   if (!pool.length) return null;
   // Tier 1: curated free coding models always win when present, in preference order.
   for (const id of FREE_MODEL_PREFERENCE) {
@@ -2329,8 +2332,6 @@ export function resolveProviderCredential({ pid, auth = {}, env = process.env, c
  * the live endpoint confirmed, general chat/coding names — and never
  * vision/audio/embedding/guardrail specialists as a coding default.
  */
-const CODE_COMPLETION_MODEL_RE = /(starcoder|bigcode|codegen|code-completion|code_completion|bladecoder)/i;
-
 function pickProviderModel(candidates, pid) {
   const SPECIALIST = /(vl|vision|omni|cosmos|audio|tts|whisper|embed|guard|rerank|image|safety|transcribe)/i;
   const CHAT = /(instruct|chat|coder|code|reasoning|nemotron|llama|qwen|glm|deepseek|mistral|gemma|gpt|claude)/i;
@@ -2481,14 +2482,14 @@ export function selectInitialModel({
   }
   const ranked = [...byProvider.keys()].sort((a, b) => providerRank(a) - providerRank(b) || a.localeCompare(b));
   if (!ranked.length) return null;
+  // A completion-only model is never an agent default, even with one provider.
+  // When none remains, return null so the CLI reports "(none resolved)".
   for (const pid of ranked) {
     const best = pickProviderModel(byProvider.get(pid), pid);
-    if (CODE_COMPLETION_MODEL_RE.test(String(idOf(best) || '')) && ranked.length > 1) continue;
+    if (CODE_COMPLETION_MODEL_RE.test(String(idOf(best) || ''))) continue;
     return { provider: pid, modelId: idOf(best), source: `first model from ${pid}` };
   }
-  const fallbackPid = ranked[0];
-  const fallbackBest = pickProviderModel(byProvider.get(fallbackPid), fallbackPid);
-  return { provider: fallbackPid, modelId: idOf(fallbackBest), source: `first model from ${fallbackPid}` };
+  return null;
 }
 
 export function selectSmallModel({
