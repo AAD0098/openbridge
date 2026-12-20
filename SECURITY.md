@@ -106,10 +106,10 @@ Out of scope:
 ## Release integrity
 
 Release tarballs are built from tagged commits by the release workflow and
-attached to GitHub Releases before any conditional registry publish runs. The
-package is not published to the npm registry unless an `NPM_TOKEN` secret is
-configured (the provenance publish step is skipped otherwise, and a failed
-publish leaves the already-created GitHub Release in place). The tarball
+attached to GitHub Releases before any registry publish runs. Publishing to
+npmjs.com with provenance is gated on `NPM_TOKEN` being configured (the step
+is skipped otherwise, and a failed publish leaves the already-created GitHub
+Release in place). The tarball
 contains only `bin/`, `src/`, `README.md`, and `LICENSE`; verify with
 `npm run pack:check`. Workflow actions currently use mutable version tags
 (e.g. `@v4`, `@v2`) rather than pinned commit SHAs, so releases are not yet

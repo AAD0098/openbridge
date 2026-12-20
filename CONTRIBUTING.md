@@ -67,9 +67,9 @@ scripts/            asset generation (not shipped in the tarball)
 ```
 
 Only `bin/`, `src/`, `README.md`, and `LICENSE` ship in the tarball attached
-to GitHub Releases. By default it is not published to the npm registry (the
-release workflow only publishes when `NPM_TOKEN` is configured). Anything under
-`assets/`, `docs/`, `scripts/`, `test/`, or `website/` stays in the repo.
+to GitHub Releases. The release workflow also publishes to the npm registry
+when `NPM_TOKEN` is configured. Anything under `assets/`, `docs/`, `scripts/`,
+`test/`, or `website/` stays in the repo.
 
 ## Coding style
 
@@ -175,10 +175,9 @@ Maintainers only:
    publish runs only for scoped package names. Because the GitHub Release is
    created before the registry publish steps, a failed `npm publish` leaves the
    GitHub Release in place until the workflow is re-run or the release is
-   adjusted manually. Re-running the workflow updates the existing GitHub
-   Release (replacing the uploaded tarball asset and appending generated
-   release notes) via `softprops/action-gh-release@v2`, then runs the publish
-   step again.
+   adjusted manually. Re-running the workflow for the same tag updates the
+   existing GitHub Release via `softprops/action-gh-release@v2`, then runs the
+   publish step again.
 5. Pages deploys automatically from `website/` on `main`.
 
 Workflow action SHA pinning is tracked separately in issue #31.
