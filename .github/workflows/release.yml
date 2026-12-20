@@ -18,7 +18,8 @@ jobs:
       HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
 
     steps:
-      # Action SHA pinning is tracked in #31.
+      # Actions currently use mutable tags (not supply-chain-hardened);
+      # SHA pinning is tracked in #31.
       - name: Checkout
         uses: actions/checkout@v4
 

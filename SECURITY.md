@@ -111,4 +111,6 @@ package is not published to the npm registry unless an `NPM_TOKEN` secret is
 configured (the provenance publish step is skipped otherwise, and a failed
 publish leaves the already-created GitHub Release in place). The tarball
 contains only `bin/`, `src/`, `README.md`, and `LICENSE`; verify with
-`npm run pack:check`. Workflow action SHA pinning is tracked in issue #31.
+`npm run pack:check`. Workflow actions currently use mutable version tags
+(e.g. `@v4`, `@v2`) rather than pinned commit SHAs, so releases are not yet
+supply-chain-hardened; action SHA pinning is tracked in issue #31.

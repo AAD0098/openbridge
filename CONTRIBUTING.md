@@ -175,7 +175,10 @@ Maintainers only:
    publish runs only for scoped package names. Because the GitHub Release is
    created before the registry publish steps, a failed `npm publish` leaves the
    GitHub Release in place until the workflow is re-run or the release is
-   adjusted manually.
+   adjusted manually. Re-running the workflow updates the existing GitHub
+   Release (replacing the uploaded tarball asset and appending generated
+   release notes) via `softprops/action-gh-release@v2`, then runs the publish
+   step again.
 5. Pages deploys automatically from `website/` on `main`.
 
 Workflow action SHA pinning is tracked separately in issue #31.
