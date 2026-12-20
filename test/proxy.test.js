@@ -631,6 +631,49 @@ test('openaiToAnthropic: finish_reason mapping, reasoning fallback, empty guard'
   assert.equal(empty.content[0].type, 'text');
 });
 
+test('openaiToAnthropic: preserves cache token fields and estimates missing usage with requestBody', () => {
+  const cached = openaiToAnthropic({
+    choices: [{ finish_reason: 'stop', message: { content: 'cached answer' } }],
+    usage: {
+      prompt_tokens: 80,
+      completion_tokens: 9,
+      prompt_tokens_details: { cached_tokens: 32, cache_write_tokens: 8 },
+    },
+  }, 'm');
+  assert.deepEqual(cached.usage, {
+    input_tokens: 40,
+    cache_read_input_tokens: 32,
+    cache_creation_input_tokens: 8,
+    output_tokens: 9,
+  });
+
+  const clamped = openaiToAnthropic({
+    choices: [{ finish_reason: 'stop', message: { content: 'x' } }],
+    usage: { prompt_tokens: 10, completion_tokens: 2, prompt_tokens_details: { cached_tokens: 12 } },
+  }, 'm');
+  assert.deepEqual(clamped.usage, {
+    input_tokens: 0,
+    cache_read_input_tokens: 12,
+    output_tokens: 2,
+  });
+
+  const reqBody = { messages: [{ role: 'user', content: 'estimate my prompt tokens please' }] };
+  const estimated = openaiToAnthropic({
+    choices: [{ finish_reason: 'stop', message: { content: 'sixteen-char msg' } }],
+    usage: {},
+  }, 'm', reqBody);
+  assert.deepEqual(estimated.usage, {
+    input_tokens: estimateTokens(reqBody),
+    output_tokens: 4,
+  });
+
+  const bare = openaiToAnthropic({
+    choices: [{ finish_reason: 'stop', message: { content: 'sixteen-char msg' } }],
+    usage: {},
+  }, 'm');
+  assert.deepEqual(bare.usage, { input_tokens: 0, output_tokens: 0 });
+});
+
 test('repairJson: tolerates truncation, chatter, quotes, commas', () => {
   assert.deepEqual(repairJson('{"a":1}'), { a: 1 });
   assert.deepEqual(repairJson('{"a":1,}'), { a: 1 });
@@ -7285,6 +7328,74 @@ test('serve lane: response model label uses the actual served modelId, not the r
     events.find((e) => e.event === 'message_start').data.message.model,
     'claude-code/opencode/muse-ember-1.1-free',
   );
+});
+
+test('non-stream proxy preserves cache token usage in JSON response', async (t) => {
+  const proxy = await startProxy({
+    providers: new Map([
+      ['openai', { baseUrl: 'https://api.openai.test/v1', token: 'test-token', compat: 'openai', integrationID: 'openai' }],
+    ]),
+    defaultRoute: { provider: 'openai', modelId: 'gpt-4o' },
+    models: [{ id: 'openai/gpt-4o', provider: 'openai', modelId: 'gpt-4o' }],
+    fetchImpl: async () => new Response(JSON.stringify({
+      id: 'chatcmpl-cache-1',
+      model: 'gpt-4o',
+      choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'done' } }],
+      usage: {
+        prompt_tokens: 80,
+        completion_tokens: 9,
+        prompt_tokens_details: { cached_tokens: 32, cache_write_tokens: 8 },
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }),
+  });
+  t.after(() => proxy.close());
+
+  const reply = await request(proxy.port, {
+    body: {
+      model: 'claude-code/openai/gpt-4o',
+      stream: false,
+      max_tokens: 32,
+      messages: [{ role: 'user', content: 'hello' }],
+    },
+  });
+  assert.equal(reply.status, 200, reply.raw);
+  assert.deepEqual(reply.json().usage, {
+    input_tokens: 40,
+    cache_read_input_tokens: 32,
+    cache_creation_input_tokens: 8,
+    output_tokens: 9,
+  });
+});
+
+test('serve lane: non-stream response populates estimated usage matching SSE', async (t) => {
+  const proxy = await startProxy({
+    providers: new Map([
+      ['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'test-token', compat: 'openai', integrationID: 'opencode' }],
+    ]),
+    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+    models: [{ id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true }],
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
+    chatImpl: async () => ({ text: 'serve lane estimated usage reply', modelId: 'iceman-free' }),
+  });
+  t.after(() => proxy.close());
+
+  const body = {
+    model: 'claude-code/opencode/iceman-free',
+    stream: false,
+    max_tokens: 32,
+    messages: [{ role: 'user', content: 'count these tokens in serve lane' }],
+  };
+  const reply = await request(proxy.port, { body });
+  assert.equal(reply.status, 200, reply.raw);
+  const nonStreamUsage = reply.json().usage;
+  assert.equal(nonStreamUsage.input_tokens, estimateTokens(body));
+  assert.ok(nonStreamUsage.input_tokens > 0);
+  assert.ok(nonStreamUsage.output_tokens > 0);
+
+  const streamed = await request(proxy.port, { body: { ...body, stream: true } });
+  assert.equal(streamed.status, 200, streamed.raw);
+  const events = parseSseEvents(streamed.raw);
+  assert.deepEqual(nonStreamUsage, events.find((e) => e.event === 'message_delta').data.usage);
 });
 
 test('serve lane: idle errorStatus 401/403/404 propagates auth/model-missing failover', async (t) => {
