@@ -100,9 +100,10 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
+          PKG_NAME=$(node -p "require('./package.json').name")
           npm stage publish --provenance --access public
-          echo '--- staged versions ---'
-          npm stage list openbridge --json
+          echo "--- staged versions for ${PKG_NAME} ---"
+          npm stage list "${PKG_NAME}" --json
 
       # OIDC trusted publishing becomes available once the package exists and
       # the GitHub Actions trusted publisher is configured on npmjs.com.
