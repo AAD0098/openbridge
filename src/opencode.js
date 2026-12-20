@@ -3726,14 +3726,49 @@ export async function serveChat({
     }
   };
 
+  const preConnectCodes = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH']);
+  const reconcileTimeoutMs =
+    Number.isFinite(deleteTimeoutMs) && deleteTimeoutMs > 0
+      ? Math.min(deleteTimeoutMs, Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0 ? requestTimeoutMs : deleteTimeoutMs)
+      : 0;
+  const findCreatedSession = async (title) => {
+    if (reconcileTimeoutMs <= 0) return null;
+    try {
+      const listed = await call('GET', `/api/session?search=${encodeURIComponent(title)}&order=desc&limit=20`, undefined, reconcileTimeoutMs, true);
+      if (!listed.ok) {
+        log(`[openbridge] opencode serve session reconcile failed (HTTP ${listed.status})`);
+        return null;
+      }
+      const list = Array.isArray(listed.json?.data) ? listed.json.data : Array.isArray(listed.json) ? listed.json : [];
+      return list.find((entry) => entry && typeof entry.id === 'string' && entry.id && entry.title === title)?.id || null;
+    } catch (err) {
+      log(`[openbridge] opencode serve session reconcile failed: ${err.message}`);
+      return null;
+    }
+  };
+  const reconcileCreatedSession = async (title) => {
+    const id = await findCreatedSession(title);
+    if (id) cleanupTimeoutMs = reconcileTimeoutMs;
+    return id;
+  };
+
   let sessionId = null;
+  let cleanupTimeoutMs = deleteTimeoutMs;
   try {
     checkCancelled();
     // Plain session creation only: deny-all permission rules make the
     // OpenCode gateway refuse free-tier runs with a false 429 FreeUsageLimit.
-    const created = await call('POST', '/api/session', { title: 'openbridge' });
-    sessionId = created.json?.data?.id || created.json?.id;
+    const sessionTitle = `openbridge:${randomUUID()}`;
+    let created;
+    try {
+      created = await call('POST', '/api/session', { title: sessionTitle });
+    } catch (err) {
+      if (!preConnectCodes.has(err?.causeCode || err?.cause?.code)) sessionId = await reconcileCreatedSession(sessionTitle);
+      throw err;
+    }
+    sessionId = created.json?.data?.id || created.json?.id || null;
     if (!created.ok || !sessionId) {
+      if (created.ok && !sessionId) sessionId = await reconcileCreatedSession(sessionTitle);
       const detailText = String(created.text || '');
       throw new OpenBridgeError(`opencode serve could not create a session (HTTP ${created.status})`, {
         code: 'SESSION_CREATE_FAILED',
@@ -3925,7 +3960,7 @@ export async function serveChat({
     // answer, so DELETE can never abort a live step for that reason.
     if (sessionId) {
       try {
-        await call('DELETE', `/api/session/${sessionId}`, undefined, deleteTimeoutMs, true);
+        await call('DELETE', `/api/session/${sessionId}`, undefined, cleanupTimeoutMs, true);
       } catch (err) {
         log(`[openbridge] opencode serve session cleanup failed: ${err.message}`);
       }
