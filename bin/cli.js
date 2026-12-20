@@ -80,10 +80,12 @@ Running openbridge without a command prints this usage to stderr and exits 1.
 
 FLAGS (must come before the "claude" subcommand)
   -m, --model <id>        OpenCode model id to use (e.g. big-pickle, claude-sonnet-5,
-                          opencode-go/glm-5.3): wins over opencode.json "model"
+                          opencode-go/glm-5.3; also -m<id>, --model=<id>): wins over
+                          opencode.json "model"
   -p, --provider <name>   Use a specific provider from auth.json/opencode.json
-                          (e.g. openrouter, google, nvidia, anthropic). Everything
-                          after "claude" belongs to claude, so claude's own -p is safe.
+                          (e.g. openrouter, google, nvidia, anthropic; also -p<name>,
+                          --provider=<name>). Everything after "claude" belongs to
+                          claude, so claude's own -p is safe.
   --haiku-model <id>      Model for Claude Code's lightweight background/sub-agent calls
                           (default: same as --model, or opencode.json "small_model")
   --list                  List the active provider's chat-capable models, then exit
@@ -173,10 +175,9 @@ export function parseCli(argv) {
   let doctorArgs = [];
   let command = null;
 
+  const usageError = (message) => Object.assign(new Error(message), { usageError: true });
   const needValue = (name) => {
-    const err = new Error(`Flag ${name} requires a value`);
-    err.usageError = true;
-    throw err;
+    throw usageError(`Flag ${name} requires a value`);
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -230,14 +231,39 @@ export function parseCli(argv) {
     if (a.startsWith('--model=')) { flags.model = a.slice('--model='.length) || needValue('--model'); continue; }
     if (a.startsWith('--haiku-model=')) { flags.haikuModel = a.slice('--haiku-model='.length) || needValue('--haiku-model'); continue; }
     if (a.startsWith('--provider=')) { flags.provider = a.slice('--provider='.length) || needValue('--provider'); continue; }
+    if (a.startsWith('-m') && a.length > 2) { flags.model = (a[2] === '=' ? a.slice(3) : a.slice(2)) || needValue('-m'); continue; }
+    if (a.startsWith('-p') && a.length > 2) { flags.provider = (a[2] === '=' ? a.slice(3) : a.slice(2)) || needValue('-p'); continue; }
     if (a.startsWith('-')) {
-      const err = new Error(`Unknown openbridge flag: ${a}\n\n${HELP}`);
-      err.usageError = true;
-      throw err;
+      throw usageError(`Unknown openbridge flag: ${a}\n\n${HELP}`);
     }
-    const unknownCmd = new Error(`Unknown command: ${a}\n\nDid you mean "openbridge claude" (or --claude)?\n\n${HELP}`);
-    unknownCmd.usageError = true;
-    throw unknownCmd;
+    throw usageError(`Unknown command: ${a}\n\nDid you mean "openbridge claude" (or --claude)?\n\n${HELP}`);
+  }
+  if (flags.version && flags.list) throw usageError('Cannot combine --version with --list');
+  if (command) {
+    const allowedByCommand = {
+      claude: new Set(['--model', '--haiku-model', '--provider', '--refresh', '--verbose']),
+      favorites: new Set(['--provider', '--refresh', '--verbose']),
+      stats: new Set(),
+      doctor: new Set(),
+    };
+    const activeFlags = [
+      ['--list', flags.list],
+      ['--favorites', flags.favorites],
+      ['--version', flags.version],
+      ['--model', Boolean(flags.model)],
+      ['--haiku-model', Boolean(flags.haikuModel)],
+      ['--provider', Boolean(flags.provider)],
+      ['--refresh', flags.refresh],
+      ['--verbose', flags.verbose],
+    ];
+    const allowed = allowedByCommand[command];
+    for (const [name, active] of activeFlags) {
+      if (active && !allowed.has(name)) {
+        throw usageError(`Cannot combine ${name} with the "${command}" subcommand`);
+      }
+    }
+  } else if (flags.favorites && !flags.list && !flags.help) {
+    throw usageError('Flag --favorites requires --list');
   }
   return { flags, command, claudeArgs, favoritesArgs, statsArgs, doctorArgs };
 }
