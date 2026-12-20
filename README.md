@@ -54,9 +54,10 @@ opencode auth login
 npx github:d-kavinraja/openbridge claude
 ```
 
-OpenBridge is distributed via GitHub only — it is not published to the npm
-registry, so always use the `github:` spec above instead of a bare
-`openbridge` package name.
+OpenBridge releases are published to the npm registry from the release
+workflow when `NPM_TOKEN` is configured, and attached to GitHub Releases. Use
+the `github:` spec above to install the latest commit directly or when a
+release is not yet available on npm.
 
 Then type `/model` inside Claude Code to switch providers mid-conversation.
 
@@ -447,7 +448,9 @@ website/            GitHub Pages site
 ```
 
 Only `bin/`, `src/`, `README.md` and `LICENSE` ship in the tarball attached
-to GitHub Releases — the package is not published to the npm registry. See
+to GitHub Releases. The release workflow creates the GitHub Release first and
+then publishes to npmjs.com with provenance when `NPM_TOKEN` is configured;
+GitHub Packages stays skipped for the unscoped `openbridge` name. See
 [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
 
 ## Contributors
@@ -456,7 +459,7 @@ Thanks to everyone who has contributed to **OpenBridge**!
 
 <!-- contributors:start -->
 <p align="left">
-  <a href="https://github.com/d-kavinraja" title="d-kavinraja (92 contributions)"><img src="assets/contributors/d-kavinraja.svg" width="64" height="64" alt="d-kavinraja"></a>
+  <a href="https://github.com/d-kavinraja" title="d-kavinraja (100 contributions)"><img src="assets/contributors/d-kavinraja.svg" width="64" height="64" alt="d-kavinraja"></a>
   <a href="https://github.com/Krish260653" title="Krish260653 (8 contributions)"><img src="assets/contributors/Krish260653.svg" width="64" height="64" alt="Krish260653"></a>
   <a href="https://github.com/zt90nqm" title="zt90nqm (7 contributions)"><img src="assets/contributors/zt90nqm.svg" width="64" height="64" alt="zt90nqm"></a>
   <a href="https://github.com/jay23606" title="jay23606 (5 contributions)"><img src="assets/contributors/jay23606.svg" width="64" height="64" alt="jay23606"></a>

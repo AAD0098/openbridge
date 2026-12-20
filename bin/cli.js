@@ -9,7 +9,6 @@
 
 import { accessSync, constants as fsConstants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { homedir as osHomedir } from 'node:os';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -39,6 +38,7 @@ import {
   rememberModelSelection,
   removeFavorite,
   resetStats,
+  resolveHomedir,
   resolveModelAliases,
   resolveUpstream,
   runOpencodeModels,
@@ -453,7 +453,7 @@ function dbAuthWarning(discovery) {
 
 export async function runDoctor({ env = process.env, probe = false, loadSqlite } = {}) {
   const checks = [];
-  const homedir = env.HOME || env.USERPROFILE || osHomedir();
+  const homedir = resolveHomedir(env);
   const add = (id, name, status, detail, hint) => checks.push({ id, name, status, detail, ...(hint ? { hint } : {}) });
   const nodeMajor = Number.parseInt(process.versions.node.split('.')[0], 10);
   const install = detectInstallation({ homedir, env, ...(loadSqlite ? { loadSqlite } : {}) });
