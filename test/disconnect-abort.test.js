@@ -7,8 +7,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { EventEmitter } from 'node:events';
 
-import { startProxy } from '../src/proxy.js';
+import { startProxy, waitForDrain, bridgeOpenaiStreamToAnthropic } from '../src/proxy.js';
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -270,4 +271,41 @@ test('normal completion never aborts the upstream signal', async (t) => {
   for (const signal of captured) {
     assert.equal(signal.aborted, false, 'normal completion must not abort upstream work');
   }
+});
+
+test('waitForDrain: resolves promptly on abort and cleans up listeners', async () => {
+  const res = Object.assign(new EventEmitter(), { destroyed: false, writableEnded: false });
+  const already = new AbortController();
+  already.abort();
+  await waitForDrain(res, already.signal);
+  assert.equal(res.listenerCount('drain'), 0);
+
+  const ctrl = new AbortController();
+  let settled = false;
+  const waiting = waitForDrain(res, ctrl.signal).then(() => { settled = true; });
+  await delay(10);
+  assert.equal(settled, false);
+  ctrl.abort();
+  await Promise.race([waiting, delay(500).then(() => { throw new Error('waitForDrain hung on abort'); })]);
+  assert.equal(settled, true);
+  assert.equal(res.listenerCount('drain') + res.listenerCount('close') + res.listenerCount('error'), 0);
+});
+
+test('bridgeOpenaiStreamToAnthropic: upstream abort unblocks a stalled drain wait', async () => {
+  const stalledRes = Object.assign(new EventEmitter(), { destroyed: false, writableEnded: false });
+  const ctrl = new AbortController();
+  let sawBackpressure = false;
+  const writeEvent = () => ((sawBackpressure = true), false);
+  writeEvent.drain = (signal) => waitForDrain(stalledRes, signal);
+  const readable = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: {"id":"cc","choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n'));
+    },
+  });
+  const bridged = bridgeOpenaiStreamToAnthropic(readable, writeEvent, () => {}, { signal: ctrl.signal });
+  await waitFor(() => sawBackpressure && stalledRes.listenerCount('drain') === 1, { label: 'stalled drain wait' });
+  ctrl.abort();
+  const result = await Promise.race([bridged, delay(500).then(() => { throw new Error('drain hung after abort'); })]);
+  assert.deepEqual(result, { complete: false, aborted: true });
+  assert.equal(stalledRes.listenerCount('drain'), 0);
 });
