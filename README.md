@@ -55,9 +55,10 @@ npx github:d-kavinraja/openbridge claude
 ```
 
 OpenBridge releases are published to the npm registry from the release
-workflow when `NPM_TOKEN` is configured, and attached to GitHub Releases. Use
-the `github:` spec above to install the latest commit directly or when a
-release is not yet available on npm.
+workflow with provenance (staged for human 2FA approval, or via OIDC trusted
+publishing once configured), and attached to GitHub Releases. Use the
+`github:` spec above to install the latest commit directly or when a release is
+not yet available on npm.
 
 Then type `/model` inside Claude Code to switch providers mid-conversation.
 
@@ -449,9 +450,10 @@ website/            GitHub Pages site
 
 Only `bin/`, `src/`, `README.md` and `LICENSE` ship in the tarball attached
 to GitHub Releases. The release workflow creates the GitHub Release first and
-then publishes to npmjs.com with provenance when `NPM_TOKEN` is configured;
-GitHub Packages stays skipped for the unscoped `openbridge` name. See
-[CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
+then publishes to npmjs.com with provenance using staged publishing (human 2FA
+approval) or OIDC trusted publishing; GitHub Packages stays skipped for the
+unscoped `openbridge` name. See [CONTRIBUTING.md](CONTRIBUTING.md) before
+opening a PR.
 
 ## Contributors
 

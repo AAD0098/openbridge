@@ -4,6 +4,20 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (for example v0.2.1)"
+        required: true
+        type: string
+      mode:
+        description: "stage defers public release to human 2FA approval; publish uses OIDC trusted publishing"
+        required: true
+        default: stage
+        type: choice
+        options:
+          - stage
+          - publish
 
 permissions:
   contents: write
@@ -15,6 +29,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # Job-level so step `if:` guards below can read it.
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      PUBLISH_MODE: ${{ inputs.mode || 'stage' }}
       HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
 
     steps:
@@ -22,6 +38,8 @@ jobs:
       # SHA pinning is tracked in #31.
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Set up Node.js (npmjs registry)
         uses: actions/setup-node@v4
@@ -37,7 +55,7 @@ jobs:
 
       - name: Verify tag matches package version
         run: |
-          node -e "const fs=require('fs');const v=JSON.parse(fs.readFileSync('package.json','utf8')).version;const t=process.env.GITHUB_REF_NAME.replace(/^v/,'');if(v!==t){console.error('Tag '+t+' does not match package version '+v);process.exit(1)}"
+          node -e "const fs=require('fs');const v=JSON.parse(fs.readFileSync('package.json','utf8')).version;const raw=process.env.RELEASE_TAG||'';const t=raw.replace(/^v/,'');if(!raw.startsWith('v')||!t){console.error('Release tag must look like vX.Y.Z, got '+raw);process.exit(1)}if(v!==t){console.error('Tag '+t+' does not match package version '+v);process.exit(1)}"
 
       # Detect whether the package name is scoped (@owner/name). GitHub
       # Packages only accepts scoped names, so an unscoped "openbridge"
@@ -58,24 +76,38 @@ jobs:
       - name: Create GitHub Release with tarball
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: dist/*.tgz
 
-      - name: Warn when NPM_TOKEN is not configured
-        if: ${{ env.HAS_NPM_TOKEN != 'true' }}
-        run: |
-          echo "::warning::NPM_TOKEN secret is not configured — the GitHub Release (with tarball) was created, but the npmjs.com publish was skipped."
-          echo "Add an npm automation token as the NPM_TOKEN repository secret, then re-run this workflow to publish to npm."
+      # Use the current npm CLI so staged publishing and OIDC trusted
+      # publishing are available (Node 22's bundled npm may be older).
+      - name: Install latest npm CLI
+        run: npm install -g npm@latest
 
-      # The GitHub Release above is created first so the tarball is always
-      # attached even without registry credentials. If NPM_TOKEN is set and
-      # publish fails, that release stays in place until this job is re-run
-      # or the release is adjusted manually.
-      - name: Publish to npmjs.com with provenance
-        if: ${{ env.HAS_NPM_TOKEN == 'true' }}
+      - name: Warn when NPM_TOKEN is not configured for staging
+        if: ${{ env.PUBLISH_MODE == 'stage' && env.HAS_NPM_TOKEN != 'true' }}
+        run: |
+          echo "::warning::NPM_TOKEN secret is not configured — the GitHub Release (with tarball) was created, but the npmjs.com staged publish was skipped."
+          echo "Configure an npm token (no 2FA bypass required for staging) or OIDC trusted publishing, then re-run this workflow."
+
+      # Staged publishing creates the package (including a first release) without
+      # requiring a 2FA-bypass token. A maintainer approves the staged version
+      # with 2FA on npmjs.com or with `npm stage approve <stage-id>`.
+      - name: Stage npm publish (human 2FA approval required)
+        if: ${{ env.PUBLISH_MODE == 'stage' && env.HAS_NPM_TOKEN == 'true' }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          npm stage publish --provenance --access public
+          echo '--- staged versions ---'
+          npm stage list openbridge --json
+
+      # OIDC trusted publishing becomes available once the package exists and
+      # the GitHub Actions trusted publisher is configured on npmjs.com.
+      - name: Publish to npmjs.com with OIDC trusted publishing
+        if: ${{ env.PUBLISH_MODE == 'publish' }}
         run: npm publish --provenance --access public
 
       # GitHub Packages (npm.pkg.github.com): only for scoped names.

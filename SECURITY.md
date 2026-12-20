@@ -107,9 +107,9 @@ Out of scope:
 
 Release tarballs are built from tagged commits by the release workflow and
 attached to GitHub Releases before any registry publish runs. Publishing to
-npmjs.com with provenance is gated on `NPM_TOKEN` being configured (the step
-is skipped otherwise, and a failed publish leaves the already-created GitHub
-Release in place). The tarball
+npmjs.com with provenance uses staged publishing (human 2FA approval) or OIDC
+trusted publishing rather than a long-lived 2FA-bypass publish token; a failed
+publish leaves the already-created GitHub Release in place. The tarball
 contains only `bin/`, `src/`, `README.md`, and `LICENSE`; verify with
 `npm run pack:check`. Workflow actions currently use mutable version tags
 (e.g. `@v4`, `@v2`) rather than pinned commit SHAs, so releases are not yet

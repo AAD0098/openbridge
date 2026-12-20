@@ -68,8 +68,9 @@ scripts/            asset generation (not shipped in the tarball)
 
 Only `bin/`, `src/`, `README.md`, and `LICENSE` ship in the tarball attached
 to GitHub Releases. The release workflow also publishes to the npm registry
-when `NPM_TOKEN` is configured. Anything under `assets/`, `docs/`, `scripts/`,
-`test/`, or `website/` stays in the repo.
+using staged publishing (human 2FA approval) or OIDC trusted publishing.
+Anything under `assets/`, `docs/`, `scripts/`, `test/`, or `website/` stays in
+the repo.
 
 ## Coding style
 
@@ -170,14 +171,18 @@ Maintainers only:
 3. Tag and push: `git tag v0.x.y && git push origin v0.x.y`.
 4. The release workflow runs syntax checks and tests, verifies the tag matches
    `package.json`, packs the tarball, and creates the GitHub Release first.
-   Publishing to npmjs.com with provenance runs afterwards only if `NPM_TOKEN`
-   is configured (otherwise the workflow warns and skips it); GitHub Packages
-   publish runs only for scoped package names. Because the GitHub Release is
-   created before the registry publish steps, a failed `npm publish` leaves the
-   GitHub Release in place until the workflow is re-run or the release is
-   adjusted manually. Re-running the workflow for the same tag updates the
-   existing GitHub Release via `softprops/action-gh-release@v2`, then runs the
-   publish step again.
+   It then publishes to npmjs.com with provenance using staged publishing by
+   default: CI runs `npm stage publish` (works with a normal token without a
+   2FA bypass) and a maintainer approves the staged version with 2FA
+   (`npm stage approve <stage-id>` or npmjs.com). Once a version exists and a
+   GitHub Actions trusted publisher is configured on npmjs.com, the workflow
+   can be dispatched with mode `publish` to use OIDC trusted publishing with no
+   long-lived publish token. GitHub Packages publish runs only for scoped
+   package names. Because the GitHub Release is created before the registry
+   publish steps, a failed publish leaves the GitHub Release in place until the
+   workflow is re-run or the release is adjusted manually. Re-running the
+   workflow for the same tag updates the existing GitHub Release via
+   `softprops/action-gh-release@v2`, then runs the publish step again.
 5. Pages deploys automatically from `website/` on `main`.
 
 Workflow action SHA pinning is tracked separately in issue #31.
