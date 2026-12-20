@@ -425,10 +425,23 @@ function mergeProviderMap(target, source) {
   return target;
 }
 
+function isRecord(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+/** Merge `providers` (alias) and `provider` (canonical) with `provider` winning. */
+function mergedProviderMap(config) {
+  if (!isRecord(config)) return {};
+  const out = {};
+  if (isRecord(config.providers)) mergeProviderMap(out, config.providers);
+  if (isRecord(config.provider)) mergeProviderMap(out, config.provider);
+  return out;
+}
+
 /**
  * Merge one parsed opencode.json[c] into another using OpenCode's precedence:
- * later files (project > global) win for scalars, provider configs merge per
- * key, and disabled_providers accumulate.
+ * later files (project > global) win for scalars, provider/providers normalize
+ * into provider (provider wins within one config), and disabled_providers accumulate.
  */
 export function mergeOpenCodeConfig(target = {}, source = {}) {
   if (!source || typeof source !== 'object' || Array.isArray(source)) return target;
@@ -442,11 +455,9 @@ export function mergeOpenCodeConfig(target = {}, source = {}) {
   if (Array.isArray(source.enabled_providers) && source.enabled_providers.length) {
     target.enabled_providers = [...source.enabled_providers];
   }
-  for (const key of ['provider', 'providers']) {
-    if (source[key] && typeof source[key] === 'object' && !Array.isArray(source[key])) {
-      const base = target[key] && typeof target[key] === 'object' ? target[key] : {};
-      target[key] = mergeProviderMap(base, source[key]);
-    }
+  if (isRecord(target.providers) || isRecord(source.provider) || isRecord(source.providers)) {
+    target.provider = mergeProviderMap(mergedProviderMap(target), mergedProviderMap(source));
+    delete target.providers;
   }
   return target;
 }
@@ -835,8 +846,7 @@ export function modelFamily(modelId) {
  * Base URL may live at the top level or under `options` (opencode's config shape).
  */
 function findCustomProvider(config, wantId) {
-  const providers = config.provider || config.providers || {};
-  if (!providers || typeof providers !== 'object') return null;
+  const providers = mergedProviderMap(config);
   for (const [id, p] of Object.entries(providers)) {
     if (!p || typeof p !== 'object') continue;
     if (wantId && id !== wantId) continue;
@@ -1024,7 +1034,7 @@ async function resolveProviderUpstream({ pid, discovery, auth, config, configMod
       catalog = scoped;
     } else if (custom) {
       // Custom providers define their models in opencode.json, not the cache.
-      const entry = (config.provider || config.providers || {})[pid];
+      const entry = mergedProviderMap(config)[pid];
       const map = entry && typeof entry === 'object' ? entry.models : null;
       if (map && typeof map === 'object') {
         catalog = Object.entries(map)
@@ -1896,7 +1906,7 @@ export function listConnectedProviders({ discovery, env = process.env } = {}) {
   }
 
   // 3) custom providers configured in opencode.json
-  const providersCfg = config.provider || config.providers || {};
+  const providersCfg = mergedProviderMap(config);
   for (const pid of Object.keys(providersCfg)) {
     if (byId.has(pid)) continue;
     const custom = findCustomProvider(config, pid);
@@ -2249,7 +2259,7 @@ export async function runOpencodeModels({
 
 /** Normalize OpenCode's provider config into filter rules. */
 export function configProviderRules(config = {}) {
-  const providers = (config && (config.provider || config.providers)) || {};
+  const providers = mergedProviderMap(config);
   const enabled = Array.isArray(config?.enabled_providers) && config.enabled_providers.length
     ? new Set(config.enabled_providers)
     : null;
@@ -2284,7 +2294,7 @@ export function applyConfigFilters(models, config = {}) {
 
 /** Map a configured `provider.<pid>.models` map into catalog entries. */
 export function modelsFromProviderConfig(config = {}, pid) {
-  const providers = (config && (config.provider || config.providers)) || {};
+  const providers = mergedProviderMap(config);
   const entry = providers[pid];
   const map = entry && typeof entry === 'object' ? entry.models : null;
   if (!map || typeof map !== 'object') return [];
