@@ -739,7 +739,7 @@ export function parseToolArguments(raw) {
 }
 
 /** Translate an OpenAI chat-completion JSON response into an Anthropic message. */
-export function openaiToAnthropic(resp, servedModel) {
+export function openaiToAnthropic(resp, servedModel, requestBody) {
   const choice = resp?.choices?.[0] || {};
   const msg = choice.message || {};
   const content = [];
@@ -771,10 +771,11 @@ export function openaiToAnthropic(resp, servedModel) {
     content,
     stop_reason: mapFinishReason(choice.finish_reason, (msg.tool_calls || []).length > 0),
     stop_sequence: null,
-    usage: {
-      input_tokens: resp?.usage?.prompt_tokens || 0,
-      output_tokens: resp?.usage?.completion_tokens || 0,
-    },
+    usage: streamUsage(
+      resp?.usage,
+      requestBody,
+      requestBody ? () => contentOutputChars(content) : () => 0,
+    ),
   };
 }
 
@@ -864,11 +865,14 @@ function streamUsage(usage, requestBody, outputChars) {
   };
 }
 
+function contentOutputChars(content) {
+  return content.reduce((sum, block) => sum + (block.text ?? safeStringify(block.input)).length, 0);
+}
+
 /** Emit a complete Anthropic SSE document for one OpenAI JSON completion. */
 export function bridgeNonStreamIntoSse(openaiResp, requestedModel, writeEvent, requestBody) {
   const anthropic = openaiToAnthropic(openaiResp, requestedModel);
-  const usage = streamUsage(openaiResp?.usage, requestBody, () =>
-    anthropic.content.reduce((sum, block) => sum + (block.text ?? safeStringify(block.input)).length, 0));
+  const usage = streamUsage(openaiResp?.usage, requestBody, () => contentOutputChars(anthropic.content));
   writeEvent('message_start', {
     type: 'message_start',
     message: {
@@ -2478,7 +2482,7 @@ async function attemptRoute({
     return { ok: false, status: 502, type: 'api_error', message: 'OpenBridge: upstream returned a non-JSON response' };
   }
   if (beforeResponse) await beforeResponse();
-  const anth = openaiToAnthropic(json, servingModel);
+  const anth = openaiToAnthropic(json, servingModel, body);
   res.writeHead(200, JSON_HDR);
   res.end(JSON.stringify(anth));
   return { ok: true, usage: anth.usage, estimatedInput: tokenCount(json.usage?.prompt_tokens) === undefined, estimatedOutput: tokenCount(json.usage?.completion_tokens) === undefined };
@@ -2720,7 +2724,7 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
       if (typeof writeEvent.drain === 'function') await writeEvent.drain();
       await endResponse(res);
     } else {
-      const anth = openaiToAnthropic(synth, actualModel);
+      const anth = openaiToAnthropic(synth, actualModel, body);
       sseMeta = { usage: anth.usage };
       res.writeHead(200, JSON_HDR);
       res.end(JSON.stringify(anth));
@@ -3078,7 +3082,7 @@ async function writeLaneResponse({ res, up, requestBody, requestedModel, writeEv
     sendAnthropicError(res, 502, 'api_error', 'OpenBridge: free lane returned a non-JSON response');
     return { truncated: false };
   }
-  const anth = openaiToAnthropic(json, requestedModel);
+  const anth = openaiToAnthropic(json, requestedModel, requestBody);
   res.writeHead(200, JSON_HDR);
   res.end(JSON.stringify(anth));
   return { truncated: false, usage: anth.usage, estimatedInput: tokenCount(json.usage?.prompt_tokens) === undefined, estimatedOutput: tokenCount(json.usage?.completion_tokens) === undefined };
