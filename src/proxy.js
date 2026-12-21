@@ -1731,7 +1731,9 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
     const text = Array.isArray(value) ? value.join(', ') : String(value);
     if (text) headers[name] = text;
   }
-  if (authScheme === 'x-api-key' && !headers['anthropic-version']) {
+  // Native Anthropic upstreams require a version header regardless of auth
+  // scheme; default it whenever the client did not send one.
+  if (!headers['anthropic-version']) {
     headers['anthropic-version'] = '2023-06-01';
   }
   const sanitizedMessages = Array.isArray(body.messages)
