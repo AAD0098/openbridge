@@ -1254,6 +1254,85 @@ test('integration: claude-family ids passthrough natively, others translate', as
   assert.equal(hits[1].headers.authorization, 'Bearer zen-token-xyz');
 });
 
+test('integration: bearer-native relay defaults anthropic-version when the client omits it', async (t) => {
+  const hits = [];
+  const upstream = await startServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      hits.push({ url: req.url, headers: req.headers });
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+      res.end();
+    });
+  });
+  t.after(() => upstream.close());
+
+  const proxy = await startProxy({
+    baseUrl: `http://127.0.0.1:${portOf(upstream)}`,
+    token: 'zen-token-xyz',
+    model: 'claude-sonnet-5',
+    haikuModel: 'mimo-free',
+    allowNativeAnthropic: true,
+  });
+  t.after(() => proxy.close());
+
+  const res = await request(proxy.port, {
+    body: { model: 'claude-sonnet-5', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }], stream: true },
+  });
+  assert.equal(res.status, 200);
+  assert.match(res.raw, /message_stop/);
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].url, '/messages');
+  assert.equal(hits[0].headers.authorization, 'Bearer zen-token-xyz');
+  assert.equal(hits[0].headers['anthropic-version'], '2023-06-01');
+
+  const supplied = await request(proxy.port, {
+    body: { model: 'claude-sonnet-5', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }], stream: true },
+    headers: { 'anthropic-version': '2024-01-01' },
+  });
+  assert.equal(supplied.status, 200);
+  assert.equal(hits.length, 2);
+  assert.equal(hits[1].headers['anthropic-version'], '2024-01-01', 'client-supplied version wins');
+});
+
+test('integration: native relay does not duplicate mixed-case provider anthropic-version', async (t) => {
+  const hits = [];
+  const upstream = await startServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      hits.push({ headers: req.headers, raw: req.rawHeaders });
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+      res.end();
+    });
+  });
+  t.after(() => upstream.close());
+  const proxy = await startProxy({
+    providers: new Map([['native', {
+      baseUrl: `http://127.0.0.1:${portOf(upstream)}`,
+      token: 'native-token',
+      compat: 'anthropic',
+      nativeAnthropic: true,
+      headers: { 'Anthropic-Version': '2024-01-01' },
+    }]]),
+    defaultRoute: { provider: 'native', modelId: 'claude-sonnet-5' },
+    models: [{ id: 'native/claude-sonnet-5', provider: 'native', modelId: 'claude-sonnet-5' }],
+  });
+  t.after(() => proxy.close());
+  const res = await request(proxy.port, {
+    body: { model: 'claude-code/native/claude-sonnet-5', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }], stream: true },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].headers['anthropic-version'], '2024-01-01');
+  const rawVersionHeaders = [];
+  for (let i = 0; i < hits[0].raw.length; i += 2) {
+    if (String(hits[0].raw[i]).toLowerCase() === 'anthropic-version') rawVersionHeaders.push(hits[0].raw[i + 1]);
+  }
+  assert.deepEqual(rawVersionHeaders, ['2024-01-01'], 'only one anthropic-version header is sent');
+});
+
 test('integration: translated response preserves upstream msg_ ids through the proxy', async (t) => {
   const upstream = await startServer((req, res) => {
     req.resume();
