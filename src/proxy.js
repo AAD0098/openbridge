@@ -3783,6 +3783,8 @@ async function handleMessages(req, res, opts, log) {
   );
   const customAliasHit = lookupCustomAlias(rawNoSuffix, opts.customAliases);
   const isCustomModelAlias = Boolean(customAliasHit && !BACKGROUND_ALIAS_KEYS.has(rawNoSuffix.toLowerCase()));
+  const explicitPick = looksServed || isKnownProviderModel || isCustomModelAlias;
+  const explicitRawProviderModel = isKnownProviderModel && !looksServed && !isCustomModelAlias;
 
   const servedDefault = servedModelId(defaultRoute.provider, defaultRoute.modelId);
   const servedHaiku = servedModelId(haikuRoute.provider, haikuRoute.modelId);
@@ -3816,7 +3818,7 @@ async function handleMessages(req, res, opts, log) {
     storedSessionModel &&
     storedUsable &&
     !opts.lockModel &&
-    (!rawModel || (!looksServed && !isKnownProviderModel && !isCustomModelAlias) || requestedBackgroundDefault || bareResumeDefault)
+    (!rawModel || !explicitPick || (!explicitRawProviderModel && (requestedBackgroundDefault || bareResumeDefault)))
   ) {
     route = storedRoute;
     sessionEnforced = true;
@@ -3827,7 +3829,6 @@ async function handleMessages(req, res, opts, log) {
 
   // Background/alias (ANTHROPIC_DEFAULT_*) traffic follows the session's
   // active model instead of a launch-time (possibly expired) haiku provider.
-  const explicitPick = looksServed || isKnownProviderModel || isCustomModelAlias;
   const alias = !explicitPick && requestedAlias;
   if (alias) {
     route = resolveSafeBackgroundRoute({
@@ -3854,12 +3855,12 @@ async function handleMessages(req, res, opts, log) {
   const targetsBackgroundRoute =
     canonicalModel === servedHaiku ||
     (route.provider === haikuRoute.provider && route.modelId === haikuRoute.modelId);
-  const explicitModelRef = looksServed || isKnownProviderModel || isCustomModelAlias || switchedAway;
+  const explicitModelRef = explicitPick || switchedAway;
   const storedCanonical = storedSessionModel ? normalizeServedModel(storedSessionModel) : null;
-  // A raw provider/model request that bypasses the stored pin is a one-off
+  // A raw provider/model request that bypasses a usable stored pin is a one-off
   // request for this turn; it must not replace the session's saved pick, which
   // generic aliases and background calls keep restoring.
-  const oneOffPinBypass = Boolean(storedUsable && !looksServed && isKnownProviderModel && !isCustomModelAlias);
+  const oneOffPinBypass = Boolean(storedUsable && explicitRawProviderModel);
   let pendingSessionSelection = null;
   if (sessionId && !sessionEnforced && explicitModelRef && !oneOffPinBypass) {
     const backgroundNoise =
@@ -3873,7 +3874,7 @@ async function handleMessages(req, res, opts, log) {
   }
   const saveGlobalDefault = Boolean(
     pendingSessionSelection && !opts.lockModel && isConversationTurn &&
-    rawModel && (looksServed || isKnownProviderModel || isCustomModelAlias),
+    rawModel && explicitPick,
   );
   const isBackground =
     !isConversationTurn &&
@@ -3922,7 +3923,7 @@ async function handleMessages(req, res, opts, log) {
   let failoverReason = null;
   let successfulRoutePersisted = false;
   const persistSuccessfulRoute = async () => {
-    const heal = failedOver || (storedSessionModel && !storedUsable && !opts.lockModel);
+    const heal = !oneOffPinBypass && (failedOver || (storedSessionModel && !storedUsable && !opts.lockModel));
     const selection = pendingSessionSelection && !opts.lockModel;
     if (successfulRoutePersisted || !sessionId || (!heal && !selection)) return;
     successfulRoutePersisted = true;

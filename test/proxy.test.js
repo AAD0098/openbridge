@@ -4248,7 +4248,7 @@ test('per-session /model isolation: Session 1 -> B, Session 2 -> C, resumes rest
   assert.equal(stateAfterS2.sessions[s2].model, servedC, 'Session 2 pick saved separately');
   assert.equal(stateAfterS2.lastModel, 'google/gemini-2.5-pro', 'latest explicit pick becomes the preferred default');
 
-  // ---- Resume Session 1: alias/unprefixed ids restore Model B, not A or C --
+  // ---- Resume Session 1: aliases restore Model B; explicit provider/model is one-off --
   seen.length = 0;
   proxy = await launch(s1);
   try {
@@ -8526,6 +8526,7 @@ test('an explicit known-provider model request bypasses a stored session pin', a
   };
   const pinnedUrl = await startMock('pinned');
   const explicitUrl = await startMock('explicit');
+  const remembered = [];
   const proxy = await startProxy({
     providers: new Map([
       ['pinnedp', { id: 'pinnedp', baseUrl: pinnedUrl, apiKey: 'k', compat: 'openai' }],
@@ -8535,7 +8536,7 @@ test('an explicit known-provider model request bypasses a stored session pin', a
     haikuRoute: { provider: 'pinnedp', modelId: 'm-default' },
     models: [{ id: 'pinnedp/m-pinned' }, { id: 'explicitp/m-explicit' }],
     readSessionModel: (id) => (id === 'sess-explicit' ? { sessionId: id, model: 'claude-code/pinnedp/m-pinned' } : null),
-    rememberSessionModel: () => true,
+    rememberSessionModel: (payload) => { remembered.push(payload); return true; },
   });
   t.after(async () => { await proxy.close(); });
   const res = await fetch(`http://127.0.0.1:${proxy.port}/v1/messages`, {
@@ -8546,6 +8547,100 @@ test('an explicit known-provider model request bypasses a stored session pin', a
   const text = await res.text();
   assert.equal(res.status, 200, text);
   assert.deepEqual(hits, ['explicit:m-explicit'], 'explicit provider/model request beats the stored session pin');
+  assert.equal(remembered.length, 0, 'one-off explicit request does not replace the saved pin');
+});
+
+test('explicit raw model bypasses pin for background and bare-resume default requests', async (t) => {
+  const hits = [];
+  const upstream = http.createServer(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const p = JSON.parse(raw);
+    hits.push(p.model);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ id: 'c1', model: p.model, choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: {} }));
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => upstream.close(r)));
+  const baseUrl = `http://127.0.0.1:${upstream.address().port}/v1`;
+  const baseOpts = {
+    providers: new Map([['pinnedp', { id: 'pinnedp', baseUrl, apiKey: 'k', compat: 'openai' }]]),
+    defaultRoute: { provider: 'pinnedp', modelId: 'm-default' },
+    haikuRoute: { provider: 'pinnedp', modelId: 'm-default' },
+    models: [{ id: 'pinnedp/m-default' }, { id: 'pinnedp/m-pinned' }],
+    readSessionModel: (id) => (id === 'sess-edge' ? { sessionId: id, model: 'claude-code/pinnedp/m-pinned' } : null),
+    rememberSessionModel: () => true,
+  };
+  const cases = [
+    { label: 'background tool-less default raw model', opts: {}, tools: undefined },
+    { label: 'bare resume default raw model', opts: { resumeMode: true }, tools: [{ name: 't', input_schema: { type: 'object' } }] },
+  ];
+  for (const c of cases) {
+    hits.length = 0;
+    const proxy = await startProxy({ ...baseOpts, ...c.opts });
+    try {
+      const res = await fetch(`http://127.0.0.1:${proxy.port}/v1/messages`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-openbridge-session-id': 'sess-edge' },
+        body: JSON.stringify({
+          model: 'pinnedp/m-default', stream: false, max_tokens: 8,
+          ...(c.tools ? { tools: c.tools } : {}),
+          messages: [{ role: 'user', content: 'hi' }],
+        }),
+      });
+      assert.equal(res.status, 200, `${c.label}: ${await res.text()}`);
+      assert.deepEqual(hits, ['m-default'], `${c.label}: explicit raw request must bypass the saved pin`);
+    } finally {
+      await proxy.close();
+    }
+  }
+});
+
+test('one-off explicit raw request does not heal over a usable saved pin after failover', async (t) => {
+  const hits = [];
+  let sessionReads = 0;
+  const remembered = [];
+  const startMock = async (tag, status = 200) => {
+    const server = http.createServer(async (req, res) => {
+      let raw = '';
+      for await (const c of req) raw += c;
+      const p = JSON.parse(raw);
+      hits.push(`${tag}:${p.model}`);
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(status === 200
+        ? { id: 'c1', model: p.model, choices: [{ index: 0, message: { role: 'assistant', content: tag }, finish_reason: 'stop' }], usage: {} }
+        : { error: { message: 'bad credentials' } }));
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    t.after(() => new Promise((resolve) => server.close(resolve)));
+    return `http://127.0.0.1:${server.address().port}/v1`;
+  };
+  const pinnedUrl = await startMock('pinned');
+  const failUrl = await startMock('failing', 401);
+  const proxy = await startProxy({
+    providers: new Map([
+      ['pinnedp', { id: 'pinnedp', baseUrl: pinnedUrl, apiKey: 'k', compat: 'openai' }],
+      ['explicitp', { id: 'explicitp', baseUrl: failUrl, apiKey: 'k', compat: 'openai' }],
+    ]),
+    defaultRoute: { provider: 'pinnedp', modelId: 'm-default' },
+    haikuRoute: { provider: 'pinnedp', modelId: 'm-default' },
+    models: [{ id: 'pinnedp/m-pinned' }, { id: 'explicitp/m-explicit' }],
+    readSessionModel: () => {
+      sessionReads += 1;
+      return sessionReads === 1 ? { sessionId: 'sess-fail-oneoff', model: 'claude-code/pinnedp/m-pinned' } : null;
+    },
+    rememberSessionModel: (payload) => { remembered.push(payload); return true; },
+  });
+  t.after(async () => { await proxy.close(); });
+  const res = await fetch(`http://127.0.0.1:${proxy.port}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-openbridge-session-id': 'sess-fail-oneoff' },
+    body: JSON.stringify({ model: 'explicitp/m-explicit', stream: false, max_tokens: 8, tools: [{ name: 't', input_schema: { type: 'object' } }], messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  const text = await res.text();
+  assert.equal(res.status, 200, text);
+  assert.deepEqual(hits, ['failing:m-explicit', 'pinned:m-default'], 'failover serves the request after the one-off route fails');
+  assert.equal(remembered.length, 0, 'failover from a one-off explicit request does not replace the usable saved pin');
 });
 
 test('routing hardening: custom models, aliases, preferredRoute, CAS, and invalid alias errors', async (t) => {
