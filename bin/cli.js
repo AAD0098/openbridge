@@ -148,6 +148,8 @@ ENVIRONMENT
   OPENBRIDGE_SYNC_TIMEOUT_MS=2000             per-provider live /models timeout
   OPENBRIDGE_SERVE_PROMPT_MAX_CHARS=64000     opencode serve prompt budget in characters
   OPENBRIDGE_SERVE_TIMEOUT_MS=900000          outer timeout for an opencode serve run (default 15 minutes)
+  OPENBRIDGE_SERVE_FIRST_PROGRESS_TIMEOUT_MS=300000  inactivity cap before first serve output (default 5 minutes; bounded by outer timeout)
+  OPENBRIDGE_SERVE_STALL_TIMEOUT_MS=180000            inactivity cap after serve output (default 3 minutes; bounded by outer timeout)
   OPENBRIDGE_NO_UI=1                          disable the animated preflight UI
   OPENBRIDGE_COLOR_DEPTH=4|8|24              force ANSI color depth (16/256/truecolor aliases; NO_COLOR wins)
   OPENBRIDGE_MAX_BODY_BYTES                 max request body in bytes (default 33554432 = 32 MB; larger gets HTTP 413)
