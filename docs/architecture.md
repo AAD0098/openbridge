@@ -180,6 +180,12 @@ Resuming must happen from the terminal. Claude Code's in-session `/resume` goes
 through its background daemon, which does not inherit the local gateway
 environment, so the model cannot be restored that way.
 
+An explicit raw `<provider>/<model>` request bypasses a usable stored session pin
+for that request and does not replace the pin or update the global `lastModel`
+preference; generic aliases (`sonnet`, `haiku`), background helpers, and bare
+`--resume` defaults still restore the pin. If the saved pin's provider is
+unavailable or invalid, a successful explicit/failover route still heals it.
+
 ### Pin self-healing
 
 If a stored session pin points at a provider that now returns 401/403 (expired
@@ -191,9 +197,11 @@ succeeds, so a failed or missing model cannot poison a future resume.
 
 ### Aliases and pin concurrency
 
-`opencode.json[c]` can define `aliases` and `background_model`;
-`OPENBRIDGE_ALIASES` (JSON or `name=provider/model` pairs) supplies per-launch
-aliases. Targets are validated against the connected chat catalog before the
+`opencode.json[c]` can define `aliases` and `background_model`, and accepts
+both `provider` and the legacy `providers` map; OpenBridge merges them into one
+effective `provider` map with `provider` winning within a file and later config
+files winning across files. `OPENBRIDGE_ALIASES` (JSON or
+`name=provider/model` pairs) supplies per-launch aliases. Targets are validated against the connected chat catalog before the
 proxy starts: a missing target raises `INVALID_ALIAS_TARGET`, while a malformed
 map raises `INVALID_ALIAS_CONFIG`. Aliases resolve before built-in tier names,
 so a configured alias wins. Tier detection is anchored to the whole model id

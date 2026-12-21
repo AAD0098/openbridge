@@ -183,6 +183,11 @@ mid-conversation without restarting.
   session restores it — even if other sessions chose different models since.
   The latest explicit foreground choice is also stored as the preferred default
   for new sessions. Only the 100 most recent sessions are kept.
+- A raw `<provider>/<model>` request (for example `google/gemini-2.5-pro`) runs on
+  that model for that request even when the session has a usable saved pin, and
+  does not replace the pin or update the preferred default for new sessions. If
+  the saved pin is unusable, a successful explicit/failover route still heals it.
+  Generic aliases such as `sonnet` or `haiku` still restore the pin.
 - Modern Claude Code launches receive `ANTHROPIC_DEFAULT_MODEL` (never an
   implicit `ANTHROPIC_MODEL`) and an empty isolated `--settings` file, so
   Claude's own `/model` choice remains authoritative; `-m` remains an explicit
@@ -533,7 +538,7 @@ Thanks to everyone who has contributed to **OpenBridge**!
 <!-- contributors:start -->
 <p align="left">
   <a href="https://github.com/d-kavinraja" title="d-kavinraja (122 contributions)"><img src="assets/contributors/d-kavinraja.svg" width="64" height="64" alt="d-kavinraja"></a>
-  <a href="https://github.com/zt90nqm" title="zt90nqm (13 contributions)"><img src="assets/contributors/zt90nqm.svg" width="64" height="64" alt="zt90nqm"></a>
+  <a href="https://github.com/zt90nqm" title="zt90nqm (14 contributions)"><img src="assets/contributors/zt90nqm.svg" width="64" height="64" alt="zt90nqm"></a>
   <a href="https://github.com/liluollk" title="liluollk (10 contributions)"><img src="assets/contributors/liluollk.svg" width="64" height="64" alt="liluollk"></a>
   <a href="https://github.com/jay23606" title="jay23606 (8 contributions)"><img src="assets/contributors/jay23606.svg" width="64" height="64" alt="jay23606"></a>
   <a href="https://github.com/Krish260653" title="Krish260653 (8 contributions)"><img src="assets/contributors/Krish260653.svg" width="64" height="64" alt="Krish260653"></a>
