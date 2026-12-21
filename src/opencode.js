@@ -1137,7 +1137,10 @@ export async function resolveUpstream({ discovery, modelOverride, haikuOverride,
   }
 
   // --- Custom OpenAI-compatible provider selected by opencode.json "model"? ---
-  const custom = findCustomProvider(config);
+  const configProviderId = configModelId && configModelId.includes('/')
+    ? configModelId.slice(0, configModelId.indexOf('/'))
+    : null;
+  const custom = configProviderId ? findCustomProvider(config, configProviderId) : null;
 
   if (custom && configModelId && configModelId.startsWith(custom.id + '/')) {
     const model = configModelId.slice(custom.id.length + 1);

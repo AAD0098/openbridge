@@ -41,6 +41,15 @@ test('mergeOpenCodeConfig normalizes provider and providers with deterministic p
   assert.equal(overlaid.provider.a.name, 'a-project-legacy');
   assert.deepEqual(overlaid.provider.a.options, { timeout: 10, retry: 2 });
   assert.deepEqual(Object.keys(overlaid.provider.a.models).sort(), ['m1', 'm2', 'm3']);
+
+  // Invalid map shapes are ignored rather than throwing or leaking aliases.
+  assert.deepEqual(mergeOpenCodeConfig({}, { provider: [], providers: 'nope' }), {});
+  const scalarProvider = mergeOpenCodeConfig({}, {
+    provider: 'not-a-map',
+    providers: { b: { baseURL: 'http://b.test/v1', models: { mb: {} } } },
+  });
+  assert.equal('providers' in scalarProvider, false);
+  assert.deepEqual(Object.keys(scalarProvider.provider), ['b']);
 });
 
 test('config readers share the merged provider/providers view for unmerged configs', async () => {
@@ -99,6 +108,42 @@ test('config readers share the merged provider/providers view for unmerged confi
   assert.equal(upstream.providerId, 'b');
   assert.equal(upstream.baseUrl, 'http://beta.test/v1');
   assert.equal(upstream.model, 'only-b');
+});
+
+test('mixed provider/providers configs resolve the model-prefixed custom provider and providers-only configs work', async () => {
+  const mixedConfig = {
+    model: 'b/mb',
+    providers: {
+      a: { baseURL: 'http://a.test/v1', apiKey: '«FREEPI_SECRET:SECRET_383»', models: { ma: {} } },
+    },
+    provider: {
+      b: { baseURL: 'http://b.test/v1', apiKey: '«FREEPI_SECRET:SECRET_384»', models: { mb: {} } },
+    },
+  };
+  const mixed = await resolveUpstream({
+    discovery: { config: mixedConfig, auth: {}, modelsCache: {} },
+    env: {},
+  });
+  assert.equal(mixed.kind, 'custom');
+  assert.equal(mixed.providerId, 'b');
+  assert.equal(mixed.baseUrl, 'http://b.test/v1');
+  assert.equal(mixed.model, 'mb');
+
+  const providersOnly = {
+    model: 'a/ma',
+    providers: {
+      a: { baseURL: 'http://a.test/v1', apiKey: '«FREEPI_SECRET:SECRET_385»', models: { ma: {} } },
+    },
+  };
+  const legacy = await resolveUpstream({
+    discovery: { config: providersOnly, auth: {}, modelsCache: {} },
+    env: {},
+  });
+  assert.equal(legacy.kind, 'custom');
+  assert.equal(legacy.providerId, 'a');
+  assert.equal(legacy.baseUrl, 'http://a.test/v1');
+  assert.equal(legacy.model, 'ma');
+  assert.deepEqual(listConnectedProviders({ discovery: { config: providersOnly }, env: {} }).map((p) => p.id), ['a']);
 });
 
 test('loadOpenCodeConfigs merges global provider and project providers in file order', async (t) => {

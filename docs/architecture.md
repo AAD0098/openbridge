@@ -191,9 +191,11 @@ succeeds, so a failed or missing model cannot poison a future resume.
 
 ### Aliases and pin concurrency
 
-`opencode.json[c]` can define `aliases` and `background_model`;
-`OPENBRIDGE_ALIASES` (JSON or `name=provider/model` pairs) supplies per-launch
-aliases. Targets are validated against the connected chat catalog before the
+`opencode.json[c]` can define `aliases` and `background_model`, and accepts
+both `provider` and the legacy `providers` map; OpenBridge merges them into one
+effective `provider` map with `provider` winning within a file and later config
+files winning across files. `OPENBRIDGE_ALIASES` (JSON or
+`name=provider/model` pairs) supplies per-launch aliases. Targets are validated against the connected chat catalog before the
 proxy starts: a missing target raises `INVALID_ALIAS_TARGET`, while a malformed
 map raises `INVALID_ALIAS_CONFIG`. Aliases resolve before built-in tier names,
 so a configured alias wins. Tier detection is anchored to the whole model id
