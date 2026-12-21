@@ -244,7 +244,9 @@ function isGatewayModelValue(value) {
 
 function safeParseObject(text) {
   try {
-    const parsed = JSON.parse(text);
+    // Windows editors may save JSON with a leading UTF-8 BOM; strip it before parsing.
+    const source = typeof text === 'string' && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+    const parsed = JSON.parse(source);
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
   } catch {
     return null;
