@@ -124,7 +124,10 @@ For each request the proxy decides between:
    endpoint with a real user credential. `openai-responses` and
    `google-interactions` models are never sent to `/chat/completions`; they are
    skipped from direct routing or surface a clear unsupported-protocol error.
-   Stream truncation retries once through `opencode serve`.
+   Native Anthropic relays forward safe client `anthropic-*`, `x-claude-code-*`,
+   and `x-stainless-*` headers and default `anthropic-version: 2023-06-01` for
+   both `x-api-key` and bearer auth when the client omits it; client-supplied
+   values win. Stream truncation retries once through `opencode serve`.
 
 Genuine quota refusals return `429 rate_limit_error` with integer `retry-after`,
 `x-should-retry: false`, a human-readable reset time, and honest retry guidance.

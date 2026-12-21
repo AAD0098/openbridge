@@ -1695,6 +1695,7 @@ const SAFE_RELAY_HEADER_RE =
 // is forwarded instead of an allowlist of today's names. Credential headers
 // (`x-api-key`, `authorization`) and hop-by-hop headers never match.
 const NATIVE_FORWARD_HEADER_RE = /^(?:anthropic-[a-z0-9-]+|x-claude-code-[a-z0-9-]+|x-stainless-[a-z0-9-]+)$/i;
+const DEFAULT_ANTHROPIC_VERSION = '2023-06-01';
 
 function collectSafeRelayHeaders(headers, { includeContentType = true } = {}) {
   const out = {};
@@ -1729,12 +1730,17 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
     if (!NATIVE_FORWARD_HEADER_RE.test(name)) continue;
     if (value == null) continue;
     const text = Array.isArray(value) ? value.join(', ') : String(value);
-    if (text) headers[name] = text;
+    if (!text) continue;
+    // Replace any mixed-case provider header of the same name so fetch never
+    // combines duplicate header values.
+    const existing = Object.keys(headers).find((key) => key.toLowerCase() === name);
+    if (existing && existing !== name) delete headers[existing];
+    headers[name] = text;
   }
   // Native Anthropic upstreams require a version header regardless of auth
-  // scheme; default it whenever the client did not send one.
-  if (!headers['anthropic-version']) {
-    headers['anthropic-version'] = '2023-06-01';
+  // scheme; default it whenever neither the client nor provider config sent one.
+  if (!Object.keys(headers).some((key) => key.toLowerCase() === 'anthropic-version')) {
+    headers['anthropic-version'] = DEFAULT_ANTHROPIC_VERSION;
   }
   const sanitizedMessages = Array.isArray(body.messages)
     ? body.messages.map((m) => {
