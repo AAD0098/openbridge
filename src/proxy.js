@@ -453,6 +453,22 @@ function positiveInt(value) {
 }
 
 /**
+ * Reject a malformed `/v1/messages` body before routing or translation:
+ * the body must be a JSON object with a `messages` array of message objects.
+ */
+function validateMessagesBody(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw httpError(400, 'OpenBridge: request body must be a JSON object');
+  }
+  if (!Array.isArray(body.messages)) {
+    throw httpError(400, 'OpenBridge: request body must include a messages array');
+  }
+  if (body.messages.some((message) => !message || typeof message !== 'object' || Array.isArray(message))) {
+    throw httpError(400, 'OpenBridge: each message in request body must be an object');
+  }
+}
+
+/**
  * Reject a malformed `max_tokens` before the request reaches the upstream
  * provider: the value must be a positive, finite, safe integer. An omitted
  * value keeps the translator default; anything else fails with a 400.
@@ -3779,6 +3795,7 @@ async function handleMessages(req, res, opts, log) {
     return;
   }
   try {
+    validateMessagesBody(body);
     validateInlineImages(body, opts);
     validateMaxTokens(body);
   } catch (err) {
