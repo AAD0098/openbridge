@@ -59,7 +59,10 @@ import {
   extractResumeSessionId,
   findClaudeExecutable,
   hasResumeFlag,
+  contextSwitchWarning,
+  contextWindowCompatibilityWarning,
   missingContextWindowNote,
+  resolveLaunchContextTokens,
   readClaudeUserModel,
   runClaude,
   withInitialModel,
@@ -1099,8 +1102,34 @@ async function main() {
   note(`providers: ${[...registry.keys()].join(', ')}`);
   note(`default route: ${servedDefault}`);
   note(`haiku/background route: ${servedHaiku}`);
-  const contextNote = missingContextWindowNote(servedDefault, upstream?.contextTokens);
+  const launchProviderModels = upstream
+    ? sync.models.filter((m) => m && m.provider === upstream.providerId && m.tools !== false)
+    : [];
+  const effectiveContextTokens = resolveLaunchContextTokens({
+    contextTokens: upstream?.contextTokens ?? null,
+    models: launchProviderModels,
+    provider: upstream?.providerId,
+    lockModel: explicitModel,
+  });
+  const contextNote = missingContextWindowNote(servedDefault, effectiveContextTokens);
   if (contextNote) note(`[openbridge] ${contextNote}`);
+  const compatibilityNote = contextWindowCompatibilityWarning({
+    model: servedDefault,
+    contextTokens: effectiveContextTokens,  });
+  if (compatibilityNote) note(`[openbridge] ${compatibilityNote}`);
+  if (verbose) {
+    note(
+      `[openbridge] context selection: request=${servedDefault} window=${effectiveContextTokens ?? 'unset'} mode=${explicitModel ? 'pinned' : 'unpinned'} verify=/context`,
+    );
+  }
+  if (!explicitModel) {
+    const switchNote = contextSwitchWarning({
+      model: servedDefault,
+      contextTokens: effectiveContextTokens,
+      models: sync.models,
+    });
+    if (switchNote) note(`[openbridge] ${switchNote}`);
+  }
   const breakdown = [...providerCounts.entries()]
     .sort((a, b) => a[0].localeCompare(b[0]))
     .map(([provider, count]) => `${provider}:${count}`)
@@ -1171,7 +1200,7 @@ async function main() {
     lockModel: explicitModel,
     model: sessionModel,
     haikuModel: hasRestoredRoute && !routes.small?.explicit ? restoredSession.model : servedHaiku,
-    contextTokens: upstream.contextTokens,
+    contextTokens: effectiveContextTokens,
     interactive,
   });
 

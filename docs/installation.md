@@ -65,6 +65,12 @@ npm install -g github:d-kavinraja/openbridge
 openbridge --version               # verify the upgrade
 ```
 
+After upgrading, exit any Claude Code session started by the old OpenBridge
+process and launch a fresh `openbridge claude`. Claude Code fixes its context
+window at process start, so `/clear` and `/model` cannot apply a corrected
+launch window to an already-running session. Verify the new session with
+`/context`; see [context window stuck at 32.8k](troubleshooting.md#context-window-stuck-at-328k).
+
 ### Uninstall cleanly
 
 ```bash

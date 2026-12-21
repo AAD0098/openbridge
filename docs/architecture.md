@@ -73,7 +73,12 @@ and no API keys are copied or rewritten.
 5. **Start the proxy.** Bind `127.0.0.1:0`; expose `/v1/models` and
    `/v1/messages`.
 6. **Launch Claude Code.** Pass `ANTHROPIC_BASE_URL`, a local token,
-   `ANTHROPIC_DEFAULT_*_MODEL`, and `--settings <isolated file>`. An explicit
+   `ANTHROPIC_DEFAULT_*_MODEL`, and `--settings <isolated file>`. Launch
+   context metadata is forwarded as `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (plus
+   `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` for sub-1M windows); unpinned launches use
+   the narrowest usable provider window above Claude Code's ~33k
+   auto-compaction reserve as a floor, warn if the chosen window is small or can
+   go stale after `/model`, and log the selection under `--verbose`. An explicit
    primary selection sets `ANTHROPIC_MODEL` and supplies `--model` unless
    Claude's own arguments already specify one. An explicit Haiku selection
    sets the child's background model even when restoring a session.
@@ -116,9 +121,14 @@ For each request the proxy decides between:
    deny-all permission rules), pins the model, sends a `msg_`-idempotent
    prompt containing the bounded full conversation history, system instructions
    and client tool definitions, auto-rejects unexpected OpenCode built-in tool
-   permissions, and polls the terminal `idle` state. The response `model`
-   reports the model actually served by OpenCode, and upstream 401/403/404
-   idle errors propagate so normal auth/model failover can run.
+   permissions, and polls the terminal `idle` state. Long prompts keep the
+   newest user turn and capped instruction reminders; trailing system entries
+   become separate capped reminders and oversized tool descriptions/schemas
+   degrade before the user instruction is clipped. Two-phase inactivity caps
+   (first progress and post-progress) fail stalled runs with `SERVE_STALLED`
+   rather than hanging, while cleaning up the temporary session. The response
+   `model` reports the model actually served by OpenCode, and upstream
+   401/403/404 idle errors propagate so normal auth/model failover can run.
 2. **Provider-native lane** — third-party providers call their own
    OpenAI-compatible (`/chat/completions`) or Anthropic-compatible (`/messages`)
    endpoint with a real user credential. `openai-responses` and
@@ -169,8 +179,17 @@ reconciles that session's pin as the effective launch route/default; bare
 `--resume` restores the pin when Claude sends the launch default. Modern launches
 set `ANTHROPIC_DEFAULT_MODEL` and keep launch `--settings` empty (no `model` key),
 so Claude's own `/model` setting outranks the fallback; `-m` locks only that run.
-Route context metadata feeds `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, with
-`CLAUDE_CODE_DISABLE_1M_CONTEXT=1` for sub-1M routes.
+Route context metadata (including display-name slug aliases) feeds
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS`, with `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` for
+sub-1M routes. Unpinned launches use the narrowest usable chat-model window in
+the launch provider's catalog (skipping windows at or below Claude Code's ~33k
+auto-compaction reserve) as a safe floor and warn when in-session `/model`
+switches can hit a different or stale window; `-m` locks the exact launch model
+window. A launch window at or below the reserve keeps its exact truthful value
+and emits a compatibility warning because Claude Code can reject prompts locally
+before OpenBridge sees them. `/clear`, `/model`, and resume never rewrite the
+running process's window; `--verbose` logs the selected window and `/context`
+is the runtime check.
 
 The same file stores `favorites: [{ provider, modelId, addedAt, note? }]`
 (deduplicated case-insensitively, capped at 50). Favorite writes use the shared
@@ -260,10 +279,19 @@ Two failure modes are handled explicitly:
 
 `serveChat` polls an `opencode serve` session until the latest assistant message
 is terminal (its `idle` item, or a stable completed legacy message), rejects on
-timeout rather than returning a partial message, and never mistakes a tool-call
-step for a final answer. The prompt is built from every conversation turn, with
-older turns dropped first when the `OPENBRIDGE_SERVE_PROMPT_MAX_CHARS` budget is
-exceeded; tool-call tags in the final answer become native `tool_use` blocks.
+timeout or inactivity rather than returning a partial message, and never
+mistakes a tool-call step for a final answer. The prompt is built from every
+conversation turn, retaining the newest user turn and capped trailing
+instruction reminders while compressing tool schemas, headers, and older turns
+when the `OPENBRIDGE_SERVE_PROMPT_MAX_CHARS` budget is exceeded; tool-call tags
+in the final answer become native `tool_use` blocks. A run with no progress
+before first output is capped by
+`OPENBRIDGE_SERVE_FIRST_PROGRESS_TIMEOUT_MS` (default 300000), and one that
+stops progressing after output is capped by `OPENBRIDGE_SERVE_STALL_TIMEOUT_MS`
+(default 180000); both are bounded by the outer `OPENBRIDGE_SERVE_TIMEOUT_MS`
+(default 900000). `SERVE_STALLED` becomes a non-retryable 504 before headers or
+a committed `invalid_request_error` plus `message_stop` after headers, and the
+temporary OpenCode session is always deleted in `finally`.
 When a genuine quota refusal is raised, the error carries the upstream status and
 `retryAfterMs` so the proxy can show reset time and retry guidance without
 suggesting Go unless the workspace is entitled.

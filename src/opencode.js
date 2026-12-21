@@ -2381,11 +2381,19 @@ function pickProviderModel(candidates, pid) {
   return best || candidates[0];
 }
 
+const contextLabelSlug = (value) =>
+  String(value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9.]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+
 /** Real context window for a catalog route, or null when the source has no metadata. */
 export function modelContextLimit(models, provider, modelId) {
   const targetProvider = String(provider || '').trim();
   const targetModel = String(modelId || '').trim().replace(/^claude-code\//, '').replace(/\[[^\]]*\]$/, '');
   if (!targetProvider || !targetModel) return null;
+  const targetSlug = contextLabelSlug(targetModel);
   // Another provider's catalog can carry the same model id with real limits
   // (e.g. console-freepi/<model> when only opencode/<model> is in models.json).
   const crossProvider = [];
@@ -2396,7 +2404,11 @@ export function modelContextLimit(models, provider, modelId) {
     const own = String(m.provider || '').trim();
     const collapsed = normalized.startsWith(`${targetProvider}/`) ? normalized.slice(targetProvider.length + 1) : normalized;
     const bare = own && normalized.startsWith(`${own}/`) ? normalized.slice(own.length + 1) : normalized;
-    if (normalized !== targetModel && collapsed !== targetModel && bare !== targetModel) continue;
+    const idMatch = normalized === targetModel || collapsed === targetModel || bare === targetModel;
+    // Display names are frequently turned into slugs by users/config (e.g.
+    // "DeepSeek V4.1 Flash 1214 Free" -> deepseek-v4.1-flash-1214-free).
+    const nameMatch = !idMatch && targetSlug && contextLabelSlug(m.name) === targetSlug;
+    if (!idMatch && !nameMatch) continue;
     const raw = m.context ?? m.context_window ?? m.max_input_tokens ?? m.limit?.context;
     const n = Number(raw);
     const limit = Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
@@ -3029,6 +3041,7 @@ const SERVE_BRIDGE_PROMPT =
 const SERVE_TEXT_ONLY_PROMPT =
   'No client tools are available for this request. Reply directly in plain text and do not call any OpenCode built-in tools.';
 const DEFAULT_SERVE_PROMPT_MAX_CHARS = 64000;
+const SERVE_REMINDER_MAX_CHARS = 4000;
 const SERVE_TOOL_CALL_OPEN = '<openbridge_tool_call>';
 const SERVE_TOOL_CALL_CLOSE = '</openbridge_tool_call>';
 
@@ -3094,8 +3107,9 @@ function serveEnabledTools(body) {
   }));
 }
 
-/** JSON description of available tools, shrinking descriptions to fit the budget. */
+/** JSON description of available tools, shrinking descriptions/schemas to fit the budget. */
 function serializeServeToolsForPrompt(tools, maxChars) {
+  const fits = (value) => value.length <= maxChars;
   for (const descriptionLimit of [600, 240, 100, 0]) {
     const listed = tools.map((t) => {
       const entry = { name: t.name };
@@ -3109,9 +3123,23 @@ function serializeServeToolsForPrompt(tools, maxChars) {
       return entry;
     });
     const text = JSON.stringify(listed);
-    if (text.length <= maxChars) return text;
+    if (fits(text)) return text;
   }
-  return JSON.stringify(tools.map((t) => ({ name: t.name, input_schema: t.input_schema })));
+  const minimalSchemas = JSON.stringify(tools.map((t) => ({ name: t.name, input_schema: t.input_schema })));
+  if (fits(minimalSchemas)) return minimalSchemas;
+  const objectSchemas = JSON.stringify(
+    tools.map((t) => ({ name: t.name, input_schema: { type: 'object', properties: {} } })),
+  );
+  if (fits(objectSchemas)) return objectSchemas;
+  const namesOnly = JSON.stringify(tools.map((t) => t.name));
+  if (fits(namesOnly)) return namesOnly;
+  const kept = [];
+  for (const t of tools) {
+    const next = JSON.stringify([...kept, t.name]);
+    if (!fits(next)) break;
+    kept.push(t.name);
+  }
+  return JSON.stringify(kept);
 }
 
 /** Instructions that let the model call Claude Code's tools via tagged JSON. */
@@ -3180,8 +3208,10 @@ function inlineMessageText(content) {
  * prompt is plain text, so a trailing system notice would otherwise become the
  * last `User:` block and models would answer the notice instead of the user's
  * message (observed: the user's "2" was ignored because the trailing skills
- * notice came last). Fold each system entry into the nearest user turn as a
- * `<system-reminder>` prefix, keeping the user's own text at the end.
+ * notice came last). Keep each inline system reminder as a separate,
+ * independently capped `<system-reminder>` block placed before its user turn,
+ * so the user's own text stays last and a huge reminder can never displace the
+ * user instruction during prompt fitting.
  */
 function foldInlineSystemMessagesForServe(messages) {
   const list = Array.isArray(messages) ? messages.map((m) => (m && typeof m === 'object' ? m : null)) : [];
@@ -3229,16 +3259,17 @@ function foldInlineSystemMessagesForServe(messages) {
   const out = [];
   list.forEach((m, i) => {
     if (!m || consumed.has(i)) return;
-    let msg = m;
     const extra = notes.get(i);
     if (extra && extra.length) {
-      const reminder = extra.map((t) => `<system-reminder>\n${t}\n</system-reminder>`).join('\n\n');
-      const content = msg.content;
-      if (typeof content === 'string') msg = { ...msg, content: content ? `${reminder}\n\n${content}` : reminder };
-      else if (Array.isArray(content)) msg = { ...msg, content: [{ type: 'text', text: reminder }, ...content] };
-      else msg = { ...msg, content: reminder };
+      const combined = truncateMiddle(extra.join('\n\n'), SERVE_REMINDER_MAX_CHARS).trim();
+      if (combined) {
+        out.push({
+          role: 'system',
+          content: [{ type: 'text', text: `<system-reminder>\n${combined}\n</system-reminder>` }],
+        });
+      }
     }
-    out.push(msg);
+    out.push(m);
   });
   return out;
 }
@@ -3285,20 +3316,34 @@ function serveTranscriptEntry(msg) {
 }
 
 /** Keep the newest transcript entries and fit inside maxChars. */
-function fitServePrompt(header, entries, maxChars) {
+function fitServePromptDetailed(header, entries, maxChars) {
   const sep = '\n\n';
   const cleanHeader = header ? String(header).trim() : '';
   const cleanEntries = entries.filter(Boolean);
   if (!cleanHeader && cleanEntries.length === 1) {
     const single = cleanEntries[0];
-    return single.length > maxChars ? single.slice(0, maxChars) : single;
+    const clipped = single.length > maxChars;
+    return {
+      prompt: clipped ? single.slice(0, maxChars) : single,
+      newestUserTrimmed: clipped,
+      omitted: false,
+      headerClipped: false,
+    };
   }
   const headerBlock = cleanHeader;
   const headerCost = headerBlock ? headerBlock.length + sep.length : 0;
-  if (headerCost >= maxChars) return headerBlock.slice(0, maxChars);
+  if (headerCost >= maxChars) {
+    return {
+      prompt: headerBlock.slice(0, maxChars),
+      newestUserTrimmed: cleanEntries.length > 0,
+      omitted: cleanEntries.length > 0,
+      headerClipped: true,
+    };
+  }
   const available = maxChars - headerCost;
   const kept = [];
   let used = 0;
+  let newestUserTrimmed = false;
   for (let i = cleanEntries.length - 1; i >= 0; i -= 1) {
     const entry = cleanEntries[i];
     const cost = entry.length + (kept.length ? sep.length : 0);
@@ -3309,7 +3354,12 @@ function fitServePrompt(header, entries, maxChars) {
     }
     if (!kept.length) {
       const room = Math.max(0, available);
-      if (room > 1) kept.unshift(entry.length > room ? `${entry.slice(0, room - 1)}…` : entry);
+      if (room > 1) {
+        newestUserTrimmed = entry.length > room;
+        kept.unshift(newestUserTrimmed ? `${entry.slice(0, room - 1)}…` : entry);
+      } else {
+        newestUserTrimmed = entry.length > 0;
+      }
       used = room;
     }
     break;
@@ -3317,9 +3367,13 @@ function fitServePrompt(header, entries, maxChars) {
   const omitted = kept.length < cleanEntries.length ? '[...earlier conversation omitted to fit the context budget...]' : '';
   const body = [omitted, ...kept].filter(Boolean).join(sep);
   let prompt = [headerBlock, body].filter(Boolean).join(sep).trim();
-  if (prompt.length > maxChars) prompt = prompt.slice(0, maxChars);
+  let headerClipped = false;
+  if (prompt.length > maxChars) {
+    prompt = prompt.slice(0, maxChars);
+    headerClipped = true;
+  }
   if (!prompt) prompt = 'Please continue.';
-  return prompt;
+  return { prompt, newestUserTrimmed, omitted: Boolean(omitted), headerClipped };
 }
 
 /**
@@ -3328,10 +3382,11 @@ function fitServePrompt(header, entries, maxChars) {
  * (user/assistant text plus tool calls and tool results) is preserved in order,
  * Claude Code local-command/control blocks are stripped, the system prompt is
  * included in a bounded form, and client tools are advertised with a tagged
- * JSON tool-call protocol. When the budget is exceeded, older turns are dropped
- * first and the newest turn is always retained.
+ * JSON tool-call protocol. When the budget is exceeded, older turns, reminders,
+ * and oversized tool/system headers are trimmed first; the newest user turn is
+ * always retained before them.
  */
-export function anthropicPromptText(body, options = {}) {
+function buildServePrompt(body, options = {}) {
   const maxChars = servePromptMaxChars(options);
   const messages = foldInlineSystemMessagesForServe(Array.isArray(body?.messages) ? body.messages : []);
   const systemText = anthropicSystemText(body?.system);
@@ -3341,24 +3396,58 @@ export function anthropicPromptText(body, options = {}) {
   // Simple one-turn, no-system, no-tools request: keep the plain prompt.
   if (!systemText && !tools.length && entries.length <= 1) {
     const single = entries[0] ? entries[0].replace(/^User:\n/, '') : '';
-    return fitServePrompt('', single ? [single] : [], maxChars);
+    const fitted = fitServePromptDetailed('', single ? [single] : [], maxChars);
+    const prompt = fitted.prompt.trim() || 'Please continue.';
+    return {
+      text: prompt,
+      truncated: fitted.omitted || fitted.newestUserTrimmed || fitted.headerClipped,
+      newestUserTrimmed: fitted.newestUserTrimmed,
+    };
   }
 
   const systemCap = Math.min(12000, Math.max(256, Math.floor(maxChars * 0.2)));
   const toolsCap = Math.min(36000, Math.max(512, Math.floor(maxChars * 0.55)));
-  const headerParts = [SERVE_BRIDGE_PROMPT];
-  if (systemText) {
-    headerParts.push(`## System instructions (from Claude Code)\n${truncateMiddle(systemText, systemCap)}`);
+  const buildHeader = (sysCap, toolCap) => {
+    const headerParts = [SERVE_BRIDGE_PROMPT];
+    if (systemText) {
+      headerParts.push(`## System instructions (from Claude Code)\n${truncateMiddle(systemText, sysCap)}`);
+    }
+    if (tools.length) {
+      headerParts.push(serveToolSection(tools, body?.tool_choice, toolCap));
+    } else {
+      headerParts.push(SERVE_TEXT_ONLY_PROMPT);
+    }
+    const historyLabel = '## Conversation history';
+    return `${headerParts.join('\n\n')}\n\n${historyLabel}`;
+  };
+  let fitted = fitServePromptDetailed(buildHeader(systemCap, toolsCap), entries, maxChars);
+  if (fitted.newestUserTrimmed) {
+    // The newest user turn alone exceeds the remaining budget: compress
+    // low-priority tool/system headers before slicing the user instruction.
+    const reducedCaps = [
+      [systemCap, Math.min(toolsCap, 4000)],
+      [Math.min(systemCap, 4000), 2000],
+      [1024, 512],
+    ];
+    for (const [sysCap, toolCap] of reducedCaps) {
+      const candidate = fitServePromptDetailed(buildHeader(sysCap, toolCap), entries, maxChars);
+      if (!candidate.newestUserTrimmed) {
+        fitted = candidate;
+        break;
+      }
+      if (candidate.prompt.length > fitted.prompt.length) fitted = candidate;
+    }
   }
-  if (tools.length) {
-    headerParts.push(serveToolSection(tools, body?.tool_choice, toolsCap));
-  } else {
-    headerParts.push(SERVE_TEXT_ONLY_PROMPT);
-  }
-  const historyLabel = '## Conversation history';
-  const header = `${headerParts.join('\n\n')}\n\n${historyLabel}`;
-  const prompt = fitServePrompt(header, entries, maxChars);
-  return prompt.trim() || 'Please continue.';
+  const prompt = fitted.prompt.trim() || 'Please continue.';
+  return {
+    text: prompt,
+    truncated: fitted.omitted || fitted.newestUserTrimmed || fitted.headerClipped,
+    newestUserTrimmed: fitted.newestUserTrimmed,
+  };
+}
+
+export function anthropicPromptText(body, options = {}) {
+  return buildServePrompt(body, options).text;
 }
 
 /**
@@ -3668,6 +3757,8 @@ function serveErrorRetryAfterMs(detail) {
 }
 
 export const DEFAULT_SERVE_TIMEOUT_MS = 900000;
+export const DEFAULT_SERVE_FIRST_PROGRESS_TIMEOUT_MS = 300000;
+export const DEFAULT_SERVE_STALL_TIMEOUT_MS = 180000;
 const MIN_SERVE_TIMEOUT_MS = 100;
 const MAX_SERVE_TIMEOUT_MS = 3600000;
 const MAX_CONSECUTIVE_SERVE_POLL_FAILURES = 3;
@@ -3679,6 +3770,28 @@ export function resolveServeTimeoutMs(env = process.env) {
   const n = Number(raw);
   if (!Number.isFinite(n)) return DEFAULT_SERVE_TIMEOUT_MS;
   return Math.min(MAX_SERVE_TIMEOUT_MS, Math.max(MIN_SERVE_TIMEOUT_MS, Math.floor(n)));
+}
+
+function resolveServeInactivityTimeout(env, name, fallback, outerTimeoutMs) {
+  const outerRaw = Number(outerTimeoutMs);
+  const outer = Number.isFinite(outerRaw) && outerRaw > 0 ? Math.floor(outerRaw) : DEFAULT_SERVE_TIMEOUT_MS;
+  const raw = env && env[name];
+  let value = fallback;
+  if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+    const n = Number(raw);
+    if (Number.isFinite(n)) value = Math.min(MAX_SERVE_TIMEOUT_MS, Math.max(MIN_SERVE_TIMEOUT_MS, Math.floor(n)));
+  }
+  return Math.min(value, outer);
+}
+
+/** Resolve the zero-progress inactivity cap from OPENBRIDGE_SERVE_FIRST_PROGRESS_TIMEOUT_MS. */
+export function resolveServeFirstProgressTimeoutMs(env = process.env, outerTimeoutMs = DEFAULT_SERVE_TIMEOUT_MS) {
+  return resolveServeInactivityTimeout(env, 'OPENBRIDGE_SERVE_FIRST_PROGRESS_TIMEOUT_MS', DEFAULT_SERVE_FIRST_PROGRESS_TIMEOUT_MS, outerTimeoutMs);
+}
+
+/** Resolve the post-progress inactivity cap from OPENBRIDGE_SERVE_STALL_TIMEOUT_MS. */
+export function resolveServeStallTimeoutMs(env = process.env, outerTimeoutMs = DEFAULT_SERVE_TIMEOUT_MS) {
+  return resolveServeInactivityTimeout(env, 'OPENBRIDGE_SERVE_STALL_TIMEOUT_MS', DEFAULT_SERVE_STALL_TIMEOUT_MS, outerTimeoutMs);
 }
 
 /**
@@ -3699,6 +3812,8 @@ export async function serveChat({
   fetchImpl = fetch,
   timeoutMs = resolveServeTimeoutMs(),
   pollMs = 750,
+  firstProgressTimeoutMs = null,
+  stallTimeoutMs = null,
   requestTimeoutMs = 15000,
   enqueueTimeoutMs = requestTimeoutMs,
   deleteTimeoutMs = 5000,
@@ -3712,6 +3827,48 @@ export async function serveChat({
   const headers = serveHeaders(server.password);
   const base = server.url;
   const allowedTools = serveEnabledTools(body);
+  const outerTimeoutMs =
+    Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Math.floor(Number(timeoutMs)) : DEFAULT_SERVE_TIMEOUT_MS;
+  const clampInactivity = (raw, fallback) => {
+    const n = Number(raw);
+    const value = Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+    return Math.min(outerTimeoutMs, Math.max(MIN_SERVE_TIMEOUT_MS, value));
+  };
+  const firstProgressCap = clampInactivity(
+    firstProgressTimeoutMs === null || firstProgressTimeoutMs === undefined
+      ? resolveServeFirstProgressTimeoutMs(process.env, outerTimeoutMs)
+      : firstProgressTimeoutMs,
+    DEFAULT_SERVE_FIRST_PROGRESS_TIMEOUT_MS,
+  );
+  const stallCap = clampInactivity(
+    stallTimeoutMs === null || stallTimeoutMs === undefined
+      ? resolveServeStallTimeoutMs(process.env, outerTimeoutMs)
+      : stallTimeoutMs,
+    DEFAULT_SERVE_STALL_TIMEOUT_MS,
+  );
+  let sessionTitle = '';
+  let pollStartedAt = null;
+  let lastProgressAt = 0;
+  let progressStarted = false;
+  let progressSignature = '';
+  let lastMsgId = null;
+  let partialChars = 0;
+  let promptInfo = { chars: 0, truncated: false, newestUserTrimmed: false };
+  const logServeDiagnostic = (reason, phase, idleMs = 0) => {
+    const payload = {
+      model: modelId,
+      promptChars: promptInfo.chars,
+      truncated: promptInfo.truncated,
+      newestUserTrimmed: promptInfo.newestUserTrimmed,
+      elapsedMs: pollStartedAt === null ? 0 : Math.max(0, Date.now() - pollStartedAt),
+      idleMs: Math.max(0, Math.floor(idleMs)),
+      phase,
+      lastMsgId: lastMsgId || null,
+      partialChars,
+      sessionTitle,
+    };
+    log(`[openbridge] opencode serve ${reason} ${JSON.stringify(payload)}`);
+  };
 
   const describeCause = (err) => {
     const cause = err && err.cause;
@@ -3956,7 +4113,7 @@ export async function serveChat({
     checkCancelled();
     // Plain session creation only: deny-all permission rules make the
     // OpenCode gateway refuse free-tier runs with a false 429 FreeUsageLimit.
-    const sessionTitle = `openbridge:${randomUUID()}`;
+    sessionTitle = `openbridge:${randomUUID()}`;
     let created;
     const createSession = (extra = {}) =>
       call('POST', '/api/session', { title: sessionTitle, ...extra });
@@ -4000,7 +4157,9 @@ export async function serveChat({
     }
 
     checkCancelled();
-    const text = anthropicPromptText(body);
+    const builtPrompt = buildServePrompt(body);
+    const text = builtPrompt.text;
+    promptInfo = { chars: text.length, truncated: builtPrompt.truncated, newestUserTrimmed: builtPrompt.newestUserTrimmed };
     const promptId = `msg_${randomUUID().replace(/-/g, '').slice(0, 24)}`;
     const promptTimeoutMs =
       Number.isFinite(enqueueTimeoutMs) && enqueueTimeoutMs > 0 ? enqueueTimeoutMs : requestTimeoutMs;
@@ -4019,8 +4178,13 @@ export async function serveChat({
       });
     }
 
-    const pollStartedAt = Date.now();
-    const deadline = pollStartedAt + timeoutMs;
+    pollStartedAt = Date.now();
+    const deadline = pollStartedAt + outerTimeoutMs;
+    lastProgressAt = pollStartedAt;
+    progressStarted = false;
+    progressSignature = '';
+    lastMsgId = null;
+    partialChars = 0;
     let lastText = '';
     let stableCompleteKey = null;
     let consecutivePollFailures = 0;
@@ -4114,6 +4278,63 @@ export async function serveChat({
         }
       }
     };
+    const updateProgress = (ordered) => {
+      const assistants = ordered.filter((item) => serveMessageKind(item) === 'assistant');
+      let textChars = 0;
+      let reasoningChars = 0;
+      let toolSteps = 0;
+      let assistantId = null;
+      for (const item of assistants) {
+        const id = item.id || item.info?.id || null;
+        if (id) assistantId = id;
+        textChars += rawAssistantText(item).length;
+        reasoningChars += rawAssistantReasoning(item).length;
+        serveMessageParts(item).forEach((part, index) => {
+          if (serveToolPartInfo(part, index)) toolSteps += 1;
+        });
+      }
+      const idle = serveIdleItem(ordered);
+      const errorState = ordered.some(
+        (item) => Boolean(item?.error || item?.info?.error || item?.state?.error),
+      );
+      const statusKey = ordered
+        .map((item) => `${serveMessageKind(item)}:${item?.outcome || ''}:${item?.error || item?.info?.error ? 1 : 0}`)
+        .join(',');
+      const hasProgress = textChars > 0 || reasoningChars > 0 || toolSteps > 0;
+      const signature = `${assistantId || ''}|${assistants.length}|${textChars}|${reasoningChars}|${toolSteps}|${idle ? `idle:${idle.outcome || ''}` : ''}|${errorState ? 'error' : ''}|${statusKey}`;
+      if (signature !== progressSignature) {
+        progressSignature = signature;
+        lastProgressAt = Date.now();
+        if (hasProgress) progressStarted = true;
+      }
+      lastMsgId = assistantId;
+      partialChars = textChars + reasoningChars;
+      return hasProgress;
+    };
+    const assertNotStalled = () => {
+      const now = Date.now();
+      if (pollStartedAt === null || now >= deadline) return;
+      const phase = progressStarted ? 'mid_stream' : 'first_progress';
+      const timeoutMsForPhase = progressStarted ? stallCap : firstProgressCap;
+      const idleMs = Math.max(0, now - lastProgressAt);
+      if (idleMs < timeoutMsForPhase) return;
+      logServeDiagnostic('stalled', phase, idleMs);
+      const error = new OpenBridgeError(
+        phase === 'first_progress'
+          ? `opencode serve stalled before first output after ${timeoutMsForPhase}ms`
+          : `opencode serve stopped progressing after ${timeoutMsForPhase}ms`,
+        {
+          code: 'SERVE_STALLED',
+          phase,
+          elapsedMs: now - pollStartedAt,
+          idleMs,
+          timeoutMs: timeoutMsForPhase,
+          lastMessageId: lastMsgId,
+          partialChars,
+        },
+      );
+      throw error;
+    };
     // A long run that ends with a plain text answer and no
     // <openbridge_tool_call> blocks is worth a log line: it explains a long
     // quiet turn that never reached Claude Code's tool loop.
@@ -4131,6 +4352,7 @@ export async function serveChat({
       checkCancelled();
       await Promise.race([waitPoll(pollMs), bridgeSettled]);
       checkCancelled();
+      if (Date.now() >= deadline) break;
       // A tool call arrived over the MCP bridge: end this OpenCode run now and
       // hand the call(s) to Claude Code for approval and execution.
       if (bridgeCalls.length) {
@@ -4175,6 +4397,7 @@ export async function serveChat({
           `[openbridge] opencode serve message poll failed (${consecutivePollFailures}/${MAX_CONSECUTIVE_SERVE_POLL_FAILURES}): ${err.message}`,
         );
         if (consecutivePollFailures >= MAX_CONSECUTIVE_SERVE_POLL_FAILURES) throw err;
+        assertNotStalled();
         continue;
       }
       if (!listed.ok) {
@@ -4191,6 +4414,7 @@ export async function serveChat({
         if (consecutivePollFailures >= MAX_CONSECUTIVE_SERVE_POLL_FAILURES || [401, 403, 404].includes(listed.status)) {
           throw pollError;
         }
+        assertNotStalled();
         continue;
       }
       consecutivePollFailures = 0;
@@ -4199,12 +4423,16 @@ export async function serveChat({
         : Array.isArray(listed.json)
           ? listed.json
           : [];
-      if (!items.length) continue;
+      if (!items.length) {
+        assertNotStalled();
+        continue;
+      }
       // The list order is deployment-dependent (v2.6.0 is newest-first by
       // default), so chronological order is rebuilt from timestamps and every
       // decision below reads the normalized list.
       const ordered = orderServeMessages(items);
       emitProgress(ordered);
+      updateProgress(ordered);
       const textOut = latestAssistantText(ordered);
       if (textOut) lastText = textOut;
 
@@ -4222,6 +4450,7 @@ export async function serveChat({
           log(
             `[openbridge] rejected internal OpenCode tool request (${pending.label}); only Claude Code client tools run in this session`,
           );
+          assertNotStalled();
           continue;
         }
         throw new OpenBridgeError(
@@ -4296,6 +4525,7 @@ export async function serveChat({
           const key = `${serveMessageCreated(newest) ?? ''}|${messageKey}|${finalText}`;
           if (key !== stableCompleteKey) {
             stableCompleteKey = key;
+            assertNotStalled();
             continue;
           }
           const served = parseServeToolCalls(finalText, allowedTools);
@@ -4311,13 +4541,27 @@ export async function serveChat({
       } else {
         stableCompleteKey = null;
       }
+      assertNotStalled();
     }
+    const timeoutPhase = progressStarted ? 'mid_stream' : 'first_progress';
+    const timeoutIdleMs = Math.max(0, Date.now() - lastProgressAt);
+    logServeDiagnostic('timeout', timeoutPhase, timeoutIdleMs);
     throw new OpenBridgeError('opencode serve did not answer before the timeout', {
       code: 'SERVE_TIMEOUT',
-      timeoutMs,
+      timeoutMs: outerTimeoutMs,
       elapsedMs: Date.now() - pollStartedAt,
+      idleMs: timeoutIdleMs,
+      phase: timeoutPhase,
+      lastMessageId: lastMsgId,
+      partialChars,
       hint: lastText ? `last partial message: ${lastText.slice(0, 120)}` : undefined,
     });
+  } catch (err) {
+    if (pollStartedAt !== null && err && err.code !== 'SERVE_TIMEOUT' && err.code !== 'SERVE_STALLED') {
+      const phase = progressStarted ? 'mid_stream' : 'first_progress';
+      logServeDiagnostic(err.code === 'SERVE_CANCELLED' ? 'cancelled' : 'aborted', phase, Date.now() - lastProgressAt);
+    }
+    throw err;
   } finally {
     if (bridgeSettleTimer) clearTimeout(bridgeSettleTimer);
     settleBridgeCalls?.();

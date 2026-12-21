@@ -216,10 +216,20 @@ keyless public lane.
   sends deny-all session permissions (which caused a false 429 on free models).
 - **Tool calls** — Claude Code's tool definitions and full conversation history
   are serialized into the serve prompt, and tagged `<openbridge_tool_call>`
-  replies become native `tool_use` blocks. If a model tries to call an OpenCode
-  built-in tool instead, the permission is auto-rejected and reported as
+  replies become native `tool_use` blocks. The newest user turn and instruction
+  reminders are preserved; when the budget is tight, tool schemas and older
+  turns are compressed first. If a model tries to call an OpenCode built-in
+  tool instead, the permission is auto-rejected and reported as
   `SERVE_PERMISSION_REJECTED`; raise `OPENBRIDGE_SERVE_PROMPT_MAX_CHARS` if a
-  long transcript is being truncated (older turns are dropped first).
+  long transcript is being truncated.
+- **Stalled `opencode serve` run** — a run that makes no progress before first
+  output (default 5 minutes) or stops progressing mid-stream (default 3
+  minutes) fails with `SERVE_STALLED` instead of hanging; the outer
+  `OPENBRIDGE_SERVE_TIMEOUT_MS` (default 15 minutes) still bounds the whole run.
+  Tune with `OPENBRIDGE_SERVE_FIRST_PROGRESS_TIMEOUT_MS` and
+  `OPENBRIDGE_SERVE_STALL_TIMEOUT_MS`; a pre-header error is a non-retryable
+  504, and after headers a non-retryable SSE error closes cleanly with
+  `message_stop`.
 - **Truncated foreground stream** — retried once through `opencode serve`; if
   that also fails you get one structured error instead of a half answer.
 - **Background/alias requests** — buffered, so a dropped stream cannot inject a
@@ -237,6 +247,45 @@ keyless public lane.
 - **Series of requests after a model/provider change** — run
   `openbridge --refresh --list` to bypass the 5-minute live catalog cache and
   `opencode models` cache.
+
+## Context window stuck at 32.8k
+
+Symptoms:
+
+- Claude Code shows `Prompt is too long` immediately after `/clear`,
+  `/model`, or a large skill prompt, sometimes with `automatic compaction
+  failed`; no request reaches OpenBridge.
+- `/context` shows a window of `32.8k`, `Autocompact buffer 33k (100.7%)`, and no
+  free space, even though the selected model's real context window (for example
+  Iceman 262,144 or Savant 4,194,304) is much larger.
+
+Cause: Claude Code fixes the context window when the process starts. A launch
+window of 32768 tokens displays as 32.8k; Claude Code's ~33k auto-compaction
+reserve then consumes the entire window, so prompts are rejected locally before
+OpenBridge receives an HTTP request. `/clear` clears conversation history,
+`/model` only changes the request model, and resume does not rewrite the
+launch window.
+
+Recovery:
+
+1. Exit the affected Claude Code session completely, then start a new
+   `openbridge claude` process. Do not rely on `/clear`, `/model`, or resume to
+   change an already-running process's window.
+2. Run `/context` in the new session and verify the effective window has free
+   space and the autocompact buffer is not at 100%. For example, corrected
+   unpinned Iceman launches show 200k with ~156k free space.
+3. Unpinned launches use the narrowest usable chat-model window in the launch
+   provider's catalog, skipping windows at or below Claude Code's ~33k reserve.
+   Use `openbridge claude -m <provider>/<model>` to lock that model's exact
+   window; verify with `/context` afterwards.
+4. Avoid launching models whose actual window is at or below ~33k with Claude
+   Code. OpenBridge prints a compatibility warning when the selected window
+   cannot leave usable input space; if the launch model itself is small, its
+   exact truthful window is kept rather than inflated.
+5. Run with `--verbose` to see the startup line
+   `[openbridge] context selection: request=... window=... mode=... verify=/context`.
+   If an old session still shows 32.8k, it was started before the upgrade or
+   inherited an old launch window; start a fresh process.
 
 ## Slow startup
 

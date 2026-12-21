@@ -20,6 +20,8 @@ import {
   applyConfigFilters,
   candidateDirs,
   CURATED_ZEN_FREE_MODELS,
+  DEFAULT_SERVE_FIRST_PROGRESS_TIMEOUT_MS,
+  DEFAULT_SERVE_STALL_TIMEOUT_MS,
   DEFAULT_SERVE_TIMEOUT_MS,
   detectInstallation,
   detectOpencodeCliVersion,
@@ -56,6 +58,8 @@ import {
   rememberSessionModelAsync,
   removeFavorite, resetStats,
   resolveModelAliases,
+  resolveServeFirstProgressTimeoutMs,
+  resolveServeStallTimeoutMs,
   resolveServeTimeoutMs,
   providerConnection,
   resolveUpstream,
@@ -106,6 +110,9 @@ import {
 import {
   buildClaudeEnv,
   claudeUserSettingsPath,
+  contextSwitchWarning,
+  contextWindowCompatibilityWarning,
+  resolveLaunchContextTokens,
   createClaudeSettingsGuard,
   createLaunchSettings,
   extractResumeSessionId,
@@ -1448,7 +1455,7 @@ test('cli: --version, --help, unknown flag, and no-command behaviors', () => {
 
   const v = run(['--version']);
   assert.equal(v.status, 0);
-  assert.match(v.stdout, /^openbridge 0.2.1/);
+  assert.match(v.stdout, /^openbridge 0.2.2/);
 
   const h = run(['--help']);
   assert.equal(h.status, 0);
@@ -1468,7 +1475,7 @@ test('cli: --version, --help, unknown flag, and no-command behaviors', () => {
   assert.match(helpAlias.stdout, /USAGE/);
   const versionAlias = run(['version']);
   assert.equal(versionAlias.status, 0);
-  assert.match(versionAlias.stdout, /^openbridge 0.2.1/);
+  assert.match(versionAlias.stdout, /^openbridge 0.2.2/);
 
   const versionHelp = run(['version', '-h']);
   assert.equal(versionHelp.status, 0);
@@ -2383,7 +2390,7 @@ test('cli entrypoint: main() runs when bin/cli.js is invoked through a symlink (
   // realpath fix the entrypoint guard mismatched and main() never ran.
   const run = spawnSync(process.execPath, [join(link, 'bin', 'cli.js'), '--version'], { encoding: 'utf8' });
   assert.equal(run.status, 0);
-  assert.match(run.stdout, /^openbridge 0.2.1/);
+  assert.match(run.stdout, /^openbridge 0.2.2/);
 });
 
 
@@ -2623,7 +2630,7 @@ test('splitModelRef: provider prefixes and served discovery ids', () => {
 
 test('ui: lowercase openbridge wordmark, royal-blue arch, immediate draw/pulse animation, guards, spinners, summary + cursor restore', async () => {
   // --- Version is read dynamically from package.json ------------------------
-  assert.equal(UI_VERSION, '0.2.1');
+  assert.equal(UI_VERSION, '0.2.2');
 
   // --- Banner structure: lowercase 6-row wordmark, curved arch, metadata ----
   assert.equal(WORDMARK_ROWS.length, 6, '6-row lowercase wordmark with ascenders/descenders');
@@ -2641,7 +2648,7 @@ test('ui: lowercase openbridge wordmark, royal-blue arch, immediate draw/pulse a
   assert.ok(ARCH_ROWS.join('').includes('█') && ARCH_ROWS.join('').includes('▀') && ARCH_ROWS.join('').includes('▄'));
   const topRowAt = (col) => ARCH_ROWS.findIndex((row) => ([...row][col] || ' ').trim() !== '');
   assert.ok(topRowAt(Math.floor(WORDMARK_WIDTH / 2)) < topRowAt(0), 'arch rises in the center and spans under the wordmark');
-  const expectedMeta = 'Zero-Config Gateway for Claude Code  ·  openbridge v0.2.1';
+  const expectedMeta = 'Zero-Config Gateway for Claude Code  ·  openbridge v0.2.2';
   assert.equal(lines[9], expectedMeta);
   assert.equal(BANNER_SUBTITLE, 'Zero-Config Gateway for Claude Code');
   assert.equal(metadataLine(), expectedMeta);
@@ -2776,7 +2783,7 @@ test('ui: lowercase openbridge wordmark, royal-blue arch, immediate draw/pulse a
   // Every gathered detail appears in the summary panel.
   for (const expected of [
     'OPENBRIDGE',
-    'v0.2.1',
+    'v0.2.2',
     'Installed',
     'v9.9.9',
     '/opt/opencode/bin/opencode',
@@ -3245,7 +3252,7 @@ test('ui: non-TTY / -p plain fallback has no ANSI or CR and keeps details', asyn
   assert.ok(out.includes('[openbridge]'));
   assert.ok(!out.includes('\x1b['), 'no ANSI escapes when disabled');
   assert.ok(!out.includes('\r'), 'no carriage returns when disabled');
-  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.1'), 'plain settled banner frame printed once');
+  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.2'), 'plain settled banner frame printed once');
   assert.ok(out.includes(ARCH_ROWS[1].trimEnd()), 'plain banner includes the bridge arch');
   for (const expected of [
     '/bin/opencode',
@@ -3290,8 +3297,8 @@ test('banner guards: CI/NO_COLOR/TERM=dumb static frames, narrow TTY animation, 
   await ui.banner();
   let out = stream.chunks.join('');
   assert.ok(!out.includes('\x1b['), 'CI frame has no ANSI/cursor controls');
-  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.1'));
-  assert.equal((out.match(/openbridge v0.2.1/g) || []).length, 1, 'CI prints the settled frame once');
+  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.2'));
+  assert.equal((out.match(/openbridge v0.2.2/g) || []).length, 1, 'CI prints the settled frame once');
   assert.ok(out.includes(ARCH_ROWS[1].trimEnd()));
 
   // NO_COLOR on a TTY: clean uncolored fallback, no ANSI escapes.
@@ -3300,7 +3307,7 @@ test('banner guards: CI/NO_COLOR/TERM=dumb static frames, narrow TTY animation, 
   await ui.banner();
   out = stream.chunks.join('');
   assert.ok(!out.includes('\x1b['), 'NO_COLOR fallback has no ANSI codes');
-  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.1'));
+  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.2'));
 
   // TERM=dumb on a TTY: clean uncolored fallback.
   stream = makeStream();
@@ -3345,7 +3352,7 @@ test('banner guards: CI/NO_COLOR/TERM=dumb static frames, narrow TTY animation, 
   assert.ok(elapsed >= 450 && elapsed <= 700, `default animation completes quickly, took ${elapsed}ms`);
   out = stream.chunks.join('');
   assert.ok(out.includes('\x1b[?25h'), 'cursor restored on completion');
-  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.1'), 'settled metadata line shown');
+  assert.ok(out.includes('Zero-Config Gateway for Claude Code  ·  openbridge v0.2.2'), 'settled metadata line shown');
   assert.ok(!out.includes('\x1b[s') && !out.includes('\x1b[u'), 'no absolute cursor save/restore');
 });
 
@@ -3911,6 +3918,59 @@ test('buildClaudeEnv: clears inherited Claude context env when context window is
   const big = buildClaudeEnv({ env: { ...inherited }, port: 1, model: 'm', contextTokens: 1_000_000 });
   assert.equal(big.CLAUDE_CODE_MAX_CONTEXT_TOKENS, '1000000');
   assert.equal(big.CLAUDE_CODE_DISABLE_1M_CONTEXT, undefined);
+});
+
+test('context window aliases and unpinned launch window avoid stale small windows', () => {
+  const catalog = [
+    { id: 'opencode/deepseek-v4.1-flash-free', provider: 'opencode', modelId: 'deepseek-v4.1-flash-free', name: 'DeepSeek V4.1 Flash 1214 Free', tools: true, context: 200000 },
+    { id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', name: 'Iceman Free', tools: true, context: 262144 },
+    { id: 'nvidia/poolside/laguna-xs-2.1', provider: 'nvidia', modelId: 'poolside/laguna-xs-2.1', name: 'Laguna XS 2.1', tools: true, context: 262144 },
+  ];
+  assert.equal(modelContextLimit(catalog, 'opencode', 'deepseek-v4.1-flash-1214-free'), 200000);
+  assert.equal(modelContextLimit(catalog, 'opencode', 'deepseek-v4.1-flash-free'), 200000);
+  assert.equal(modelContextLimit(catalog, 'console-freepi', 'deepseek-v4.1-flash-1214-free'), 200000);
+  assert.equal(resolveLaunchContextTokens({ contextTokens: 200000, models: catalog, provider: 'opencode' }), 200000);
+  const widerLaunch = [{ id: 'opencode/wide', provider: 'opencode', modelId: 'wide', context: 4194304 }, { id: 'opencode/narrow', provider: 'opencode', modelId: 'narrow', context: 200000 }];
+  assert.equal(resolveLaunchContextTokens({ contextTokens: 4194304, models: widerLaunch, provider: 'opencode' }), 200000, 'unpinned switches use the safe floor');
+  assert.equal(resolveLaunchContextTokens({ contextTokens: 4194304, models: widerLaunch, provider: 'opencode', lockModel: true }), 4194304);
+  const mixedSmall = [
+    { provider: 'nvidia', modelId: 'bigcode/starcoder2-15b', context: 16384 },
+    { provider: 'nvidia', modelId: 'nvidia/nemotron-3.5-bolt-e4b', context: 32768 },
+    { provider: 'nvidia', modelId: 'mid-model', context: 131072 },
+    { provider: 'nvidia', modelId: 'big-model', context: 262144 },
+  ];
+  assert.equal(resolveLaunchContextTokens({ contextTokens: 262144, models: mixedSmall, provider: 'nvidia' }), 131072, 'windows at/below the 33k reserve are skipped');
+  assert.equal(resolveLaunchContextTokens({ contextTokens: 32768, models: mixedSmall, provider: 'nvidia' }), 32768, 'a small launch model keeps its exact truthful window');
+  assert.match(contextWindowCompatibilityWarning({ model: 'm', contextTokens: 32768 }), /auto-compaction reserve/);
+  assert.match(contextWindowCompatibilityWarning({ model: 'm', contextTokens: 32768 }), /new session/);
+  assert.equal(contextWindowCompatibilityWarning({ model: 'm', contextTokens: 65536 }), null);
+  assert.equal(resolveLaunchContextTokens({ contextTokens: 200000, models: catalog, provider: 'opencode', lockModel: true }), 200000);
+  assert.equal(resolveLaunchContextTokens({ contextTokens: null, models: catalog, provider: 'opencode' }), null);
+  const warning = contextSwitchWarning({ model: 'claude-code/opencode/deepseek-v4.1-flash-free', contextTokens: 262144, models: catalog });
+  assert.match(warning, /mid-session \/model switches keep the launch context window/);
+  assert.match(warning, /200000-262144/);
+  assert.equal(contextSwitchWarning({ model: 'm', contextTokens: 200000, models: [catalog[0]] }), null);
+});
+
+test('context floor excludes windows below Claude Code autocompact reserve and warns for small launch models', () => {
+  const models = [
+    { provider: 'nvidia', modelId: 'bigcode/starcoder2-15b', context: 16384 },
+    { provider: 'nvidia', modelId: 'nvidia/nemotron-3.5-bolt-e4b', context: 32768 },
+    { provider: 'nvidia', modelId: 'poolside/laguna-xs-2.1', context: 32768 },
+    { provider: 'nvidia', modelId: 'usable-mid', context: 131072 },
+    { provider: 'nvidia', modelId: 'usable-large', context: 262144 },
+  ];
+  const floor = resolveLaunchContextTokens({ contextTokens: 262144, models, provider: 'nvidia' });
+  assert.equal(floor, 131072, '32k windows are excluded because they cannot leave usable input past the 33k reserve');
+  const env = buildClaudeEnv({ env: {}, port: 1, model: 'claude-code/nvidia/usable-large', contextTokens: floor });
+  assert.equal(env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, '131072');
+  assert.equal(env.CLAUDE_CODE_DISABLE_1M_CONTEXT, '1');
+  assert.equal(resolveLaunchContextTokens({ contextTokens: 32768, models, provider: 'nvidia' }), 32768, 'exact small launch window is preserved, never inflated');
+  const warn = contextWindowCompatibilityWarning({ model: 'claude-code/nvidia/poolside/laguna-xs-2.1', contextTokens: 32768 });
+  assert.match(warn, /not larger than Claude Code's ~33k-token auto-compaction reserve/);
+  assert.match(warn, /Context limit reached/);
+  assert.match(warn, /new session/);
+  assert.equal(contextWindowCompatibilityWarning({ model: 'claude-code/nvidia/usable-mid', contextTokens: 131072 }), null);
 });
 
 // ---------------------------------------------------------------------------
@@ -6568,6 +6628,147 @@ test('serveChat timeout config: default 15m, env override/clamp, timeout metadat
   }
 });
 
+test('serveChat two-phase inactivity caps: config, clamping, first-progress and mid-stream stalls', async () => {
+  assert.equal(DEFAULT_SERVE_FIRST_PROGRESS_TIMEOUT_MS, 300000);
+  assert.equal(DEFAULT_SERVE_STALL_TIMEOUT_MS, 180000);
+  assert.equal(resolveServeFirstProgressTimeoutMs({}), 300000);
+  assert.equal(resolveServeStallTimeoutMs({}), 180000);
+  assert.equal(resolveServeFirstProgressTimeoutMs({ OPENBRIDGE_SERVE_FIRST_PROGRESS_TIMEOUT_MS: '500' }, 1000), 500);
+  assert.equal(resolveServeFirstProgressTimeoutMs({ OPENBRIDGE_SERVE_FIRST_PROGRESS_TIMEOUT_MS: '5000' }, 1000), 1000);
+  assert.equal(resolveServeStallTimeoutMs({ OPENBRIDGE_SERVE_STALL_TIMEOUT_MS: '5' }), 100);
+  assert.equal(resolveServeStallTimeoutMs({ OPENBRIDGE_SERVE_STALL_TIMEOUT_MS: '5000' }, 1000), 1000);
+
+  const makeFetch = (assistant) => {
+    const calls = [];
+    const fetchImpl = async (url, init = {}) => {
+      const u = new URL(url);
+      const method = init.method || 'GET';
+      calls.push(`${method} ${u.pathname}`);
+      if (u.pathname === '/api/session' && method === 'POST') return jsonReply({ data: { id: 'ses_stall' } });
+      if (u.pathname.endsWith('/model') || u.pathname.endsWith('/prompt')) return jsonReply({ data: {} });
+      if (u.pathname.endsWith('/permission') && method === 'GET') return jsonReply({ data: [] });
+      if (u.pathname.endsWith('/message') && method === 'GET') {
+        const list = [{ type: 'user', time: { created: 1 }, content: [{ type: 'text', text: 'hi' }] }];
+        if (assistant) list.push(assistant);
+        return jsonReply({ data: list });
+      }
+      if (method === 'DELETE') return jsonReply({});
+      return jsonReply({}, 404);
+    };
+    return { fetchImpl, calls };
+  };
+
+  const zero = makeFetch(null);
+  const logs = [];
+  await assert.rejects(
+    serveChat({
+      server: { url: 'http://serve.test', password: 'pw' },
+      modelId: 'deepseek-v4.1-flash-free',
+      body: { messages: [{ role: 'user', content: 'TOP_SECRET_USER_TEXT' }] },
+      fetchImpl: zero.fetchImpl,
+      pollMs: 10,
+      timeoutMs: 5000,
+      firstProgressTimeoutMs: 120,
+      stallTimeoutMs: 500,
+      log: (line) => logs.push(line),
+    }),
+    (err) => {
+      assert.equal(err.code, 'SERVE_STALLED');
+      assert.equal(err.phase, 'first_progress');
+      assert.equal(err.timeoutMs, 120);
+      assert.ok(err.elapsedMs >= 100, `elapsedMs=${err.elapsedMs}`);
+      assert.ok(err.idleMs >= 100, `idleMs=${err.idleMs}`);
+      assert.equal(err.partialChars, 0);
+      assert.equal(err.lastMessageId, null);
+      return true;
+    },
+  );
+  assert.ok(zero.calls.includes('DELETE /api/session/ses_stall'));
+  const diagnosticLine = logs.find((line) => /opencode serve stalled/.test(line));
+  assert.ok(diagnosticLine, `diagnostic log missing: ${logs.join('\n')}`);
+  const diagnostic = JSON.parse(diagnosticLine.slice(diagnosticLine.indexOf('{')));
+  assert.equal(diagnostic.model, 'deepseek-v4.1-flash-free');
+  assert.equal(diagnostic.phase, 'first_progress');
+  assert.equal(diagnostic.truncated, false);
+  assert.ok(diagnostic.promptChars > 0);
+  assert.ok(diagnostic.sessionTitle.startsWith('openbridge:'));
+  assert.ok(!diagnosticLine.includes('TOP_SECRET_USER_TEXT'), 'diagnostic log must not include the prompt body');
+
+  const partial = makeFetch({
+    type: 'assistant',
+    id: 'msg_partial',
+    time: { created: 2 },
+    content: [{ type: 'text', text: 'PARTIAL_OUTPUT' }],
+  });
+  await assert.rejects(
+    serveChat({
+      server: { url: 'http://serve.test', password: 'pw' },
+      modelId: 'deepseek-v4.1-flash-free',
+      body: { messages: [{ role: 'user', content: 'hi' }] },
+      fetchImpl: partial.fetchImpl,
+      pollMs: 10,
+      timeoutMs: 5000,
+      firstProgressTimeoutMs: 500,
+      stallTimeoutMs: 120,
+    }),
+    (err) => {
+      assert.equal(err.code, 'SERVE_STALLED');
+      assert.equal(err.phase, 'mid_stream');
+      assert.equal(err.timeoutMs, 120);
+      assert.equal(err.lastMessageId, 'msg_partial');
+      assert.ok(err.partialChars >= 'PARTIAL_OUTPUT'.length);
+      return true;
+    },
+  );
+  assert.ok(partial.calls.includes('DELETE /api/session/ses_stall'));
+});
+
+test('serveChat inactivity caps do not kill a run that keeps making progress', async () => {
+  let polls = 0;
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    const method = init.method || 'GET';
+    calls.push(`${method} ${u.pathname}`);
+    if (u.pathname === '/api/session' && method === 'POST') return jsonReply({ data: { id: 'ses_progress' } });
+    if (u.pathname.endsWith('/model') || u.pathname.endsWith('/prompt')) return jsonReply({ data: {} });
+    if (u.pathname.endsWith('/permission') && method === 'GET') return jsonReply({ data: [] });
+    if (u.pathname.endsWith('/message') && method === 'GET') {
+      polls += 1;
+      const user = { type: 'user', time: { created: 1 }, content: [{ type: 'text', text: 'hi' }] };
+      if (polls < 15) {
+        return jsonReply({
+          data: [user, { type: 'assistant', id: 'a1', time: { created: 2 }, content: [{ type: 'text', text: `step-${polls}-${'x'.repeat(polls * 4)}` }] }],
+        });
+      }
+      return jsonReply({
+        data: [
+          user,
+          { type: 'assistant', id: 'a2', time: { created: 3, completed: 4 }, content: [{ type: 'text', text: 'final answer' }] },
+          { type: 'idle', outcome: 'succeeded', time: { created: 4 } },
+        ],
+      });
+    }
+    if (method === 'DELETE') return jsonReply({});
+    return jsonReply({}, 404);
+  };
+  const started = Date.now();
+  const answer = await serveChat({
+    server: { url: 'http://serve.test', password: 'pw' },
+    modelId: 'm',
+    body: { messages: [{ role: 'user', content: 'hi' }] },
+    fetchImpl,
+    pollMs: 20,
+    timeoutMs: 5000,
+    firstProgressTimeoutMs: 500,
+    stallTimeoutMs: 120,
+  });
+  assert.equal(answer.text, 'final answer');
+  assert.equal(polls, 15);
+  assert.ok(Date.now() - started > 120, 'run lasted longer than the stall window');
+  assert.ok(calls.includes('DELETE /api/session/ses_progress'));
+});
+
 test('serveChat: tolerates transient poll failures and aborts after consecutive poll failures', async () => {
   let polls = 0;
   const calls = [];
@@ -6709,6 +6910,127 @@ test('serve lane streaming: timeout after keepalive headers emits an SSE error c
   assert.match(errorEvent.data.error.message, /OpenCode model run timed out after 0\.5s/);
   assert.doesNotMatch(errorEvent.data.error.message, /local opencode serve failed/);
   assert.equal(events.at(-1).event, 'message_stop');
+});
+
+test('serve lane streaming: committed SERVE_STALLED emits non-retryable SSE error and message_stop', async (t) => {
+  const proxy = await startProxy({
+    providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'test-token', compat: 'openai', integrationID: 'opencode' }]]),
+    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+    models: [{ id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true }],
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
+    chatImpl: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      throw new OpenBridgeError('opencode serve stopped progressing after 3000ms', {
+        code: 'SERVE_STALLED',
+        phase: 'mid_stream',
+        timeoutMs: 3000,
+        elapsedMs: 5000,
+        idleMs: 4000,
+        lastMessageId: 'msg_1',
+        partialChars: 42,
+      });
+    },
+    serveKeepaliveGraceMs: 5,
+    serveKeepaliveMs: 10,
+    serveProgressGraceMs: 5,
+    serveProgressUsageMs: 20,
+  });
+  t.after(() => proxy.close());
+  const res = await request(proxy.port, {
+    body: {
+      model: 'claude-code/opencode/iceman-free',
+      stream: true,
+      max_tokens: 16,
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  });
+  assert.equal(res.status, 200, res.raw);
+  const events = parseSseEvents(res.raw);
+  const errorEvent = events.find((e) => e.event === 'error');
+  assert.ok(errorEvent, 'committed stall becomes an SSE error event');
+  assert.equal(errorEvent.data.error.type, 'invalid_request_error');
+  assert.match(errorEvent.data.error.message, /OpenCode model run stopped progressing after 3s/);
+  assert.doesNotMatch(errorEvent.data.error.message, /local opencode serve failed/);
+  assert.equal(events.filter((e) => e.event === 'message_start').length, 1);
+  assert.equal(events.at(-1).event, 'message_stop');
+});
+
+test('serve lane non-stream: pre-header SERVE_STALLED returns 504 non-retryable with clear wording', async (t) => {
+  let chatCalls = 0;
+  const proxy = await startProxy({
+    providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'test-token', compat: 'openai', integrationID: 'opencode' }]]),
+    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+    models: [{ id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true }],
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
+    chatImpl: async () => {
+      chatCalls += 1;
+      throw new OpenBridgeError('opencode serve stalled before first output after 90000ms', {
+        code: 'SERVE_STALLED',
+        phase: 'first_progress',
+        timeoutMs: 90000,
+        elapsedMs: 90000,
+        idleMs: 90000,
+        lastMessageId: null,
+        partialChars: 0,
+      });
+    },
+  });
+  t.after(() => proxy.close());
+  const res = await request(proxy.port, {
+    body: {
+      model: 'claude-code/opencode/iceman-free',
+      stream: false,
+      max_tokens: 8,
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  });
+  assert.equal(res.status, 504, res.raw);
+  assert.equal(res.json().error.type, 'api_error');
+  assert.match(res.json().error.message, /OpenCode model run stalled before first output after 90s/);
+  assert.doesNotMatch(res.json().error.message, /local opencode serve failed/);
+  assert.equal(res.headers['x-should-retry'], 'false');
+  assert.equal(chatCalls, 1);
+});
+
+test('control: direct-lane nvidia route bypasses handleServeLane and serveChat', async (t) => {
+  let serveCalled = false;
+  let fetchCalls = 0;
+  const proxy = await startProxy({
+    providers: new Map([['nvidia', { baseUrl: 'https://nvidia.test/v1', token: 'tok', compat: 'openai' }]]),
+    defaultRoute: { provider: 'nvidia', modelId: 'poolside/laguna-xs-2.1' },
+    haikuRoute: { provider: 'nvidia', modelId: 'poolside/laguna-xs-2.1' },
+    models: [{ id: 'nvidia/poolside/laguna-xs-2.1', provider: 'nvidia', modelId: 'poolside/laguna-xs-2.1', context: 262144 }],
+    ensureServe: async () => {
+      serveCalled = true;
+      throw new Error('ensureServe must not be called for nvidia');
+    },
+    chatImpl: async () => {
+      serveCalled = true;
+      throw new Error('serveChat must not be called for nvidia');
+    },
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      return jsonReply({
+        id: 'chatcmpl-direct',
+        model: 'poolside/laguna-xs-2.1',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'direct ok' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 5, completion_tokens: 2 },
+      });
+    },
+  });
+  t.after(() => proxy.close());
+  const res = await request(proxy.port, {
+    body: {
+      model: 'claude-code/nvidia/poolside/laguna-xs-2.1',
+      stream: false,
+      max_tokens: 8,
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  });
+  assert.equal(res.status, 200, res.raw);
+  assert.equal(res.json().content[0].text, 'direct ok');
+  assert.equal(fetchCalls, 1);
+  assert.equal(serveCalled, false);
 });
 
 test('serve lane streaming: fast 401 fails over before keepalive headers are committed', async (t) => {
@@ -7345,6 +7667,88 @@ test('anthropicPromptText: preserves full multi-turn history, system, tools and 
   assert.ok(bounded.includes('TURN_199'), 'newest turn is retained');
   assert.ok(!bounded.includes('TURN_0 '), 'oldest turn is dropped first');
   assert.ok(bounded.includes('earlier conversation omitted'), 'truncation is disclosed');
+});
+
+test('anthropicPromptText: newest /security-audit instruction survives huge trailing system reminders', () => {
+  const skill =
+    'Base directory for this skill: C:\\Users\\Sec\\.claude\\skills\\security-audit\n\n# Security Audit\n\n' +
+    'Find vulnerabilities in code. '.repeat(900) +
+    '\n\nARGUMENTS: audit the codebase use attached skill';
+  const tools = [{ name: 'Read', description: 'Read a file', input_schema: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] } }];
+  const turn1 = anthropicPromptText({
+    system: 'You are Claude Code.',
+    tools,
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: '<command-name>/security-audit</command-name>\n<command-args>audit the codebase use attached skill</command-args>' },
+          { type: 'text', text: skill },
+        ],
+      },
+      { role: 'system', content: [{ type: 'text', text: `You are powered by the model X.\n${'R'.repeat(33000)}` }] },
+    ],
+  });
+  assert.ok(turn1.length <= 64000, `turn1 length=${turn1.length}`);
+  assert.ok(turn1.includes('Base directory for this skill:'), 'skill body start survives');
+  assert.ok(turn1.includes('ARGUMENTS: audit the codebase use attached skill'), 'latest instruction survives');
+  assert.ok(turn1.includes('<openbridge_tool_call>{"name":"TOOL_NAME","input":{...}}</openbridge_tool_call>'), 'prompt-tool protocol instruction stays intact');
+  assert.ok(turn1.includes('You can call the Claude Code tools listed below'), 'tool protocol intro survives');
+  assert.ok(turn1.includes('You are powered by the model X'), 'short reminder head survives');
+  assert.ok(!turn1.includes('R'.repeat(4001)), 'trailing system reminder is capped separately');
+
+  const hugeTools = [
+    ...tools,
+    ...Array.from({ length: 12 }, (_, i) => ({
+      name: `HugeTool${i}`,
+      description: 'D'.repeat(4000),
+      input_schema: { type: 'object', properties: { path: { type: 'string', description: 'X'.repeat(2000) } }, required: ['path'] },
+    })),
+  ];
+  const tightTools = anthropicPromptText({
+    system: 'You are Claude Code.',
+    tools: hugeTools,
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: '<command-name>/security-audit</command-name>\n<command-args>audit the codebase use attached skill</command-args>' },
+          { type: 'text', text: skill },
+        ],
+      },
+      { role: 'system', content: [{ type: 'text', text: `You are powered by the model X.\n${'R'.repeat(33000)}` }] },
+    ],
+  });
+  assert.ok(tightTools.length <= 64000, `tight tools prompt length=${tightTools.length}`);
+  assert.ok(tightTools.includes('Base directory for this skill:'), 'tight-tools skill start survives');
+  assert.ok(tightTools.includes('ARGUMENTS: audit the codebase use attached skill'), 'tight-tools instruction survives');
+  assert.ok(tightTools.includes('<openbridge_tool_call>{"name":"TOOL_NAME","input":{...}}</openbridge_tool_call>'), 'protocol tag format stays intact with huge tools');
+  assert.ok(tightTools.includes('You can call the Claude Code tools listed below'), 'protocol intro stays intact with huge tools');
+  const postCompactSkill =
+    'Base directory for this skill: C:\\Users\\Sec\\.claude\\skills\\security-audit\n\n# Security Audit\n\n' +
+    'Audit body. '.repeat(1200) +
+    '\n\nARGUMENTS: audit the codebase use attached skill';
+  const postCompaction = anthropicPromptText({
+    system: 'You are Claude Code.',
+    tools,
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: '<system-reminder>git status after compaction</system-reminder>\nEarlier summary.' }] },
+      { role: 'assistant', content: 'Earlier assistant reply.' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: '<command-name>/security-audit</command-name>\n<command-args>audit the codebase use attached skill</command-args>' },
+          { type: 'text', text: postCompactSkill },
+        ],
+      },
+      { role: 'system', content: [{ type: 'text', text: `You are powered by the model X.\n${'Q'.repeat(33000)}` }] },
+    ],
+  });
+  assert.ok(postCompaction.length <= 64000, `post-compaction length=${postCompaction.length}`);
+  assert.ok(postCompaction.includes('Base directory for this skill:'), 'post-compaction skill survives');
+  assert.ok(postCompaction.includes('ARGUMENTS: audit the codebase use attached skill'), 'post-compaction instruction survives');
+  assert.ok(!postCompaction.includes('Q'.repeat(4001)), 'post-compaction reminder is capped separately');
+  assert.ok(postCompaction.trim().endsWith('ARGUMENTS: audit the codebase use attached skill'));
 });
 
 test('parseServeToolCalls: parses allowed tagged calls, strips tags, ignores invalid/unknown calls', () => {

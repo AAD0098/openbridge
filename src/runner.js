@@ -411,6 +411,82 @@ export function missingContextWindowNote(model, contextTokens) {
   return `no context-window metadata for ${label} in the OpenCode catalog; Claude Code keeps its default context window for this model id (set CLAUDE_CODE_MAX_CONTEXT_TOKENS to override)`;
 }
 
+/**
+ * Claude Code v2.1.347 reserves ~33k tokens as its auto-compaction buffer. A
+ * context window at or below that size leaves no usable input budget even
+ * though the model may advertise it, so it cannot be a safe unpinned floor.
+ */
+export const CLAUDE_CODE_AUTOCOMPACT_RESERVE_TOKENS = 33000;
+
+/**
+ * Pick the context window Claude Code should assume at launch. When the user
+ * did not pin a model with -m, `/model` can switch to any chat model in the
+ * same provider. A launch-pinned wide window would let a smaller switched-to
+ * model overrun its limit instead of compacting cleanly, so unpinned launches
+ * use the narrowest usable chat-model window in the launch provider's catalog
+ * as a safe floor. Windows at or below Claude Code's auto-compaction reserve
+ * are skipped; if the launch model itself is that small, its exact (truthful)
+ * window is kept and a compatibility warning is emitted. Explicitly locked
+ * launches keep the exact launch model window.
+ */
+const COMPLETION_ONLY_MODEL_RE = /(starcoder|bigcode|codegen|code-completion|code_completion|bladecoder)/i;
+export function resolveLaunchContextTokens({
+  contextTokens = null,
+  models = [],
+  provider = '',
+  lockModel = false,
+  minUsableContextTokens = CLAUDE_CODE_AUTOCOMPACT_RESERVE_TOKENS,
+} = {}) {
+  const ownRaw = Number(contextTokens);
+  const own = Number.isFinite(ownRaw) && ownRaw > 0 ? Math.floor(ownRaw) : null;
+  if (lockModel || own === null) return own;
+  const pid = String(provider || '').trim();
+  const minUsableRaw = Number(minUsableContextTokens);
+  const minUsable = Number.isFinite(minUsableRaw) && minUsableRaw > 0
+    ? Math.floor(minUsableRaw)
+    : CLAUDE_CODE_AUTOCOMPACT_RESERVE_TOKENS;
+  const contexts = (Array.isArray(models) ? models : [])
+    .filter((m) => {
+      if (!m || m.tools === false || (pid && String(m.provider || '').trim() !== pid)) return false;
+      const mid = String(m.modelId || m.id || '');
+      return !COMPLETION_ONLY_MODEL_RE.test(mid);
+    })
+    .map((m) => Number(m.context ?? m.context_window ?? m.max_input_tokens ?? m.limit?.context))
+    .filter((n) => Number.isFinite(n) && n > minUsable)
+    .map((n) => Math.floor(n));
+  if (!contexts.length) return own;
+  return Math.min(own, ...contexts);
+}
+
+/** Warning shown at startup when in-session /model switches can hit a different context window. */
+export function contextSwitchWarning({ model = '', contextTokens = null, models = [] } = {}) {
+  const contexts = [...new Set((Array.isArray(models) ? models : [])
+    .filter((m) => m && m.tools !== false)
+    .map((m) => Number(m.context ?? m.context_window ?? m.max_input_tokens ?? m.limit?.context))
+    .filter((n) => Number.isFinite(n) && n > 0)
+    .map((n) => Math.floor(n)))].sort((a, b) => a - b);
+  if (contexts.length < 2) return null;
+  const ctx = Number(contextTokens);
+  const label = String(model || 'the launch model').trim() || 'the launch model';
+  const current = Number.isFinite(ctx) && ctx > 0 ? `${Math.floor(ctx)} tokens` : 'Claude Code\'s fallback window';
+  return `mid-session /model switches keep the launch context window (${label}: ${current}); available models span ${contexts[0]}-${contexts[contexts.length - 1]} tokens, so a switch can hit a lower/stale window. Verify with /context; /clear and /model do not change the running process's context configuration. Restart openbridge or pass -m <model> if the window is wrong.`;
+}
+
+/** Actionable warning when the chosen launch window cannot leave usable space past Claude Code's reservation. */
+export function contextWindowCompatibilityWarning({
+  model = '',
+  contextTokens = null,
+  reserveTokens = CLAUDE_CODE_AUTOCOMPACT_RESERVE_TOKENS,
+} = {}) {
+  const ctx = Number(contextTokens);
+  if (!Number.isFinite(ctx) || ctx <= 0) return null;
+  const reserve = Number(reserveTokens);
+  if (Number.isFinite(reserve) && reserve > 0 && ctx > reserve) return null;
+  const label = String(model || 'the launch model').trim() || 'the launch model';
+  const reserveLabel = Number.isFinite(reserve) && reserve > 0 ? `${Math.round(reserve / 1000)}k` : 'large';
+  return `context window for ${label} is ${Math.floor(ctx)} tokens, not larger than Claude Code's ~${reserveLabel}-token auto-compaction reserve; Claude Code may reject prompts locally as "Context limit reached" before OpenBridge receives them. Start a new session on a model with a larger context window (or pass -m <provider>/<model>).`;
+}
+
 export function buildClaudeEnv({
   env = process.env,
   port,

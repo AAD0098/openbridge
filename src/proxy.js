@@ -3290,13 +3290,14 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
     });
     const emitCommittedError = async (outcome) => {
       if (!res.headersSent) return outcome;
+      const errorType = outcome.committedErrorType || outcome.type || 'api_error';
       if (liveCommitted) {
         // A message_start was already streamed: report the failure in place
         // instead of opening a second message.
-        writeEvent('error', { type: 'error', error: { type: 'api_error', message: outcome.message } });
+        writeEvent('error', { type: 'error', error: { type: errorType, message: outcome.message } });
         writeEvent('message_stop', { type: 'message_stop' });
       } else {
-        writeSseError(writeEvent, outcome.message, servedModelId(route.provider, route.modelId));
+        writeSseError(writeEvent, outcome.message, servedModelId(route.provider, route.modelId), errorType);
       }
       if (typeof writeEvent?.drain === 'function') await writeEvent.drain();
       await endResponse(res);
@@ -3319,6 +3320,28 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
         type: 'rate_limit_error',
         message: `OpenBridge: ${scope} temporarily rate-limited${reset ? `, ${reset}` : ''}.${detailText} Try another live free model or a connected provider with /model.`,
         headers,
+        authFailure: false,
+        serveFailed: true,
+      });
+    }
+    if (err && err.code === 'SERVE_STALLED') {
+      const phase = err.phase === 'first_progress' ? 'first_progress' : 'mid_stream';
+      const seconds = formatServeTimeoutSeconds(err.timeoutMs, err.elapsedMs);
+      const modelLabel = route.modelId || servedModelId(route.provider, route.modelId);
+      const message =
+        phase === 'first_progress'
+          ? `OpenBridge: OpenCode model run stalled before first output${seconds ? ` after ${seconds}s` : ''} (model: ${modelLabel}). Run the model inside OpenCode, or pick another connected provider model with /model.`
+          : `OpenBridge: OpenCode model run stopped progressing${seconds ? ` after ${seconds}s` : ''} (model: ${modelLabel}). Run the model inside OpenCode, or pick another connected provider model with /model.`;
+      return await emitCommittedError({
+        ok: false,
+        status: 504,
+        type: 'api_error',
+        // Once headers are committed the x-should-retry header can no longer
+        // reach Claude Code. invalid_request_error is non-retryable after a
+        // stream has produced content (unlike api_error/overloaded_error).
+        committedErrorType: 'invalid_request_error',
+        message,
+        headers: { 'x-should-retry': 'false' },
         authFailure: false,
         serveFailed: true,
       });
@@ -3376,7 +3399,7 @@ function sseSawTerminal(raw) {
 }
 
 /** A structurally valid Anthropic SSE error document (message_start -> error -> stop). */
-function writeSseError(writeEvent, message, model = 'unknown') {
+function writeSseError(writeEvent, message, model = 'unknown', errorType = 'api_error') {
   writeEvent('message_start', {
     type: 'message_start',
     message: {
@@ -3390,7 +3413,7 @@ function writeSseError(writeEvent, message, model = 'unknown') {
       usage: { input_tokens: 0, output_tokens: 0 },
     },
   });
-  writeEvent('error', { type: 'error', error: { type: 'api_error', message } });
+  writeEvent('error', { type: 'error', error: { type: errorType, message } });
   writeEvent('message_stop', { type: 'message_stop' });
 }
 

@@ -123,7 +123,7 @@ through a provider env var such as `OPENROUTER_API_KEY`.
 | **Per-session memory** | A fresh session starts on your default; resuming a bridged session restores its own last pick. |
 | **Silent failover** | A 401/403 marks that provider invalid for the process, reroutes, and heals the session pin. |
 | **Truncation recovery** | A foreground stream that dies mid-answer retries through a local `opencode serve` session. OpenCode-managed providers (`opencode`, `console-*`, entitled `opencode-go`) always run through that local runtime. |
-| **Serve-lane continuity & tools** | OpenCode-managed models receive the full multi-turn transcript, system instructions, and Claude Code tool definitions, and return native tool calls. |
+| **Serve-lane continuity & tools** | OpenCode-managed models receive the full multi-turn transcript, system instructions, and Claude Code tool definitions, and return native tool calls. Long prompts keep the newest user turn and reminders, and stalled runs fail cleanly with a non-retryable error instead of hanging. |
 | **Local by construction** | Binds `127.0.0.1` on an OS-assigned port and lives only as long as the child process. |
 
 ## Usage
@@ -191,9 +191,13 @@ mid-conversation without restarting.
 - Modern Claude Code launches receive `ANTHROPIC_DEFAULT_MODEL` (never an
   implicit `ANTHROPIC_MODEL`) and an empty isolated `--settings` file, so
   Claude's own `/model` choice remains authoritative; `-m` remains an explicit
-  per-launch lock. Route context metadata is forwarded through
+  per-launch lock. Launch context metadata is forwarded through
   `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (and `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` for
-  sub-1M routes) to avoid false 1M-context assumptions on small models.
+  sub-1M routes) to avoid false 1M-context assumptions on small models. Unpinned
+  launches use a usable provider floor that skips windows at or below Claude
+  Code's ~33k auto-compaction reserve, and warn if the selected window is too
+  small. `/clear`, `/model`, and resume cannot change a running process's
+  window; see [context window stuck at 32.8k](docs/troubleshooting.md#context-window-stuck-at-328k).
 - Session identity is resolved in order: explicit `x-openbridge-session-id`,
   `x-claude-session-id`, or `x-session-id` headers; then body
   `metadata.session_id` / `session_id` (or camelCase); then Claude
@@ -403,8 +407,10 @@ More detail, including the session state machine and truncation recovery:
 | `OPENBRIDGE_OFFLINE=1` | Skip the live OpenCode service catalog without contacting or spawning the local service; doctor reports offline status |
 | `OPENBRIDGE_REFRESH=1` | Request `opencode models --refresh` during offline/fallback catalog sync (does not bypass the live service cache; use `--refresh` for that) |
 | `OPENBRIDGE_SYNC_TIMEOUT_MS` | Per-provider `/models` timeout in ms (default 2000) |
-| `OPENBRIDGE_SERVE_PROMPT_MAX_CHARS` | Character budget for the `opencode serve` prompt containing system instructions, tool definitions, and conversation history (default 64000; older turns are dropped first) |
+| `OPENBRIDGE_SERVE_PROMPT_MAX_CHARS` | Character budget for the `opencode serve` prompt containing system instructions, tool definitions, and conversation history (default 64000, min 512, max 240000; keeps the newest user turn, compresses reminders/tool schemas and older turns first) |
 | `OPENBRIDGE_SERVE_TIMEOUT_MS` | Outer timeout for an `opencode serve` run in ms (default 900000 = 15 minutes; clamped 100–3600000); streaming requests emit SSE keepalives while waiting |
+| `OPENBRIDGE_SERVE_FIRST_PROGRESS_TIMEOUT_MS` | No-progress inactivity cap before the first `opencode serve` output in ms (default 300000 = 5 minutes; clamped 100–3600000 and bounded by the outer timeout) |
+| `OPENBRIDGE_SERVE_STALL_TIMEOUT_MS` | Post-progress inactivity cap for an `opencode serve` run in ms (default 180000 = 3 minutes; clamped and bounded by the outer timeout); a stalled run returns `SERVE_STALLED` instead of hanging |
 | `OPENBRIDGE_MAX_BODY_BYTES` | Maximum request body size in bytes (default 33554432 = 32 MB); larger requests get an HTTP 413 |
 | `OPENBRIDGE_TRANSLATION=always-openai` | Force OpenAI translation for Claude-family ids |
 | `OPENBRIDGE_USER_AGENT` | Override the `User-Agent` header sent to upstream endpoints (default `openbridge/<version>`) |
@@ -449,11 +455,24 @@ More detail, including the session state machine and truncation recovery:
 - **Context window** — for a model id Claude Code does not recognize,
   `openbridge claude` sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` from the OpenCode
   catalog's context limit (falling back to the same model id under another
-  provider, e.g. `console-freepi/<model>` → `opencode/<model>`). When the
+  provider, e.g. `console-freepi/<model>` → `opencode/<model>`, and matching
+  display-name slugs such as `deepseek-v4.1-flash-1214-free`). When the
   catalog has no context metadata for the launch model, OpenBridge logs
   `no context-window metadata for <model>` and leaves Claude Code's default
   window in place; set `CLAUDE_CODE_MAX_CONTEXT_TOKENS=<tokens>` yourself if you
-  know the real window. A mid-session `/model` switch keeps the launch window.
+  know the real window. A mid-session `/model` switch keeps the launch window;
+  unpinned launches therefore use the narrowest usable window among the launch
+  provider's chat models (skipping windows at or below Claude Code's ~33k
+  auto-compaction reserve) as a safe floor and print a warning when in-session
+  model switches can hit a different or stale context window (pass `-m` to lock
+  the exact model window). If the selected window is at or below the reserve
+  (for example a genuinely small model), OpenBridge keeps its exact truthful
+  value and prints a compatibility warning: Claude Code can reject prompts
+  locally as "Context limit reached" before the request reaches the proxy. Run `/context` to verify the effective window; a
+  new process is required to change it, because `/clear`, `/model`, and resume
+  never rewrite the launch window. Pass `--verbose` to log
+  `[openbridge] context selection: request=... window=... mode=...` at startup.
+  See [context window stuck at 32.8k](docs/troubleshooting.md#context-window-stuck-at-328k).
 - **Mid-conversation system notes** — Claude Code sends some reminders as
   `role: "system"` entries inside `messages[]`. On the OpenAI-compatible and
   `opencode serve` lanes OpenBridge folds those entries into the nearest user
@@ -502,6 +521,15 @@ OpenBridge is deliberately small:
   (`npm i -g @anthropic-ai/claude-code`) or set `CLAUDE_PATH`.
 - **Resume doesn't restore my model** — use `openbridge claude --resume` from
   your terminal, not Claude Code's in-session `/resume`.
+- **"Prompt is too long" or `/context` shows 32.8k after `/clear` or `/model`**
+  — Claude Code freezes its context window at launch. A 32768-token launch
+  window displays as 32.8k, and Claude Code's ~33k auto-compaction reserve then
+  consumes 100.7% of it. `/clear` only clears history and `/model` only changes
+  the request model; neither changes the running process's window. Exit and
+  start a new `openbridge claude` process, then verify with `/context`; use
+  `-m` to lock a model's exact window; OpenBridge skips provider windows at or
+  below ~33k for unpinned launches. See the
+  [full recovery steps](docs/troubleshooting.md#context-window-stuck-at-328k).
 
 The full guide, including Windows shims, free-model behaviour and ANSI issues:
 [docs/troubleshooting.md](docs/troubleshooting.md).
